@@ -333,6 +333,22 @@ describe("calculateBoundingBox", () => {
     expect(bb.fov).toBe(180);
   });
 
+  it("centres footprints straddling RA 0 on the occupied arc, not the gap", () => {
+    // sorted [10, 350]: largest gap is 340 (10->350), occupied arc 20 wide
+    // starting at 350. Centre = (350 + 20/2) % 360 = 0.
+    const bb = calculateBoundingBox([fp(350, 0), fp(10, 0)]);
+    expect(((bb.ra % 360) + 360) % 360).toBeCloseTo(0);
+    // The wrap branch uses the occupied arc (360 - maxGap = 20) for the span
+    expect(bb.fov).toBeCloseTo(30);
+  });
+
+  it("centres three footprints straddling RA 0 on the occupied arc", () => {
+    // sorted [2, 8, 355]: largest gap is 8->355 (347). Occupied arc is 13
+    // wide starting at 355, centre = (355 + 13/2) % 360 = 1.5.
+    const bb = calculateBoundingBox([fp(2, 0), fp(8, 0), fp(355, 0)]);
+    expect(((bb.ra % 360) + 360) % 360).toBeCloseTo(1.5);
+  });
+
   it("clamps the dec centre to the celestial poles", () => {
     const bb = calculateBoundingBox([fp(10, 120), fp(12, 130)]);
     expect(bb.dec).toBe(90);

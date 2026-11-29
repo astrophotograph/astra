@@ -204,8 +204,8 @@ export function calculateBoundingBox(footprints: ImageFootprint[]): {
       }
     }
 
-    // Center is opposite the largest gap
-    centerRa = (gapStart + (360 - maxGap) / 2) % 360;
+    // Occupied arc starts where the largest gap ends
+    centerRa = (gapStart + maxGap + (360 - maxGap) / 2) % 360;
     raSpan = 360 - maxGap;
   } else {
     centerRa = (minRa + maxRa) / 2;
