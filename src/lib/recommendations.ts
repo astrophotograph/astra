@@ -258,7 +258,12 @@ export function calculateVisibilityWindow(
     const isAbove = altitude >= effectiveMinAlt;
 
     if (isAbove) {
-      totalMinutesVisible += 10;
+      // Count the 10-minute interval leading into this sample when the
+      // previous sample was also above the floor, so the total is the span
+      // covered by visible samples rather than one interval per sample.
+      if (wasAbove) {
+        totalMinutesVisible += 10;
+      }
 
       if (!wasAbove && !visibilityStart) {
         visibilityStart = new Date(currentTime);

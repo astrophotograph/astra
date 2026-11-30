@@ -241,6 +241,9 @@ describe("calculateVisibilityWindow", () => {
     expect(v.maxAltitude).toBeCloseTo(45, 1); // upper transit altitude 90-|40-85|
     expect(v.optimalTime.getTime()).toBeGreaterThanOrEqual(windowStart.getTime());
     expect(v.optimalTime.getTime()).toBeLessThanOrEqual(windowEnd.getTime());
+    // 14 h window sampled every 10 min: counting intervals, not samples, so
+    // the total cannot exceed the window length.
+    expect(v.visibilityHours).toBeCloseTo(spanHours, 6);
   });
 
   it("gives no window for an object that never rises", () => {
@@ -275,8 +278,9 @@ describe("calculateVisibilityWindow", () => {
       .toBeLessThan(60);
     expect(calculateAltAz(transitRa, 20, 40, 0, new Date(endMs - 600000)).altitude)
       .toBeGreaterThanOrEqual(60 - 1e-9);
-    // The counted samples are the above-floor ones from start to end excluded.
-    expect(v.visibilityHours).toBeCloseTo((endMs - startMs) / 3600000, 6);
+    // The counted intervals run from the first visible sample to the last
+    // one; the interval into endMs is not counted (the target sets within it).
+    expect(v.visibilityHours).toBeCloseTo((endMs - startMs - 600000) / 3600000, 6);
   });
 
   it("raises the effective floor to the horizon altitude where the profile is higher", () => {
@@ -301,7 +305,8 @@ describe("calculateVisibilityWindow", () => {
       .toBeGreaterThanOrEqual(40 - 1e-9);
     expect(calculateAltAz(transitRa, 85, 40, 0, new Date(startMs - 600000)).altitude)
       .toBeLessThan(40);
-    expect(v.visibilityHours).toBeCloseTo((endMs - startMs) / 3600000, 6);
+    // Counted intervals stop at the last visible sample.
+    expect(v.visibilityHours).toBeCloseTo((endMs - startMs - 600000) / 3600000, 6);
   });
 });
 
