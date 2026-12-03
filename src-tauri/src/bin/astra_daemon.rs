@@ -105,7 +105,10 @@ fn main() {
     if let Some((user_id, name)) = mint {
         match mint_token_standalone(data_dir, &user_id, &name) {
             Ok(minted) => {
-                println!("Token minted for {} (name: {})", minted.user_id, minted.name);
+                println!(
+                    "Token minted for {} (name: {})",
+                    minted.user_id, minted.name
+                );
                 println!("\n  {}\n", minted.token);
                 println!("Store it now — it cannot be shown again.");
                 return;
@@ -125,7 +128,10 @@ fn main() {
         }
     };
 
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("tokio runtime: {e}");

@@ -1,12 +1,11 @@
-/**
- * Backup and restore commands for the database
- */
-
-use std::fs;
-use std::path::PathBuf;
 use chrono::Local;
 use diesel::prelude::*;
 use serde::{Deserialize, Serialize};
+/**
+ * Backup and restore commands for the database
+ */
+use std::fs;
+use std::path::PathBuf;
 use tauri::{AppHandle, Manager, State};
 
 use crate::state::AppState;
@@ -81,12 +80,11 @@ pub fn create_backup(app: AppHandle) -> Result<BackupResult, String> {
     let backup_path = backup_dir.join(&backup_filename);
 
     // Copy database file to backup location
-    fs::copy(&db_path, &backup_path)
-        .map_err(|e| format!("Failed to create backup: {}", e))?;
+    fs::copy(&db_path, &backup_path).map_err(|e| format!("Failed to create backup: {}", e))?;
 
     // Get file metadata
-    let metadata = fs::metadata(&backup_path)
-        .map_err(|e| format!("Failed to get backup metadata: {}", e))?;
+    let metadata =
+        fs::metadata(&backup_path).map_err(|e| format!("Failed to get backup metadata: {}", e))?;
 
     let backup_info = BackupInfo {
         filename: backup_filename,
@@ -114,15 +112,15 @@ pub fn list_backups(app: AppHandle) -> Result<Vec<BackupInfo>, String> {
             let path = entry.path();
             if path.extension().map_or(false, |ext| ext == "db") {
                 if let Ok(metadata) = fs::metadata(&path) {
-                    let filename = path.file_name()
+                    let filename = path
+                        .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
 
-                    let created_at = metadata.created()
+                    let created_at = metadata
+                        .created()
                         .or_else(|_| metadata.modified())
-                        .map(|t| {
-                            chrono::DateTime::<Local>::from(t).to_rfc3339()
-                        })
+                        .map(|t| chrono::DateTime::<Local>::from(t).to_rfc3339())
                         .unwrap_or_else(|_| "Unknown".to_string());
 
                     backups.push(BackupInfo {
@@ -174,12 +172,14 @@ pub fn restore_backup(app: AppHandle, backup_path: String) -> Result<RestoreResu
     }
 
     // Copy backup to database location
-    fs::copy(&backup_file, &db_path)
-        .map_err(|e| format!("Failed to restore backup: {}", e))?;
+    fs::copy(&backup_file, &db_path).map_err(|e| format!("Failed to restore backup: {}", e))?;
 
     Ok(RestoreResult {
         success: true,
-        message: format!("Database restored from backup. Previous database saved as {:?}", pre_restore_backup.file_name()),
+        message: format!(
+            "Database restored from backup. Previous database saved as {:?}",
+            pre_restore_backup.file_name()
+        ),
     })
 }
 
@@ -212,8 +212,7 @@ pub fn delete_backup(app: AppHandle, backup_path: String) -> Result<RestoreResul
         });
     }
 
-    fs::remove_file(&backup_file)
-        .map_err(|e| format!("Failed to delete backup: {}", e))?;
+    fs::remove_file(&backup_file).map_err(|e| format!("Failed to delete backup: {}", e))?;
 
     Ok(RestoreResult {
         success: true,
@@ -237,15 +236,15 @@ pub fn export_database(app: AppHandle, export_path: String) -> Result<BackupResu
     }
 
     // Copy database file to export location
-    fs::copy(&db_path, &export_file)
-        .map_err(|e| format!("Failed to export database: {}", e))?;
+    fs::copy(&db_path, &export_file).map_err(|e| format!("Failed to export database: {}", e))?;
 
     // Get file metadata
-    let metadata = fs::metadata(&export_file)
-        .map_err(|e| format!("Failed to get export metadata: {}", e))?;
+    let metadata =
+        fs::metadata(&export_file).map_err(|e| format!("Failed to get export metadata: {}", e))?;
 
     let backup_info = BackupInfo {
-        filename: export_file.file_name()
+        filename: export_file
+            .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default(),
         path: export_file.to_string_lossy().to_string(),
@@ -297,7 +296,8 @@ pub fn get_image_path_prefixes(state: State<'_, AppState>) -> Result<Vec<PathPre
         .map_err(|e| format!("Failed to query images: {}", e))?;
 
     // Extract directory prefixes (up to 3 levels deep)
-    let mut prefix_counts: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut prefix_counts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
 
     for u in urls_list.iter().flatten() {
         let path = PathBuf::from(u);

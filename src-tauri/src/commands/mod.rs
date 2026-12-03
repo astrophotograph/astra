@@ -4,6 +4,7 @@ pub mod astronomy;
 pub mod auto_import;
 pub mod backup;
 pub mod collections;
+pub mod hoardfs;
 pub mod image_process;
 pub mod images;
 pub mod library_scan;
@@ -11,13 +12,12 @@ pub mod plate_solve;
 pub mod publish;
 pub mod scan;
 pub mod schedules;
+pub mod share;
 pub mod skymap;
 pub mod targets;
 pub mod tetra3_db;
-pub mod hoardfs;
-pub mod verify;
-pub mod share;
 pub mod todos;
+pub mod verify;
 
 // Re-export all commands
 pub use astronomy::*;

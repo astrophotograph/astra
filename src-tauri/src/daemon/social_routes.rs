@@ -32,10 +32,7 @@ const MAX_PAGE_LIMIT: u32 = 100;
 
 pub fn routes() -> Router<Arc<DaemonState>> {
     Router::new()
-        .route(
-            "/follow",
-            axum::routing::post(follow).delete(unfollow),
-        )
+        .route("/follow", axum::routing::post(follow).delete(unfollow))
         .route("/is-following", get(is_following))
         .route("/followers/{kind}/{id}", get(followers))
         .route("/following", get(following))
@@ -76,11 +73,9 @@ fn bad_request(msg: impl std::fmt::Display) -> Response {
 fn kith_error(context: &str, e: KithError) -> Response {
     match e {
         KithError::InvalidInput(msg) => bad_request(msg),
-        KithError::NotFound(msg) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": msg })),
-        )
-            .into_response(),
+        KithError::NotFound(msg) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
+        }
         other => super::api::internal(context, other.to_string()),
     }
 }
@@ -106,10 +101,7 @@ pub struct PageParams {
 impl PageParams {
     fn request(self) -> PageRequest {
         PageRequest {
-            limit: self
-                .limit
-                .unwrap_or(DEFAULT_PAGE_LIMIT)
-                .min(MAX_PAGE_LIMIT),
+            limit: self.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT),
             cursor: self.cursor,
         }
     }
@@ -189,8 +181,7 @@ pub async fn unfollow(
     match kith::storage::SubscriptionStore::subscriptions_for(&store, &actor).await {
         Ok(subs) => {
             for sub in subs.iter().filter(|s| s.topic == target) {
-                if let Err(e) =
-                    kith::storage::SubscriptionStore::unsubscribe(&store, &sub.id).await
+                if let Err(e) = kith::storage::SubscriptionStore::unsubscribe(&store, &sub.id).await
                 {
                     return kith_error("social unsubscribe", e);
                 }
@@ -390,10 +381,7 @@ pub async fn list_notifications(
 }
 
 /// GET /api/social/notifications/unread-count
-pub async fn unread_count(
-    State(state): State<Arc<DaemonState>>,
-    user: AuthedUser,
-) -> Response {
+pub async fn unread_count(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
     let recipient = UserId(user.user_id);
     match kith::storage::NotificationStore::unread_count(&state.kith(), &recipient).await {
         Ok(count) => Json(json!({ "count": count })).into_response(),
@@ -491,7 +479,11 @@ mod tests {
             }
             None => Body::empty(),
         };
-        let resp = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let resp = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         let json = if bytes.is_empty() {
@@ -512,7 +504,10 @@ mod tests {
         for (method, uri) in [
             ("POST", "/api/social/follow"),
             ("DELETE", "/api/social/follow"),
-            ("GET", "/api/social/is-following?target_kind=user&target_id=bob"),
+            (
+                "GET",
+                "/api/social/is-following?target_kind=user&target_id=bob",
+            ),
             ("GET", "/api/social/followers/user/bob"),
             ("GET", "/api/social/following"),
             ("GET", "/api/social/mutual/bob"),
@@ -529,7 +524,10 @@ mod tests {
         let (router, state, _token, _tmp) = setup().await;
         state
             .social()
-            .follow(&UserId::from("alice"), &EntityId::user(&UserId::from("bob")))
+            .follow(
+                &UserId::from("alice"),
+                &EntityId::user(&UserId::from("bob")),
+            )
             .await
             .unwrap();
 
@@ -721,7 +719,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         state
             .social()
-            .follow(&UserId::from("bob"), &EntityId::user(&UserId::from("alice")))
+            .follow(
+                &UserId::from("bob"),
+                &EntityId::user(&UserId::from("alice")),
+            )
             .await
             .unwrap();
 

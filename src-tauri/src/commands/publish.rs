@@ -583,8 +583,7 @@ mod tests {
         let c = make_collection(&db, "alice", "My Nebulae!");
 
         let record =
-            publish_collection_core(&db, "alice", &c.id, PublishVisibility::Public, None)
-                .unwrap();
+            publish_collection_core(&db, "alice", &c.id, PublishVisibility::Public, None).unwrap();
         assert_eq!(record.slug, "my-nebulae");
         assert_eq!(record.title, "My Nebulae!");
 
@@ -595,10 +594,11 @@ mod tests {
         assert_eq!(collection.id, c.id);
 
         // Status visible to the owner; republish keeps the slug stable.
-        assert!(get_publish_status_core(&db, "alice", &c.id).unwrap().is_some());
-        let again =
-            publish_collection_core(&db, "alice", &c.id, PublishVisibility::Unlisted, None)
-                .unwrap();
+        assert!(get_publish_status_core(&db, "alice", &c.id)
+            .unwrap()
+            .is_some());
+        let again = publish_collection_core(&db, "alice", &c.id, PublishVisibility::Unlisted, None)
+            .unwrap();
         assert_eq!(again.id, record.id);
         assert_eq!(again.slug, "my-nebulae");
         assert_eq!(again.visibility, "unlisted");
@@ -611,8 +611,9 @@ mod tests {
 
         // Cross-user: bob can't publish or unpublish alice's collection.
         insert_user(&db, "bob");
-        assert!(publish_collection_core(&db, "bob", &c.id, PublishVisibility::Public, None)
-            .is_err());
+        assert!(
+            publish_collection_core(&db, "bob", &c.id, PublishVisibility::Public, None).is_err()
+        );
         assert!(!unpublish_collection_core(&db, "bob", &c.id).unwrap());
     }
 
@@ -626,13 +627,13 @@ mod tests {
         let c2 = make_collection(&db, "alice", "Orion");
         let c3 = make_collection(&db, "bob", "Orion");
 
-        let s1 = publish_collection_core(&db, "alice", &c1.id, PublishVisibility::Public, None)
-            .unwrap();
-        let s2 = publish_collection_core(&db, "alice", &c2.id, PublishVisibility::Public, None)
-            .unwrap();
+        let s1 =
+            publish_collection_core(&db, "alice", &c1.id, PublishVisibility::Public, None).unwrap();
+        let s2 =
+            publish_collection_core(&db, "alice", &c2.id, PublishVisibility::Public, None).unwrap();
         // Same slug is fine for a different user.
-        let s3 = publish_collection_core(&db, "bob", &c3.id, PublishVisibility::Public, None)
-            .unwrap();
+        let s3 =
+            publish_collection_core(&db, "bob", &c3.id, PublishVisibility::Public, None).unwrap();
         assert_eq!(s1.slug, "orion");
         assert_eq!(s2.slug, "orion-2");
         assert_eq!(s3.slug, "orion");
@@ -645,8 +646,7 @@ mod tests {
         let pub_c = make_collection(&db, "alice", "Showcase");
         let unl_c = make_collection(&db, "alice", "Drafts");
 
-        publish_collection_core(&db, "alice", &pub_c.id, PublishVisibility::Public, None)
-            .unwrap();
+        publish_collection_core(&db, "alice", &pub_c.id, PublishVisibility::Public, None).unwrap();
         publish_collection_core(&db, "alice", &unl_c.id, PublishVisibility::Unlisted, None)
             .unwrap();
 
@@ -701,10 +701,11 @@ mod tests {
         let bob_pub = make_collection(&db, "bob", "Orion");
         let alice_unlisted = make_collection(&db, "alice", "Drafts");
 
-        let a = publish_collection_core(&db, "alice", &alice_pub.id, PublishVisibility::Public, None)
+        let a =
+            publish_collection_core(&db, "alice", &alice_pub.id, PublishVisibility::Public, None)
+                .unwrap();
+        let b = publish_collection_core(&db, "bob", &bob_pub.id, PublishVisibility::Public, None)
             .unwrap();
-        let b =
-            publish_collection_core(&db, "bob", &bob_pub.id, PublishVisibility::Public, None).unwrap();
         publish_collection_core(
             &db,
             "alice",
@@ -777,10 +778,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(migrate_legacy_publish_metadata(&db).unwrap(), 1);
-        let (record, _) =
-            resolve_public_collection(&db, "erewhon", "messier-marathon-spring-2026")
-                .unwrap()
-                .unwrap();
+        let (record, _) = resolve_public_collection(&db, "erewhon", "messier-marathon-spring-2026")
+            .unwrap()
+            .unwrap();
         assert_eq!(record.visibility, "public");
         assert_eq!(
             record.published_at.format("%Y-%m-%d").to_string(),

@@ -287,8 +287,8 @@ pub fn relink_library_core(
                 Some((new_path, "remap", verification))
             } else if !options.search_roots.is_empty() {
                 // Strategy 2: auto-search by basename, verified.
-                let index = search_index
-                    .get_or_insert_with(|| index_search_roots(&options.search_roots));
+                let index =
+                    search_index.get_or_insert_with(|| index_search_roots(&options.search_roots));
                 let basename = Path::new(&old_path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -299,9 +299,8 @@ pub fn relink_library_core(
                         candidates
                             .iter()
                             .filter_map(|c| {
-                                verify_candidate(c, &expect).map(|v| {
-                                    (c.to_string_lossy().to_string(), v)
-                                })
+                                verify_candidate(c, &expect)
+                                    .map(|v| (c.to_string_lossy().to_string(), v))
                             })
                             .collect()
                     })
@@ -312,8 +311,7 @@ pub fn relink_library_core(
                     // Hash-verified duplicates are byte-identical copies —
                     // any is correct; take the lexicographically first.
                     verified.truncate(1);
-                    verified[0].1 =
-                        "content hash verified (identical copies exist)".to_string();
+                    verified[0].1 = "content hash verified (identical copies exist)".to_string();
                 }
 
                 match verified.len() {
@@ -377,7 +375,9 @@ pub fn relink_library_core(
         // Apply: rewrite the DB row.
         let mut conn = db.get().map_err(|e| e.to_string())?;
         if let Err(e) = repository::update_image(&mut conn, &image.id, &updates) {
-            report.errors.push(format!("{}: DB update failed: {e}", image.filename));
+            report
+                .errors
+                .push(format!("{}: DB update failed: {e}", image.filename));
             continue;
         }
         report.applied += 1;
@@ -483,8 +483,7 @@ mod tests {
         };
 
         // Dry run: proposes, never writes.
-        let report =
-            relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
+        let report = relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
         assert_eq!(report.unreachable_images, 1);
         assert_eq!(report.proposed.len(), 1);
         assert_eq!(report.proposed[0].method, "remap");
@@ -499,15 +498,13 @@ mod tests {
             dry_run: false,
             ..options
         };
-        let report =
-            relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
+        let report = relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
         assert_eq!(report.applied, 1);
         let relinked = get_image(&pool, &id).url.unwrap();
         assert!(relinked.ends_with("new/Live/M31/stack.fits"));
 
         // Idempotent: nothing unreachable on a re-run.
-        let report =
-            relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
+        let report = relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
         assert_eq!(report.unreachable_images, 0);
         assert_eq!(report.applied, 0);
     }
@@ -529,7 +526,12 @@ mod tests {
             &pool,
             "u1",
             "Stack_16bits.fits",
-            Some(tmp.path().join("gone/Stack_16bits.fits").to_string_lossy().to_string()),
+            Some(
+                tmp.path()
+                    .join("gone/Stack_16bits.fits")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
         );
 
         let options = RelinkOptions {
@@ -537,8 +539,7 @@ mod tests {
             search_roots: vec![tmp.path().join("nas")],
             dry_run: false,
         };
-        let report =
-            relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
+        let report = relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
         assert!(report.proposed.is_empty());
         assert_eq!(report.ambiguous.len(), 1);
         assert_eq!(report.ambiguous[0].candidates.len(), 2);
@@ -559,13 +560,23 @@ mod tests {
             &pool,
             "u1",
             "unique.fits",
-            Some(tmp.path().join("gone/unique.fits").to_string_lossy().to_string()),
+            Some(
+                tmp.path()
+                    .join("gone/unique.fits")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
         );
         make_image(
             &pool,
             "u1",
             "vanished.fits",
-            Some(tmp.path().join("gone/vanished.fits").to_string_lossy().to_string()),
+            Some(
+                tmp.path()
+                    .join("gone/vanished.fits")
+                    .to_string_lossy()
+                    .to_string(),
+            ),
         );
 
         let options = RelinkOptions {
@@ -573,8 +584,7 @@ mod tests {
             search_roots: vec![tmp.path().join("nas")],
             dry_run: false,
         };
-        let report =
-            relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
+        let report = relink_library_core(&pool, None, "u1", &options, |_, _, _| {}).unwrap();
         assert_eq!(report.proposed.len(), 1);
         assert_eq!(report.proposed[0].method, "search");
         assert_eq!(report.lost.len(), 1);

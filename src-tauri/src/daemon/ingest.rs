@@ -152,7 +152,9 @@ impl PushError {
 /// kept only when the server has none yet (placement hint).
 fn merged_metadata(client: Option<&str>, existing: Option<&str>) -> Option<String> {
     let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).ok();
-    let server_hoardfs = existing.and_then(parse).and_then(|v| v.get("hoardfs").cloned());
+    let server_hoardfs = existing
+        .and_then(parse)
+        .and_then(|v| v.get("hoardfs").cloned());
 
     match (client.and_then(parse), server_hoardfs, client) {
         (Some(mut c), Some(h), _) => {
@@ -201,8 +203,11 @@ fn upsert_push(
                     .set((
                         collections::name.eq(&body.collection.name),
                         collections::description.eq(&body.collection.description),
-                        collections::visibility
-                            .eq(body.collection.visibility.as_deref().unwrap_or("private")),
+                        collections::visibility.eq(body
+                            .collection
+                            .visibility
+                            .as_deref()
+                            .unwrap_or("private")),
                         collections::template.eq(&body.collection.template),
                         collections::tags.eq(&body.collection.tags),
                         collections::metadata.eq(&body.collection.metadata),
@@ -218,8 +223,11 @@ fn upsert_push(
                         collections::user_id.eq(user_id),
                         collections::name.eq(&body.collection.name),
                         collections::description.eq(&body.collection.description),
-                        collections::visibility
-                            .eq(body.collection.visibility.as_deref().unwrap_or("private")),
+                        collections::visibility.eq(body
+                            .collection
+                            .visibility
+                            .as_deref()
+                            .unwrap_or("private")),
                         collections::template.eq(&body.collection.template),
                         collections::favorite.eq(false),
                         collections::tags.eq(&body.collection.tags),
@@ -470,8 +478,7 @@ async fn store_asset(
 
     let result = tokio::task::spawn_blocking(move || -> Result<Response, String> {
         let mut conn = db.get().map_err(|e| e.to_string())?;
-        let Some(image) =
-            crate::commands::images::fetch_owned_image(&mut conn, &user_id, &id)?
+        let Some(image) = crate::commands::images::fetch_owned_image(&mut conn, &user_id, &id)?
         else {
             return Ok((
                 StatusCode::NOT_FOUND,
@@ -875,8 +882,7 @@ mod tests {
         hoardfs_core::BlobId::from_hash(blake3::hash(bytes)).to_hex()
     }
 
-    async fn seeded(limits: IngestLimits) -> (Arc<DaemonState>, tempfile::TempDir, String, String)
-    {
+    async fn seeded(limits: IngestLimits) -> (Arc<DaemonState>, tempfile::TempDir, String, String) {
         let tmp = tempfile::tempdir().unwrap();
         let db = test_pool();
         insert_user(&db, "alice");
@@ -995,7 +1001,7 @@ mod tests {
         }
 
         // Variants resolve through the read API.
-        let (status, _, ) = {
+        let (status, _) = {
             let (s, _h, b) = {
                 let resp = router
                     .clone()
@@ -1034,13 +1040,10 @@ mod tests {
             .unwrap()
             .iter()
             .all(|s| s["asset_status"] == "present"));
-        let detail = crate::commands::collections::get_collection_core(
-            &state.db,
-            "alice",
-            &collection_id,
-        )
-        .unwrap()
-        .unwrap();
+        let detail =
+            crate::commands::collections::get_collection_core(&state.db, "alice", &collection_id)
+                .unwrap()
+                .unwrap();
         assert_eq!(detail.description.as_deref(), Some("v2"));
 
         // Re-uploading an identical asset is skipped, no new file version.
@@ -1059,9 +1062,7 @@ mod tests {
         let hfs = state.hoardfs.lock().unwrap();
         let files = hfs.list_files("user-alice", "/").unwrap();
         assert_eq!(files.len(), 10);
-        let info = hfs
-            .get_file_info("user-alice", &files[0].path)
-            .unwrap();
+        let info = hfs.get_file_info("user-alice", &files[0].path).unwrap();
         assert_eq!(info.version_count, 1, "skip path must not create versions");
     }
 
@@ -1099,10 +1100,9 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
         // Nothing was stored.
-        let image =
-            crate::commands::images::get_image_core(&state.db, "alice", &image_ids[0])
-                .unwrap()
-                .unwrap();
+        let image = crate::commands::images::get_image_core(&state.db, "alice", &image_ids[0])
+            .unwrap()
+            .unwrap();
         assert!(image.blob_id.is_none());
     }
 
@@ -1467,14 +1467,28 @@ mod tests {
 
         // Renditions were generated with the store: the thumbnail route
         // serves a JPEG, not the original.
-        let (status, ctype, _) = fetch(&router, &format!("/api/images/{}/thumbnail", image_ids[0]), &alice).await;
+        let (status, ctype, _) = fetch(
+            &router,
+            &format!("/api/images/{}/thumbnail", image_ids[0]),
+            &alice,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(ctype, "image/jpeg");
         {
             let hfs = state.hoardfs.lock().unwrap();
-            let image = crate::commands::images::fetch_owned_image(&mut state.db.get().unwrap(), "alice", &image_ids[0]).unwrap().unwrap();
+            let image = crate::commands::images::fetch_owned_image(
+                &mut state.db.get().unwrap(),
+                "alice",
+                &image_ids[0],
+            )
+            .unwrap()
+            .unwrap();
             let path = crate::commands::hoardfs::resolve_hfs_path(&image).unwrap();
-            assert!(!hfs.list_variants(&tenancy::volume_name("alice"), &path).unwrap().is_empty());
+            assert!(!hfs
+                .list_variants(&tenancy::volume_name("alice"), &path)
+                .unwrap()
+                .is_empty());
         }
 
         // Total over the asset limit → 413 before spooling.
@@ -1536,7 +1550,15 @@ mod tests {
                 { "id": fits_id, "filename": "legacy.fit", "metadata": r#"{"hoardfs":{"hfs_path":"/legacy/legacy.fit"}}"# },
             ],
         });
-        let (status, _) = send(&router, "POST", "/api/push/collections", &alice, body.to_string().into_bytes(), &[]).await;
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/push/collections",
+            &alice,
+            body.to_string().into_bytes(),
+            &[],
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
 
         // Bytes stored the old way: no renditions.
@@ -1546,23 +1568,44 @@ mod tests {
             let hfs = state.hoardfs.lock().unwrap();
             tenancy::ensure_user_volume(&hfs, "alice").unwrap();
             let volume = tenancy::volume_name("alice");
-            hfs.put_file(&volume, "/legacy/legacy.png", &png).await.unwrap();
-            hfs.put_file(&volume, "/legacy/legacy.fit", &fits).await.unwrap();
-            assert!(hfs.list_variants(&volume, "/legacy/legacy.png").unwrap().is_empty());
+            hfs.put_file(&volume, "/legacy/legacy.png", &png)
+                .await
+                .unwrap();
+            hfs.put_file(&volume, "/legacy/legacy.fit", &fits)
+                .await
+                .unwrap();
+            assert!(hfs
+                .list_variants(&volume, "/legacy/legacy.png")
+                .unwrap()
+                .is_empty());
         }
 
-        let (status, ctype, bytes) = fetch(&router, &format!("/api/images/{png_id}/thumbnail"), &alice).await;
+        let (status, ctype, bytes) =
+            fetch(&router, &format!("/api/images/{png_id}/thumbnail"), &alice).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(ctype, "image/jpeg", "generated on first view, not the PNG original");
+        assert_eq!(
+            ctype, "image/jpeg",
+            "generated on first view, not the PNG original"
+        );
         assert!(!bytes.is_empty());
         {
             let hfs = state.hoardfs.lock().unwrap();
-            assert!(!hfs.list_variants(&tenancy::volume_name("alice"), "/legacy/legacy.png").unwrap().is_empty());
+            assert!(!hfs
+                .list_variants(&tenancy::volume_name("alice"), "/legacy/legacy.png")
+                .unwrap()
+                .is_empty());
         }
 
-        let (status, ctype, _) = fetch(&router, &format!("/api/images/{fits_id}/preview"), &alice).await;
-        assert_ne!(ctype, "image/fits", "raw FITS is never served as a rendition");
-        assert!(status == StatusCode::OK || status == StatusCode::NOT_FOUND, "{status}");
+        let (status, ctype, _) =
+            fetch(&router, &format!("/api/images/{fits_id}/preview"), &alice).await;
+        assert_ne!(
+            ctype, "image/fits",
+            "raw FITS is never served as a rendition"
+        );
+        assert!(
+            status == StatusCode::OK || status == StatusCode::NOT_FOUND,
+            "{status}"
+        );
     }
 
     #[test]
@@ -1595,10 +1638,7 @@ mod tests {
         assert!(v.get("old").is_none(), "client wins everywhere else");
 
         // No server placement: client value passes through.
-        assert_eq!(
-            merged_metadata(Some(client), None).as_deref(),
-            Some(client)
-        );
+        assert_eq!(merged_metadata(Some(client), None).as_deref(), Some(client));
         // Server placement survives a client None.
         let kept = merged_metadata(None, Some(server)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&kept).unwrap();

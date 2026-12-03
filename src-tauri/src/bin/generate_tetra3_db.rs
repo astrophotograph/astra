@@ -107,7 +107,10 @@ fn main() {
                 log::info!("Using full-range preset: FOV 0.5° - 30.0° (this will take a while)");
             }
             _ => {
-                eprintln!("Unknown preset: {}. Use 'unified', 'seestar', 'wide', or 'all'.", p);
+                eprintln!(
+                    "Unknown preset: {}. Use 'unified', 'seestar', 'wide', or 'all'.",
+                    p
+                );
                 std::process::exit(1);
             }
         }

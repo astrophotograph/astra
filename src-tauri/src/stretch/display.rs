@@ -220,7 +220,8 @@ mod tests {
     fn parse(payload: &[u8]) -> (serde_json::Value, usize) {
         let header_len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
         assert_eq!(header_len % 4, 0, "header must be 4-byte aligned");
-        let header: serde_json::Value = serde_json::from_slice(&payload[4..4 + header_len]).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_slice(&payload[4..4 + header_len]).unwrap();
         (header, 4 + header_len)
     }
 

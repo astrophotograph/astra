@@ -27,7 +27,9 @@ use super::process::{processable, source_unavailable, PipelineError};
 use super::DaemonState;
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::get_image_core;
-use crate::commands::plate_solve::{load_tetra3_database, read_fits_dimensions, solve_with_tetra3_db};
+use crate::commands::plate_solve::{
+    load_tetra3_database, read_fits_dimensions, solve_with_tetra3_db,
+};
 use crate::db::models::Image;
 use crate::db::tenancy;
 use crate::processing;
@@ -61,7 +63,10 @@ impl Tetra3Cache {
     /// The database at `path`, loading it on first use. Blocking (seconds
     /// on a cold cache): call from `spawn_blocking`. Concurrent first
     /// callers wait on the lock and share the one load.
-    pub fn get_or_load(&self, path: &std::path::Path) -> Result<Arc<tetra3::SolverDatabase>, String> {
+    pub fn get_or_load(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Arc<tetra3::SolverDatabase>, String> {
         let mut slot = self
             .0
             .lock()
@@ -139,7 +144,10 @@ pub async fn solver_capabilities(
 /// a hang, per the provisioning contract (the DB ships via deploy config).
 fn solver_unavailable(state: &DaemonState) -> Response {
     let error = match &state.tetra3_db {
-        None => "plate solving is unavailable: no tetra3 solver database is configured on this server".to_string(),
+        None => {
+            "plate solving is unavailable: no tetra3 solver database is configured on this server"
+                .to_string()
+        }
         Some(p) => format!(
             "plate solving is unavailable: solver database missing at {}",
             p.display()
@@ -291,14 +299,14 @@ pub async fn plate_solve_image(
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     let lookup_id = id.clone();
-    let image =
-        match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &lookup_id)).await
-        {
-            Ok(Ok(Some(image))) => image,
-            Ok(Ok(None)) => return not_found(),
-            Ok(Err(e)) => return internal("solve lookup", e),
-            Err(e) => return internal("solve lookup task", e.to_string()),
-        };
+    let image = match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &lookup_id))
+        .await
+    {
+        Ok(Ok(Some(image))) => image,
+        Ok(Ok(None)) => return not_found(),
+        Ok(Err(e)) => return internal("solve lookup", e),
+        Err(e) => return internal("solve lookup task", e.to_string()),
+    };
 
     if !processable(&image) {
         return (
@@ -384,7 +392,12 @@ pub async fn plate_solve_image(
     let existing_metadata = image.metadata.clone();
     let solve_for_row = solve.clone();
     let updated = tokio::task::spawn_blocking(move || {
-        persist_solve_outcome(&db, &record_id, existing_metadata.as_deref(), &solve_for_row)
+        persist_solve_outcome(
+            &db,
+            &record_id,
+            existing_metadata.as_deref(),
+            &solve_for_row,
+        )
     })
     .await;
     let image = match updated {
@@ -457,16 +470,22 @@ mod tests {
                 visibility: None,
                 location: None,
                 annotations: None,
-                metadata: Some(r#"{"plate_solve_failed":{"solver":"tetra3"},"other":1}"#.to_string()),
+                metadata: Some(
+                    r#"{"plate_solve_failed":{"solver":"tetra3"},"other":1}"#.to_string(),
+                ),
                 thumbnail: None,
             },
         )
         .unwrap();
         let before = image.updated_at;
 
-        let updated =
-            persist_solve_outcome(&pool, &image.id, image.metadata.as_deref(), &fabricated_result(true))
-                .unwrap();
+        let updated = persist_solve_outcome(
+            &pool,
+            &image.id,
+            image.metadata.as_deref(),
+            &fabricated_result(true),
+        )
+        .unwrap();
 
         let meta: serde_json::Value = serde_json::from_str(&updated.metadata.unwrap()).unwrap();
         let ps = &meta["plate_solve"];
@@ -508,7 +527,10 @@ mod tests {
             persist_solve_outcome(&pool, &image.id, None, &fabricated_result(false)).unwrap();
 
         let meta: serde_json::Value = serde_json::from_str(&updated.metadata.unwrap()).unwrap();
-        assert_eq!(meta["plate_solve_failed"]["error_message"], "No match found");
+        assert_eq!(
+            meta["plate_solve_failed"]["error_message"],
+            "No match found"
+        );
         assert!(meta.get("plate_solve").is_none());
         assert!(updated.location.is_none());
     }

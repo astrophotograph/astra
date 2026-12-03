@@ -10,8 +10,13 @@ use std::path::Path;
 use std::sync::mpsc;
 use tauri::{AppHandle, Emitter, Manager, State, Window};
 
-use crate::db::{models::{NewCollection, NewCollectionImage, NewImage, UpdateImage}, repository};
-use crate::python::image_process::{self, ProcessingParams, ProcessingProgress, ProcessingResult, TargetInfo};
+use crate::db::{
+    models::{NewCollection, NewCollectionImage, NewImage, UpdateImage},
+    repository,
+};
+use crate::python::image_process::{
+    self, ProcessingParams, ProcessingProgress, ProcessingResult, TargetInfo,
+};
 use crate::state::AppState;
 
 /// Name of the collection for processed images
@@ -25,8 +30,7 @@ const THUMBNAIL_QUALITY: u8 = 80;
 /// Generate a base64-encoded JPEG thumbnail from an image file
 fn generate_thumbnail(image_path: &Path) -> Result<String, String> {
     // Load the image
-    let img = image::open(image_path)
-        .map_err(|e| format!("Failed to open image: {}", e))?;
+    let img = image::open(image_path).map_err(|e| format!("Failed to open image: {}", e))?;
 
     // Resize to thumbnail, maintaining aspect ratio
     let thumbnail = img.resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
@@ -36,7 +40,8 @@ fn generate_thumbnail(image_path: &Path) -> Result<String, String> {
 
     // Encode as JPEG to a buffer
     let mut buffer = Cursor::new(Vec::new());
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
     encoder
         .encode(
             rgb_image.as_raw(),
@@ -59,8 +64,9 @@ fn get_or_create_processed_collection(
     user_id: &str,
 ) -> Result<String, String> {
     // Try to find existing collection
-    if let Some(collection) = repository::get_collection_by_name(conn, user_id, PROCESSED_COLLECTION_NAME)
-        .map_err(|e| format!("Failed to query collection: {}", e))?
+    if let Some(collection) =
+        repository::get_collection_by_name(conn, user_id, PROCESSED_COLLECTION_NAME)
+            .map_err(|e| format!("Failed to query collection: {}", e))?
     {
         return Ok(collection.id);
     }
@@ -83,7 +89,11 @@ fn get_or_create_processed_collection(
     repository::create_collection(conn, &new_collection)
         .map_err(|e| format!("Failed to create collection: {}", e))?;
 
-    log::info!("Created '{}' collection with ID: {}", PROCESSED_COLLECTION_NAME, collection_id);
+    log::info!(
+        "Created '{}' collection with ID: {}",
+        PROCESSED_COLLECTION_NAME,
+        collection_id
+    );
     Ok(collection_id)
 }
 
@@ -169,7 +179,11 @@ pub async fn process_fits_image(
                 if let Err(e) = repository::update_image(&mut conn, &input.id, &update) {
                     log::warn!("Failed to update fits_url for image {}: {}", input.id, e);
                 } else {
-                    log::info!("Lazily populated fits_url for image {}: {}", input.id, fits_path);
+                    log::info!(
+                        "Lazily populated fits_url for image {}: {}",
+                        input.id,
+                        fits_path
+                    );
                     image.fits_url = Some(fits_path);
                 }
             }
@@ -209,7 +223,10 @@ pub async fn process_fits_image(
         .metadata
         .as_ref()
         .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get("object_name").and_then(|n| n.as_str().map(String::from)));
+        .and_then(|v| {
+            v.get("object_name")
+                .and_then(|n| n.as_str().map(String::from))
+        });
 
     // Also check summary/filename for object name
     let object_name = object_name.or_else(|| image.summary.clone());
@@ -217,7 +234,9 @@ pub async fn process_fits_image(
     // Build processing parameters
     let params = ProcessingParams {
         target_type: input.target_type.unwrap_or_else(|| "auto".to_string()),
-        stretch_method: input.stretch_method.unwrap_or_else(|| "statistical".to_string()),
+        stretch_method: input
+            .stretch_method
+            .unwrap_or_else(|| "statistical".to_string()),
         stretch_factor: input.stretch_factor.unwrap_or(0.15),
         background_removal: input.background_removal.unwrap_or(true),
         star_reduction: input.star_reduction.unwrap_or(false),
@@ -323,10 +342,16 @@ pub async fn process_fits_image(
                     .to_string();
 
                 // Build summary (use original summary with " (Processed)" suffix)
-                let summary = image.summary
+                let summary = image
+                    .summary
                     .as_ref()
                     .map(|s| format!("{} (Processed)", s))
-                    .or_else(|| Some(format!("{} (Processed)", filename.replace("_processed.fits", ""))));
+                    .or_else(|| {
+                        Some(format!(
+                            "{} (Processed)",
+                            filename.replace("_processed.fits", "")
+                        ))
+                    });
 
                 // Build metadata for processed image
                 let processed_metadata = serde_json::json!({
@@ -369,7 +394,9 @@ pub async fn process_fits_image(
                             collection_id: collection_id.clone(),
                             image_id: created_image.id.clone(),
                         };
-                        if let Err(e) = repository::add_image_to_collection(&mut conn, &collection_image) {
+                        if let Err(e) =
+                            repository::add_image_to_collection(&mut conn, &collection_image)
+                        {
                             log::error!("Failed to add image to collection_images: {}", e);
                         }
                         log::info!(
@@ -445,7 +472,9 @@ pub async fn regenerate_preview(
     }
 
     // Generate preview in local app data dir (survives unmounting remote volumes)
-    let preview_dir = app.path().app_data_dir()
+    let preview_dir = app
+        .path()
+        .app_data_dir()
         .map(|d| d.join("previews"))
         .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/astra-previews"));
     let _ = std::fs::create_dir_all(&preview_dir);
@@ -474,10 +503,13 @@ pub async fn regenerate_preview(
             )?;
 
             // Emit event immediately so frontend can show the preview
-            let _ = app_handle.emit("preview-ready", serde_json::json!({
-                "imageId": image_id,
-                "previewPath": result,
-            }));
+            let _ = app_handle.emit(
+                "preview-ready",
+                serde_json::json!({
+                    "imageId": image_id,
+                    "previewPath": result,
+                }),
+            );
 
             Ok::<String, String>(result)
         }
@@ -572,7 +604,9 @@ pub async fn bulk_regenerate_previews(
     sigma: Option<f64>,
 ) -> Result<serde_json::Value, String> {
     let total = image_ids.len();
-    let preview_dir = app.path().app_data_dir()
+    let preview_dir = app
+        .path()
+        .app_data_dir()
         .map(|d| d.join("previews"))
         .unwrap_or_else(|_| std::path::PathBuf::from("/tmp/astra-previews"));
     let _ = std::fs::create_dir_all(&preview_dir);
@@ -589,7 +623,10 @@ pub async fn bulk_regenerate_previews(
     let mut tasks = Vec::new();
 
     for (idx, image_id) in image_ids.into_iter().enumerate() {
-        let permit = semaphore.clone().acquire_owned().await
+        let permit = semaphore
+            .clone()
+            .acquire_owned()
+            .await
             .map_err(|e| format!("Semaphore error: {}", e))?;
 
         let app_h = app.clone();
@@ -646,10 +683,13 @@ pub async fn bulk_regenerate_previews(
                         &params,
                     );
                     if let Ok(ref path) = r {
-                        let _ = app_c.emit("preview-ready", serde_json::json!({
-                            "imageId": img_id,
-                            "previewPath": path,
-                        }));
+                        let _ = app_c.emit(
+                            "preview-ready",
+                            serde_json::json!({
+                                "imageId": img_id,
+                                "previewPath": path,
+                            }),
+                        );
                     }
                     r
                 }
@@ -662,7 +702,9 @@ pub async fn bulk_regenerate_previews(
                     if let Ok(Ok(thumb)) = tokio::task::spawn_blocking({
                         let p = output.clone();
                         move || generate_thumbnail(std::path::Path::new(&p))
-                    }).await {
+                    })
+                    .await
+                    {
                         let update = crate::db::models::UpdateImage {
                             url: Some(output),
                             thumbnail: Some(thumb),
@@ -676,12 +718,15 @@ pub async fn bulk_regenerate_previews(
             };
 
             // Emit progress
-            let _ = app_h.emit("bulk-preview-progress", serde_json::json!({
-                "current": idx + 1,
-                "total": total,
-                "imageId": image_id,
-                "status": if ok { "success" } else { "failed" },
-            }));
+            let _ = app_h.emit(
+                "bulk-preview-progress",
+                serde_json::json!({
+                    "current": idx + 1,
+                    "total": total,
+                    "imageId": image_id,
+                    "status": if ok { "success" } else { "failed" },
+                }),
+            );
 
             (image_id, ok)
         });

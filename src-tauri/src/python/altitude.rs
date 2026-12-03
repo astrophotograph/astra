@@ -47,11 +47,13 @@ pub fn calculate_altitude(
     location: &ObserverLocation,
 ) -> Result<AltitudePoint, String> {
     Python::attach(|py| {
-        let astra_astro = py.import("astra_astro")
+        let astra_astro = py
+            .import("astra_astro")
             .map_err(|e| format!("Failed to import astra_astro: {}", e))?;
 
         // Create ObserverLocation in Python
-        let altitude_module = py.import("astra_astro.altitude")
+        let altitude_module = py
+            .import("astra_astro.altitude")
             .map_err(|e| format!("Failed to import altitude module: {}", e))?;
 
         let py_location = altitude_module
@@ -71,26 +73,31 @@ pub fn calculate_altitude(
             .map_err(|e| format!("Altitude calculation failed: {}", e))?;
 
         // Extract result
-        let dict: &Bound<'_, PyDict> = result.cast()
+        let dict: &Bound<'_, PyDict> = result
+            .cast()
             .map_err(|e| format!("Expected dict result: {}", e))?;
 
         Ok(AltitudePoint {
-            time: dict.get_item("time")
+            time: dict
+                .get_item("time")
                 .map_err(|e| format!("Missing time: {}", e))?
                 .ok_or("Missing time field")?
                 .extract()
                 .map_err(|e| format!("Invalid time: {}", e))?,
-            altitude: dict.get_item("altitude")
+            altitude: dict
+                .get_item("altitude")
                 .map_err(|e| format!("Missing altitude: {}", e))?
                 .ok_or("Missing altitude field")?
                 .extract()
                 .map_err(|e| format!("Invalid altitude: {}", e))?,
-            azimuth: dict.get_item("azimuth")
+            azimuth: dict
+                .get_item("azimuth")
                 .map_err(|e| format!("Missing azimuth: {}", e))?
                 .ok_or("Missing azimuth field")?
                 .extract()
                 .map_err(|e| format!("Invalid azimuth: {}", e))?,
-            compass_direction: dict.get_item("compassDirection")
+            compass_direction: dict
+                .get_item("compassDirection")
                 .map_err(|e| format!("Missing compassDirection: {}", e))?
                 .ok_or("Missing compassDirection field")?
                 .extract()
@@ -108,7 +115,8 @@ pub fn calculate_altitude_data(
     interval_minutes: Option<i32>,
 ) -> Result<Vec<AltitudePoint>, String> {
     Python::attach(|py| {
-        let altitude_module = py.import("astra_astro.altitude")
+        let altitude_module = py
+            .import("astra_astro.altitude")
             .map_err(|e| format!("Failed to import altitude module: {}", e))?;
 
         // Create ObserverLocation in Python
@@ -125,14 +133,17 @@ pub fn calculate_altitude_data(
 
         // Build kwargs
         let kwargs = PyDict::new(py);
-        kwargs.set_item("location", py_location)
+        kwargs
+            .set_item("location", py_location)
             .map_err(|e| format!("Failed to set location: {}", e))?;
         if let Some(duration) = duration_hours {
-            kwargs.set_item("duration_hours", duration)
+            kwargs
+                .set_item("duration_hours", duration)
                 .map_err(|e| format!("Failed to set duration_hours: {}", e))?;
         }
         if let Some(interval) = interval_minutes {
-            kwargs.set_item("interval_minutes", interval)
+            kwargs
+                .set_item("interval_minutes", interval)
                 .map_err(|e| format!("Failed to set interval_minutes: {}", e))?;
         }
 
@@ -144,31 +155,37 @@ pub fn calculate_altitude_data(
             .map_err(|e| format!("Altitude data calculation failed: {}", e))?;
 
         // Extract result list
-        let list: &Bound<'_, PyList> = result.cast()
+        let list: &Bound<'_, PyList> = result
+            .cast()
             .map_err(|e| format!("Expected list result: {}", e))?;
 
         let mut points = Vec::new();
         for item in list.iter() {
-            let dict: &Bound<'_, PyDict> = item.cast()
+            let dict: &Bound<'_, PyDict> = item
+                .cast()
                 .map_err(|e| format!("Expected dict item: {}", e))?;
 
             points.push(AltitudePoint {
-                time: dict.get_item("time")
+                time: dict
+                    .get_item("time")
                     .map_err(|e| format!("Missing time: {}", e))?
                     .ok_or("Missing time field")?
                     .extract()
                     .map_err(|e| format!("Invalid time: {}", e))?,
-                altitude: dict.get_item("altitude")
+                altitude: dict
+                    .get_item("altitude")
                     .map_err(|e| format!("Missing altitude: {}", e))?
                     .ok_or("Missing altitude field")?
                     .extract()
                     .map_err(|e| format!("Invalid altitude: {}", e))?,
-                azimuth: dict.get_item("azimuth")
+                azimuth: dict
+                    .get_item("azimuth")
                     .map_err(|e| format!("Missing azimuth: {}", e))?
                     .ok_or("Missing azimuth field")?
                     .extract()
                     .map_err(|e| format!("Invalid azimuth: {}", e))?,
-                compass_direction: dict.get_item("compassDirection")
+                compass_direction: dict
+                    .get_item("compassDirection")
                     .map_err(|e| format!("Missing compassDirection: {}", e))?
                     .ok_or("Missing compassDirection field")?
                     .extract()
@@ -183,7 +200,8 @@ pub fn calculate_altitude_data(
 /// Get sunrise, sunset, and twilight times for a location
 pub fn get_sun_times(location: &ObserverLocation) -> Result<SunTimes, String> {
     Python::attach(|py| {
-        let altitude_module = py.import("astra_astro.altitude")
+        let altitude_module = py
+            .import("astra_astro.altitude")
             .map_err(|e| format!("Failed to import altitude module: {}", e))?;
 
         // Create ObserverLocation in Python
@@ -204,18 +222,51 @@ pub fn get_sun_times(location: &ObserverLocation) -> Result<SunTimes, String> {
             .map_err(|e| format!("Sun times calculation failed: {}", e))?;
 
         // Extract result
-        let dict: &Bound<'_, PyDict> = result.cast()
+        let dict: &Bound<'_, PyDict> = result
+            .cast()
             .map_err(|e| format!("Expected dict result: {}", e))?;
 
         Ok(SunTimes {
-            sunrise: dict.get_item("sunrise").ok().flatten().and_then(|v| v.extract().ok()),
-            sunset: dict.get_item("sunset").ok().flatten().and_then(|v| v.extract().ok()),
-            civil_twilight_start: dict.get_item("civilTwilightStart").ok().flatten().and_then(|v| v.extract().ok()),
-            civil_twilight_end: dict.get_item("civilTwilightEnd").ok().flatten().and_then(|v| v.extract().ok()),
-            nautical_twilight_start: dict.get_item("nauticalTwilightStart").ok().flatten().and_then(|v| v.extract().ok()),
-            nautical_twilight_end: dict.get_item("nauticalTwilightEnd").ok().flatten().and_then(|v| v.extract().ok()),
-            astronomical_twilight_start: dict.get_item("astronomicalTwilightStart").ok().flatten().and_then(|v| v.extract().ok()),
-            astronomical_twilight_end: dict.get_item("astronomicalTwilightEnd").ok().flatten().and_then(|v| v.extract().ok()),
+            sunrise: dict
+                .get_item("sunrise")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            sunset: dict
+                .get_item("sunset")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            civil_twilight_start: dict
+                .get_item("civilTwilightStart")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            civil_twilight_end: dict
+                .get_item("civilTwilightEnd")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            nautical_twilight_start: dict
+                .get_item("nauticalTwilightStart")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            nautical_twilight_end: dict
+                .get_item("nauticalTwilightEnd")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            astronomical_twilight_start: dict
+                .get_item("astronomicalTwilightStart")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            astronomical_twilight_end: dict
+                .get_item("astronomicalTwilightEnd")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
         })
     })
 }

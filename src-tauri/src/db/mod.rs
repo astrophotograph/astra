@@ -189,64 +189,61 @@ mod tests {
             #[diesel(sql_type = Text)]
             kind: String,
         }
-        let edge_kinds: Vec<String> = sql_query(
-            "SELECT edge_kind AS kind FROM kith_edges ORDER BY 1",
-        )
-        .load::<Kind>(&mut conn)
-        .unwrap()
-        .into_iter()
-        .map(|k| k.kind)
-        .collect();
+        let edge_kinds: Vec<String> =
+            sql_query("SELECT edge_kind AS kind FROM kith_edges ORDER BY 1")
+                .load::<Kind>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.kind)
+                .collect();
         assert_eq!(
             edge_kinds,
             ["circle:close:friends", "follow", "vouch:identity"]
         );
 
-        let target_kinds: Vec<String> = sql_query(
-            "SELECT DISTINCT target_kind AS kind FROM kith_edges ORDER BY 1",
-        )
-        .load::<Kind>(&mut conn)
-        .unwrap()
-        .into_iter()
-        .map(|k| k.kind)
-        .collect();
+        let target_kinds: Vec<String> =
+            sql_query("SELECT DISTINCT target_kind AS kind FROM kith_edges ORDER BY 1")
+                .load::<Kind>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.kind)
+                .collect();
         assert_eq!(target_kinds, ["custom:room", "user"]);
 
-        let topic_kind: Vec<String> = sql_query(
-            "SELECT topic_kind AS kind FROM kith_subscriptions",
-        )
-        .load::<Kind>(&mut conn)
-        .unwrap()
-        .into_iter()
-        .map(|k| k.kind)
-        .collect();
+        let topic_kind: Vec<String> =
+            sql_query("SELECT topic_kind AS kind FROM kith_subscriptions")
+                .load::<Kind>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.kind)
+                .collect();
         assert_eq!(topic_kind, ["object"]);
 
-        let entity_kind: Vec<String> = sql_query(
-            "SELECT entity_kind AS kind FROM kith_notifications",
-        )
-        .load::<Kind>(&mut conn)
-        .unwrap()
-        .into_iter()
-        .map(|k| k.kind)
-        .collect();
+        let entity_kind: Vec<String> =
+            sql_query("SELECT entity_kind AS kind FROM kith_notifications")
+                .load::<Kind>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.kind)
+                .collect();
         assert_eq!(entity_kind, ["user"]);
 
         // event_kind is not part of the codec and stays serde-JSON.
-        let event_kind: Vec<String> = sql_query(
-            "SELECT event_kind AS kind FROM kith_notifications",
-        )
-        .load::<Kind>(&mut conn)
-        .unwrap()
-        .into_iter()
-        .map(|k| k.kind)
-        .collect();
+        let event_kind: Vec<String> =
+            sql_query("SELECT event_kind AS kind FROM kith_notifications")
+                .load::<Kind>(&mut conn)
+                .unwrap()
+                .into_iter()
+                .map(|k| k.kind)
+                .collect();
         assert_eq!(event_kind, ["\"NewContent\""]);
     }
 }
 
 /// Initialize the database with a connection pool
-pub fn init_database(database_path: &PathBuf) -> Result<DbPool, Box<dyn std::error::Error + Send + Sync>> {
+pub fn init_database(
+    database_path: &PathBuf,
+) -> Result<DbPool, Box<dyn std::error::Error + Send + Sync>> {
     let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
 
     // Enable WAL once, on a lone connection, before the pool exists: WAL is

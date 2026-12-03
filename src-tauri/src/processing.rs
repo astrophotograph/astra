@@ -118,13 +118,14 @@ fn known_object(normalized: &str) -> Option<TargetType> {
         | "NGC 6960" | "IC 1805" | "IC 1848" | "IC 434" => TargetType::EmissionNebula,
         "M78" => TargetType::ReflectionNebula,
         "M27" | "M57" | "M76" | "M97" | "NGC 6543" | "NGC 7293" => TargetType::PlanetaryNebula,
-        "M31" | "M32" | "M33" | "M51" | "M81" | "M82" | "M101" | "M104" | "NGC 253"
-        | "NGC 891" => TargetType::Galaxy,
+        "M31" | "M32" | "M33" | "M51" | "M81" | "M82" | "M101" | "M104" | "NGC 253" | "NGC 891" => {
+            TargetType::Galaxy
+        }
         "M2" | "M3" | "M5" | "M13" | "M15" | "M22" | "M92" | "NGC 5139" => {
             TargetType::GlobularCluster
         }
-        "M6" | "M7" | "M11" | "M35" | "M36" | "M37" | "M38" | "M44" | "M45" | "M67"
-        | "NGC 869" | "NGC 884" => TargetType::OpenCluster,
+        "M6" | "M7" | "M11" | "M35" | "M36" | "M37" | "M38" | "M44" | "M45" | "M67" | "NGC 869"
+        | "NGC 884" => TargetType::OpenCluster,
         _ => return None,
     })
 }
@@ -141,12 +142,10 @@ fn catalog_number(name: &str, prefix: &str, extra: &[char]) -> bool {
 fn known_pattern(normalized: &str) -> Option<(TargetType, f64)> {
     // Sharpless: "SH" [spaces] "2" [spaces/dashes] digits
     let sharpless = normalized.strip_prefix("SH").is_some_and(|rest| {
-        rest.trim_start()
-            .strip_prefix('2')
-            .is_some_and(|rest| {
-                rest.trim_start_matches([' ', '-'])
-                    .starts_with(|c: char| c.is_ascii_digit())
-            })
+        rest.trim_start().strip_prefix('2').is_some_and(|rest| {
+            rest.trim_start_matches([' ', '-'])
+                .starts_with(|c: char| c.is_ascii_digit())
+        })
     });
     if sharpless {
         return Some((TargetType::EmissionNebula, 0.9));
@@ -282,7 +281,9 @@ pub fn process_fits_bytes(
     params: &ProcessingParams,
     object_name: Option<&str>,
 ) -> Result<ProcessedImage, String> {
-    with_temp_fits(fits_bytes, |tmp| process_fits_file(tmp, params, object_name))
+    with_temp_fits(fits_bytes, |tmp| {
+        process_fits_file(tmp, params, object_name)
+    })
 }
 
 /// Apply the desktop live-stretch parameters over FITS bytes: the exact
@@ -407,7 +408,11 @@ fn process_fits_file(
 
 /// Resize (if needed) and JPEG-encode, matching the FITS variant
 /// generator's quality settings.
-fn encode_jpeg(rgb: &image::RgbImage, max_dim: u32, quality: u8) -> Result<(Vec<u8>, (u32, u32)), String> {
+fn encode_jpeg(
+    rgb: &image::RgbImage,
+    max_dim: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, (u32, u32)), String> {
     let (w, h) = (rgb.width(), rgb.height());
     let resized;
     let out = if w > max_dim || h > max_dim {
@@ -466,7 +471,10 @@ mod tests {
     #[test]
     fn m78_is_reflection_not_pattern_b() {
         // "M78" must hit the known-objects table, not fall through
-        assert_eq!(classify_target_native("M78").target_type, "reflection_nebula");
+        assert_eq!(
+            classify_target_native("M78").target_type,
+            "reflection_nebula"
+        );
     }
 
     #[test]

@@ -18,9 +18,7 @@ pub fn get_user_by_id(conn: &mut SqliteConnection, user_id: &str) -> QueryResult
 }
 
 pub fn get_default_user(conn: &mut SqliteConnection) -> QueryResult<User> {
-    users::table
-        .filter(users::id.eq("local-user"))
-        .first(conn)
+    users::table.filter(users::id.eq("local-user")).first(conn)
 }
 
 pub fn update_user(
@@ -97,8 +95,10 @@ pub fn update_collection(
 
 pub fn delete_collection(conn: &mut SqliteConnection, collection_id: &str) -> QueryResult<usize> {
     // Also delete from collection_images join table (cascade should handle this, but be explicit)
-    diesel::delete(collection_images::table.filter(collection_images::collection_id.eq(collection_id)))
-        .execute(conn)?;
+    diesel::delete(
+        collection_images::table.filter(collection_images::collection_id.eq(collection_id)),
+    )
+    .execute(conn)?;
     diesel::delete(collections::table.filter(collections::id.eq(collection_id))).execute(conn)
 }
 
@@ -141,20 +141,14 @@ pub fn get_images_by_collection(
         .load(conn)
 }
 
-pub fn get_image_by_id(
-    conn: &mut SqliteConnection,
-    image_id: &str,
-) -> QueryResult<Option<Image>> {
+pub fn get_image_by_id(conn: &mut SqliteConnection, image_id: &str) -> QueryResult<Option<Image>> {
     images::table
         .filter(images::id.eq(image_id))
         .first(conn)
         .optional()
 }
 
-pub fn get_image_by_url(
-    conn: &mut SqliteConnection,
-    url: &str,
-) -> QueryResult<Option<Image>> {
+pub fn get_image_by_url(conn: &mut SqliteConnection, url: &str) -> QueryResult<Option<Image>> {
     images::table
         .filter(images::url.eq(url))
         .first(conn)
@@ -162,10 +156,7 @@ pub fn get_image_by_url(
 }
 
 /// Get all image URLs for a user (for efficient duplicate checking during bulk import)
-pub fn get_all_image_urls(
-    conn: &mut SqliteConnection,
-    user_id: &str,
-) -> QueryResult<Vec<String>> {
+pub fn get_all_image_urls(conn: &mut SqliteConnection, user_id: &str) -> QueryResult<Vec<String>> {
     images::table
         .filter(images::user_id.eq(user_id))
         .filter(images::url.is_not_null())
@@ -175,10 +166,7 @@ pub fn get_all_image_urls(
 }
 
 /// Get all FITS URLs for a user (for efficient duplicate checking during auto-import)
-pub fn get_all_fits_urls(
-    conn: &mut SqliteConnection,
-    user_id: &str,
-) -> QueryResult<Vec<String>> {
+pub fn get_all_fits_urls(conn: &mut SqliteConnection, user_id: &str) -> QueryResult<Vec<String>> {
     images::table
         .filter(images::user_id.eq(user_id))
         .filter(images::fits_url.is_not_null())
@@ -212,15 +200,15 @@ pub fn get_all_collection_image_pairs(
     conn: &mut SqliteConnection,
 ) -> QueryResult<Vec<(String, String)>> {
     collection_images::table
-        .select((collection_images::collection_id, collection_images::image_id))
+        .select((
+            collection_images::collection_id,
+            collection_images::image_id,
+        ))
         .load(conn)
 }
 
 /// Get image ID by URL (returns just the ID for efficiency)
-pub fn get_image_id_by_url(
-    conn: &mut SqliteConnection,
-    url: &str,
-) -> QueryResult<Option<String>> {
+pub fn get_image_id_by_url(conn: &mut SqliteConnection, url: &str) -> QueryResult<Option<String>> {
     images::table
         .filter(images::url.eq(url))
         .select(images::id)
@@ -294,7 +282,10 @@ pub fn get_collection_image_ids(
     conn: &mut SqliteConnection,
     collection_id: &str,
 ) -> QueryResult<Vec<String>> {
-    log::info!("get_collection_image_ids: querying for collection_id {}", collection_id);
+    log::info!(
+        "get_collection_image_ids: querying for collection_id {}",
+        collection_id
+    );
     let result = collection_images::table
         .filter(collection_images::collection_id.eq(collection_id))
         .select(collection_images::image_id)
@@ -325,9 +316,16 @@ pub fn get_images_in_collection(
     conn: &mut SqliteConnection,
     collection_id: &str,
 ) -> QueryResult<Vec<Image>> {
-    log::info!("get_images_in_collection: looking up image_ids for collection {}", collection_id);
+    log::info!(
+        "get_images_in_collection: looking up image_ids for collection {}",
+        collection_id
+    );
     let image_ids = get_collection_image_ids(conn, collection_id)?;
-    log::info!("get_images_in_collection: found {} image_ids: {:?}", image_ids.len(), image_ids);
+    log::info!(
+        "get_images_in_collection: found {} image_ids: {:?}",
+        image_ids.len(),
+        image_ids
+    );
 
     if image_ids.is_empty() {
         log::info!("get_images_in_collection: no images found, returning empty vec");
@@ -341,7 +339,10 @@ pub fn get_images_in_collection(
         .load(conn);
 
     match &result {
-        Ok(imgs) => log::info!("get_images_in_collection: query returned {} images", imgs.len()),
+        Ok(imgs) => log::info!(
+            "get_images_in_collection: query returned {} images",
+            imgs.len()
+        ),
         Err(e) => log::error!("get_images_in_collection: query error: {}", e),
     }
 
@@ -595,7 +596,10 @@ pub fn update_schedule(
         if let Some(schedule) = get_schedule_by_id(conn, schedule_id)? {
             // Determine which equipment_id to match:
             // If update has equipment_id set, use that; otherwise use the existing schedule's equipment_id
-            let effective_equipment_id = update.equipment_id.as_ref().or(schedule.equipment_id.as_ref());
+            let effective_equipment_id = update
+                .equipment_id
+                .as_ref()
+                .or(schedule.equipment_id.as_ref());
 
             if let Some(eq_id) = effective_equipment_id {
                 // Deactivate schedules with the same equipment_id (excluding this one)
@@ -765,8 +769,9 @@ pub fn search_images_by_target(
     images::table
         .filter(images::user_id.eq(user_id))
         .filter(
-            images::summary.like(&pattern)
-                .or(images::annotations.like(&pattern))
+            images::summary
+                .like(&pattern)
+                .or(images::annotations.like(&pattern)),
         )
         .order(images::created_at.desc())
         .load(conn)
@@ -795,7 +800,8 @@ pub fn get_images_by_target(
         .load(conn)?;
 
     // Merge results, avoiding duplicates
-    let existing_ids: std::collections::HashSet<String> = results.iter().map(|i| i.id.clone()).collect();
+    let existing_ids: std::collections::HashSet<String> =
+        results.iter().map(|i| i.id.clone()).collect();
     for image in annotation_results {
         if !existing_ids.contains(&image.id) {
             results.push(image);
@@ -856,8 +862,7 @@ pub fn set_scan_roots(
     paths: &[String],
 ) -> QueryResult<()> {
     conn.transaction(|conn| {
-        diesel::delete(scan_roots::table.filter(scan_roots::user_id.eq(user_id)))
-            .execute(conn)?;
+        diesel::delete(scan_roots::table.filter(scan_roots::user_id.eq(user_id))).execute(conn)?;
         for path in paths {
             add_scan_root(conn, user_id, path)?;
         }
@@ -1329,7 +1334,9 @@ mod tests {
             .unwrap();
         }
         // The newest (last inserted) image is the natural cover; hide it.
-        let cover_before = get_collection_cover_image_id(&mut conn, "coll-1").unwrap().unwrap();
+        let cover_before = get_collection_cover_image_id(&mut conn, "coll-1")
+            .unwrap()
+            .unwrap();
         diesel::update(images::table.find(&cover_before))
             .set(images::hidden.eq(true))
             .execute(&mut conn)
@@ -1337,12 +1344,19 @@ mod tests {
 
         let published = get_images_in_collection(&mut conn, "coll-1").unwrap();
         assert_eq!(published.len(), 2);
-        assert!(published.iter().all(|img| img.id != cover_before && !img.hidden));
+        assert!(published
+            .iter()
+            .all(|img| img.id != cover_before && !img.hidden));
         assert_ne!(
-            get_collection_cover_image_id(&mut conn, "coll-1").unwrap().as_deref(),
+            get_collection_cover_image_id(&mut conn, "coll-1")
+                .unwrap()
+                .as_deref(),
             Some(cover_before.as_str())
         );
-        assert_eq!(count_visible_images_in_collection(&mut conn, "coll-1").unwrap(), 2);
+        assert_eq!(
+            count_visible_images_in_collection(&mut conn, "coll-1").unwrap(),
+            2
+        );
         // Still a member of the collection as far as the owner is concerned.
         assert_eq!(get_collection_image_count(&mut conn, "coll-1").unwrap(), 3);
     }

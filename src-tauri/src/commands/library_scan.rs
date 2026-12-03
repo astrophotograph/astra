@@ -30,10 +30,7 @@ fn load_known_urls(
         .map_err(|e| e.to_string())?
         .into_iter()
         .collect();
-    urls.extend(
-        repository::get_all_fits_urls(conn, user_id)
-            .map_err(|e| e.to_string())?,
-    );
+    urls.extend(repository::get_all_fits_urls(conn, user_id).map_err(|e| e.to_string())?);
     Ok(urls)
 }
 
@@ -141,9 +138,7 @@ pub async fn set_scan_roots(
 /// candidate roots with contributing-image counts, WITHOUT persisting anything.
 /// The UI uses this to bootstrap the curated list.
 #[tauri::command]
-pub async fn derive_scan_roots(
-    state: State<'_, AppState>,
-) -> Result<Vec<ScanScopeEntry>, String> {
+pub async fn derive_scan_roots(state: State<'_, AppState>) -> Result<Vec<ScanScopeEntry>, String> {
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
     let known_urls = load_known_urls(&mut conn, &state.user_id)?;
     let mut entries: Vec<ScanScopeEntry> = derive_roots_from_urls(&known_urls)
@@ -223,8 +218,8 @@ pub struct ImageStats {
 #[tauri::command]
 pub async fn get_image_stats(state: State<'_, AppState>) -> Result<ImageStats, String> {
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
-    let total_images = repository::count_images_by_user(&mut conn, &state.user_id)
-        .map_err(|e| e.to_string())?;
+    let total_images =
+        repository::count_images_by_user(&mut conn, &state.user_id).map_err(|e| e.to_string())?;
     let stacked_images = repository::count_stacked_images_by_user(&mut conn, &state.user_id)
         .map_err(|e| e.to_string())?;
     Ok(ImageStats {
@@ -468,14 +463,16 @@ mod tests {
             vec!["/other"]
         );
 
-        repository::set_scan_roots(&mut conn, "u1", &["/b".to_string(), "/a".to_string()])
-            .unwrap();
+        repository::set_scan_roots(&mut conn, "u1", &["/b".to_string(), "/a".to_string()]).unwrap();
         assert_eq!(
             repository::get_scan_roots(&mut conn, "u1").unwrap(),
             vec!["/a", "/b"]
         );
 
-        assert_eq!(repository::remove_scan_root(&mut conn, "u1", "/a").unwrap(), 1);
+        assert_eq!(
+            repository::remove_scan_root(&mut conn, "u1", "/a").unwrap(),
+            1
+        );
         assert_eq!(
             repository::get_scan_roots(&mut conn, "u1").unwrap(),
             vec!["/b"]
@@ -495,8 +492,7 @@ mod tests {
         repository::add_scan_root(&mut conn, "u1", "/roots/a").unwrap();
 
         // Explicit paths win even when roots exist
-        let dirs =
-            resolve_scan_dirs(&mut conn, "u1", Some(vec!["/explicit".to_string()])).unwrap();
+        let dirs = resolve_scan_dirs(&mut conn, "u1", Some(vec!["/explicit".to_string()])).unwrap();
         assert_eq!(dirs, vec![PathBuf::from("/explicit")]);
 
         // None → persisted roots
@@ -525,12 +521,8 @@ mod tests {
         std::fs::create_dir_all(&deep).unwrap();
 
         let mut urls = HashSet::new();
-        urls.insert(
-            deep.join("stacked1.fits").to_string_lossy().to_string(),
-        );
-        urls.insert(
-            deep.join("stacked2.fits").to_string_lossy().to_string(),
-        );
+        urls.insert(deep.join("stacked1.fits").to_string_lossy().to_string());
+        urls.insert(deep.join("stacked2.fits").to_string_lossy().to_string());
 
         let contributions = derive_roots_from_urls(&urls);
         let expected_root = tmp.path().join("captures/2026-08");

@@ -233,20 +233,12 @@ pub fn solve_image(
             .and_then(|v| v.extract().ok());
 
         // Extract raw WCS params if present
-        let wcs: Option<serde_json::Value> = dict
-            .get_item("wcs")
-            .ok()
-            .flatten()
-            .and_then(|v| {
-                // Convert Python dict to serde_json::Value via JSON string
-                let json_mod = py.import("json").ok()?;
-                let json_str: String = json_mod
-                    .call_method1("dumps", (v,))
-                    .ok()?
-                    .extract()
-                    .ok()?;
-                serde_json::from_str(&json_str).ok()
-            });
+        let wcs: Option<serde_json::Value> = dict.get_item("wcs").ok().flatten().and_then(|v| {
+            // Convert Python dict to serde_json::Value via JSON string
+            let json_mod = py.import("json").ok()?;
+            let json_str: String = json_mod.call_method1("dumps", (v,)).ok()?.extract().ok()?;
+            serde_json::from_str(&json_str).ok()
+        });
 
         Ok(PlateSolveResult {
             success,
@@ -310,9 +302,8 @@ pub fn detect_solvers() -> Result<std::collections::HashMap<String, SolverInfo>,
             .call_method0("detect_solvers")
             .map_err(|e| format!("detect_solvers failed: {}", e))?;
 
-        let dict: &Bound<'_, PyDict> = result
-            .cast()
-            .map_err(|e| format!("Expected dict: {}", e))?;
+        let dict: &Bound<'_, PyDict> =
+            result.cast().map_err(|e| format!("Expected dict: {}", e))?;
 
         let mut solvers = std::collections::HashMap::new();
         for (key, value) in dict.iter() {
@@ -322,18 +313,31 @@ pub fn detect_solvers() -> Result<std::collections::HashMap<String, SolverInfo>,
                 .map_err(|e| format!("Expected dict for solver info: {}", e))?;
 
             let available: bool = info_dict
-                .get_item("available").ok().flatten()
+                .get_item("available")
+                .ok()
+                .flatten()
                 .and_then(|v| v.extract().ok())
                 .unwrap_or(false);
             let version: Option<String> = info_dict
-                .get_item("version").ok().flatten()
+                .get_item("version")
+                .ok()
+                .flatten()
                 .and_then(|v| v.extract().ok());
             let details: String = info_dict
-                .get_item("details").ok().flatten()
+                .get_item("details")
+                .ok()
+                .flatten()
                 .and_then(|v| v.extract().ok())
                 .unwrap_or_default();
 
-            solvers.insert(name, SolverInfo { available, version, details });
+            solvers.insert(
+                name,
+                SolverInfo {
+                    available,
+                    version,
+                    details,
+                },
+            );
         }
 
         Ok(solvers)
@@ -351,21 +355,62 @@ pub fn extract_solve_hints(image_path: &str) -> Result<SolveHints, String> {
             .call_method1("extract_solve_hints", (image_path,))
             .map_err(|e| format!("extract_solve_hints failed: {}", e))?;
 
-        let dict: &Bound<'_, PyDict> = result
-            .cast()
-            .map_err(|e| format!("Expected dict: {}", e))?;
+        let dict: &Bound<'_, PyDict> =
+            result.cast().map_err(|e| format!("Expected dict: {}", e))?;
 
         Ok(SolveHints {
-            scale_arcsec: dict.get_item("scale_arcsec").ok().flatten().and_then(|v| v.extract().ok()),
-            scale_lower: dict.get_item("scale_lower").ok().flatten().and_then(|v| v.extract().ok()),
-            scale_upper: dict.get_item("scale_upper").ok().flatten().and_then(|v| v.extract().ok()),
-            ra_hint: dict.get_item("ra_hint").ok().flatten().and_then(|v| v.extract().ok()),
-            dec_hint: dict.get_item("dec_hint").ok().flatten().and_then(|v| v.extract().ok()),
-            fov_deg: dict.get_item("fov_deg").ok().flatten().and_then(|v| v.extract().ok()),
-            focal_length_mm: dict.get_item("focal_length_mm").ok().flatten().and_then(|v| v.extract().ok()),
-            pixel_size_um: dict.get_item("pixel_size_um").ok().flatten().and_then(|v| v.extract().ok()),
-            image_width: dict.get_item("image_width").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or(0),
-            image_height: dict.get_item("image_height").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or(0),
+            scale_arcsec: dict
+                .get_item("scale_arcsec")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            scale_lower: dict
+                .get_item("scale_lower")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            scale_upper: dict
+                .get_item("scale_upper")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            ra_hint: dict
+                .get_item("ra_hint")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            dec_hint: dict
+                .get_item("dec_hint")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            fov_deg: dict
+                .get_item("fov_deg")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            focal_length_mm: dict
+                .get_item("focal_length_mm")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            pixel_size_um: dict
+                .get_item("pixel_size_um")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok()),
+            image_width: dict
+                .get_item("image_width")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok())
+                .unwrap_or(0),
+            image_height: dict
+                .get_item("image_height")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok())
+                .unwrap_or(0),
         })
     })
 }
@@ -440,7 +485,8 @@ pub fn query_objects_in_fov(
                 d.set_item("imageHeight", sr.image_height).ok();
                 // Pass raw WCS params if available — convert JSON to Python dict
                 if let Some(ref wcs) = sr.wcs {
-                    let json_mod = py.import("json")
+                    let json_mod = py
+                        .import("json")
                         .map_err(|e| format!("Failed to import json: {}", e))?;
                     let wcs_str = serde_json::to_string(wcs).unwrap_or_default();
                     let py_wcs = json_mod
@@ -529,9 +575,21 @@ pub fn query_objects_in_fov(
                 .flatten()
                 .and_then(|v| v.extract().ok());
 
-            let pixel_x: Option<f64> = dict.get_item("pixelX").ok().flatten().and_then(|v| v.extract().ok());
-            let pixel_y: Option<f64> = dict.get_item("pixelY").ok().flatten().and_then(|v| v.extract().ok());
-            let radius_px: Option<f64> = dict.get_item("radiusPx").ok().flatten().and_then(|v| v.extract().ok());
+            let pixel_x: Option<f64> = dict
+                .get_item("pixelX")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok());
+            let pixel_y: Option<f64> = dict
+                .get_item("pixelY")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok());
+            let radius_px: Option<f64> = dict
+                .get_item("radiusPx")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok());
 
             objects.push(CatalogObject {
                 name,

@@ -15,8 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::db::repository;
 use crate::db::DbPool;
-use crate::share::daemon_client::DaemonClient;
 use crate::share::config;
+use crate::share::daemon_client::DaemonClient;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,10 +111,12 @@ pub fn configure_gallery_daemon(
 
 #[tauri::command]
 pub fn get_gallery_daemon_config(app: AppHandle) -> Result<Option<GalleryDaemonStatus>, String> {
-    Ok(config::load_config(&data_dir(&app)?)?.map(|cfg| GalleryDaemonStatus {
-        base_url: cfg.base_url,
-        has_token: !cfg.token.is_empty(),
-    }))
+    Ok(
+        config::load_config(&data_dir(&app)?)?.map(|cfg| GalleryDaemonStatus {
+            base_url: cfg.base_url,
+            has_token: !cfg.token.is_empty(),
+        }),
+    )
 }
 
 /// Verify the configured daemon + token; returns the @handle it maps to.
@@ -215,7 +217,10 @@ pub async fn push_and_publish_core(
 
     let mut images_uploaded = 0usize;
     let mut uploaded_ids = Vec::new();
-    let to_upload: Vec<_> = images.iter().filter(|i| needed.contains(i.id.as_str())).collect();
+    let to_upload: Vec<_> = images
+        .iter()
+        .filter(|i| needed.contains(i.id.as_str()))
+        .collect();
     let total = to_upload.len();
 
     for (idx, image) in to_upload.into_iter().enumerate() {
@@ -225,7 +230,10 @@ pub async fn push_and_publish_core(
         };
         let path = std::path::Path::new(file_path);
         if !path.exists() {
-            log::warn!("skipping asset for {} — file missing: {file_path}", image.id);
+            log::warn!(
+                "skipping asset for {} — file missing: {file_path}",
+                image.id
+            );
             continue;
         }
 
@@ -235,8 +243,7 @@ pub async fn push_and_publish_core(
             idx + 1,
             total,
         );
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("Failed to read {file_path}: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed to read {file_path}: {e}"))?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         client.put_asset(&image.id, &hash, bytes).await?;
         images_uploaded += 1;
@@ -305,8 +312,7 @@ pub async fn unpublish_core(
         metadata: Some(meta.to_string()),
         ..Default::default()
     };
-    repository::update_collection(&mut conn, collection_id, &update)
-        .map_err(|e| e.to_string())?;
+    repository::update_collection(&mut conn, collection_id, &update).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -319,9 +325,12 @@ pub async fn publish_collection(
     let client = client_from_config(&app)?;
     let db = state.db.clone();
     let progress_app = app.clone();
-    push_and_publish_core(&db, &client, &collection_id, move |step, detail, cur, total| {
-        emit_progress(&progress_app, step, detail, cur, total)
-    })
+    push_and_publish_core(
+        &db,
+        &client,
+        &collection_id,
+        move |step, detail, cur, total| emit_progress(&progress_app, step, detail, cur, total),
+    )
     .await
 }
 
@@ -352,8 +361,8 @@ pub fn get_publish_status(
     collection_id: String,
 ) -> Result<Option<PublishStatus>, String> {
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
-    let collection = repository::get_collection_by_id(&mut conn, &collection_id)
-        .map_err(|e| e.to_string())?;
+    let collection =
+        repository::get_collection_by_id(&mut conn, &collection_id).map_err(|e| e.to_string())?;
 
     match collection {
         Some(c) => Ok(get_publish_status_from_metadata(&c.metadata)),
@@ -383,19 +392,18 @@ fn save_publish_status(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    meta["share"] = serde_json::to_value(status)
-        .map_err(|e| format!("Failed to serialize status: {}", e))?;
+    meta["share"] =
+        serde_json::to_value(status).map_err(|e| format!("Failed to serialize status: {}", e))?;
 
-    let meta_str = serde_json::to_string(&meta)
-        .map_err(|e| format!("Failed to serialize metadata: {}", e))?;
+    let meta_str =
+        serde_json::to_string(&meta).map_err(|e| format!("Failed to serialize metadata: {}", e))?;
 
     let mut conn = db.get().map_err(|e| e.to_string())?;
     let update = crate::db::models::UpdateCollection {
         metadata: Some(meta_str),
         ..Default::default()
     };
-    repository::update_collection(&mut conn, collection_id, &update)
-        .map_err(|e| e.to_string())?;
+    repository::update_collection(&mut conn, collection_id, &update).map_err(|e| e.to_string())?;
 
     Ok(())
 }
@@ -499,8 +507,7 @@ mod tests {
                 },
             )
             .unwrap();
-            add_image_to_collection_core(&db, "desktop-user", &image.id, &collection.id)
-                .unwrap();
+            add_image_to_collection_core(&db, "desktop-user", &image.id, &collection.id).unwrap();
             image_ids.push(image.id);
         }
         (db, collection.id, image_ids)

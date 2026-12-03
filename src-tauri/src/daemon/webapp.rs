@@ -111,7 +111,9 @@ async fn serve_index(dist: Option<&PathBuf>) -> Response {
 
 async fn serve_file(dist: Option<&PathBuf>, raw: &str) -> Response {
     let Some(dist) = dist else { return not_found() };
-    let Some(relative) = sanitize(raw) else { return not_found() };
+    let Some(relative) = sanitize(raw) else {
+        return not_found();
+    };
 
     let full = dist.join(&relative);
     if let Ok(bytes) = tokio::fs::read(&full).await {
@@ -215,10 +217,8 @@ mod tests {
             .headers()
             .get(header::CACHE_CONTROL)
             .map(|v| v.to_str().unwrap().to_string());
-        let body = String::from_utf8_lossy(
-            &to_bytes(resp.into_body(), 1 << 20).await.unwrap(),
-        )
-        .to_string();
+        let body = String::from_utf8_lossy(&to_bytes(resp.into_body(), 1 << 20).await.unwrap())
+            .to_string();
         (status, cache, body)
     }
 
@@ -241,7 +241,10 @@ mod tests {
         let (status, cache, body) = get(&router, "/app/assets/app-abc123.js").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, "console.log(1)");
-        assert_eq!(cache.as_deref(), Some("public, max-age=31536000, immutable"));
+        assert_eq!(
+            cache.as_deref(),
+            Some("public, max-age=31536000, immutable")
+        );
 
         // Non-hashed root file: short cache.
         let (status, cache, _) = get(&router, "/app/favicon.svg").await;
@@ -278,7 +281,11 @@ mod tests {
     async fn serves_landing_at_root_when_present() {
         let tmp = tempfile::tempdir().unwrap();
         write_bundle(tmp.path());
-        std::fs::write(tmp.path().join("landing.html"), "<html>astra-landing</html>").unwrap();
+        std::fs::write(
+            tmp.path().join("landing.html"),
+            "<html>astra-landing</html>",
+        )
+        .unwrap();
         let router = app(Some(tmp.path().to_path_buf()));
 
         // `/` serves the marketing landing, not the app bundle, and must

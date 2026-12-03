@@ -191,10 +191,14 @@ pub fn manifest_image_from_row(image: &crate::db::models::Image) -> ManifestImag
                     width_deg: ps.get("width_deg")?.as_f64()?,
                     height_deg: ps.get("height_deg")?.as_f64()?,
                     image_width: parse_fits_int(parsed.get("NAXIS1")).or_else(|| {
-                        ps.get("image_width").and_then(|v| v.as_u64()).map(|v| v as u32)
+                        ps.get("image_width")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32)
                     }),
                     image_height: parse_fits_int(parsed.get("NAXIS2")).or_else(|| {
-                        ps.get("image_height").and_then(|v| v.as_u64()).map(|v| v as u32)
+                        ps.get("image_height")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as u32)
                     }),
                 })
             });
@@ -356,7 +360,10 @@ mod tests {
         );
 
         assert_eq!(manifest.image_count, 1);
-        assert_eq!(manifest.collection_description, Some("Winter imaging".to_string()));
+        assert_eq!(
+            manifest.collection_description,
+            Some("Winter imaging".to_string())
+        );
 
         let image = &manifest.images[0];
         assert_eq!(image.catalog_ids, vec!["M42", "NGC 1976"]);

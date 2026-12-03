@@ -338,10 +338,7 @@ pub(crate) fn solve_with_tetra3_db(
         });
     }
 
-    log::info!(
-        "tetra3: extracted {} centroids from image",
-        centroids.len()
-    );
+    log::info!("tetra3: extracted {} centroids from image", centroids.len());
 
     // Estimate FOV from provided values or scale hints
     let fov_rad = if let Some(fov_deg) = fov_estimate_deg {
@@ -369,7 +366,11 @@ pub(crate) fn solve_with_tetra3_db(
         let fov_upper = (upper * image_width as f64 / 3600.0) as f32;
         let fov_center = (fov_lower + fov_upper) / 2.0;
         // At least ±50% to handle single-scale database mismatch
-        Some((fov_center * 0.5).to_radians().max((fov_upper - fov_center).to_radians()))
+        Some(
+            (fov_center * 0.5)
+                .to_radians()
+                .max((fov_upper - fov_center).to_radians()),
+        )
     } else {
         // Wide search: ±50% of estimated FOV
         Some(fov_rad * 0.5)
@@ -403,7 +404,10 @@ pub(crate) fn solve_with_tetra3_db(
         tetra3::SolveStatus::MatchFound => {
             // Extract RA/Dec from crval_rad (WCS reference point in radians)
             let (center_ra_deg, center_dec_deg) = if let Some(crval) = result.crval_rad {
-                (crval[0].to_degrees().rem_euclid(360.0), crval[1].to_degrees())
+                (
+                    crval[0].to_degrees().rem_euclid(360.0),
+                    crval[1].to_degrees(),
+                )
             } else {
                 // Fallback: extract from quaternion if WCS not available
                 // The quaternion qicrs2cam rotates from ICRS to camera frame,
@@ -666,14 +670,13 @@ pub async fn plate_solve_image(
     // If solve was successful and catalog query is requested, query catalogs
     if solve_result.success && input.query_catalogs.unwrap_or(true) {
         // Use FITS file for WCS pixel positions (preview JPEG has no WCS headers)
-        let fits_for_wcs = image.fits_url.as_deref()
-            .or_else(|| {
-                // Use url if it's a FITS file
-                image.url.as_deref().filter(|u| {
-                    let l = u.to_lowercase();
-                    l.ends_with(".fit") || l.ends_with(".fits")
-                })
-            });
+        let fits_for_wcs = image.fits_url.as_deref().or_else(|| {
+            // Use url if it's a FITS file
+            image.url.as_deref().filter(|u| {
+                let l = u.to_lowercase();
+                l.ends_with(".fit") || l.ends_with(".fits")
+            })
+        });
 
         objects = plate_solve::query_objects_in_fov(
             solve_result.center_ra,
@@ -819,14 +822,8 @@ pub async fn test_plate_solver(
         None => repository::get_images_by_user(&mut conn, &state.user_id)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|img| {
-                img.url
-                    .as_deref()
-                    .is_some_and(|u| Path::new(u).exists())
-            })
-            .ok_or_else(|| {
-                "No library image with a reachable file to test against".to_string()
-            })?,
+            .find(|img| img.url.as_deref().is_some_and(|u| Path::new(u).exists()))
+            .ok_or_else(|| "No library image with a reachable file to test against".to_string())?,
     };
     drop(conn);
 
@@ -856,17 +853,15 @@ pub async fn test_plate_solver(
 
 /// Extract plate solving hints from a FITS file's headers
 #[tauri::command]
-pub fn get_solve_hints(
-    state: State<'_, AppState>,
-    image_id: String,
-) -> Result<SolveHints, String> {
+pub fn get_solve_hints(state: State<'_, AppState>, image_id: String) -> Result<SolveHints, String> {
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
     let image = repository::get_image_by_id(&mut conn, &image_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Image not found: {}", image_id))?;
 
     // Prefer FITS file, fall back to URL if it's a FITS
-    let fits_path = image.fits_url
+    let fits_path = image
+        .fits_url
         .or_else(|| {
             image.url.filter(|u| {
                 let l = u.to_lowercase();
@@ -960,8 +955,14 @@ mod tests {
     #[test]
     fn chain_stops_at_first_success() {
         let solvers = boxed(vec![
-            FakeSolver { name: "a", outcome: Ok(true) },
-            FakeSolver { name: "b", outcome: Err("must not run".to_string()) },
+            FakeSolver {
+                name: "a",
+                outcome: Ok(true),
+            },
+            FakeSolver {
+                name: "b",
+                outcome: Err("must not run".to_string()),
+            },
         ]);
         let result = run_solver_chain(&solvers, &ctx());
         assert!(result.success);
@@ -971,9 +972,18 @@ mod tests {
     #[test]
     fn chain_falls_through_failures_and_errors() {
         let solvers = boxed(vec![
-            FakeSolver { name: "a", outcome: Ok(false) },
-            FakeSolver { name: "b", outcome: Err("binary not found".to_string()) },
-            FakeSolver { name: "c", outcome: Ok(true) },
+            FakeSolver {
+                name: "a",
+                outcome: Ok(false),
+            },
+            FakeSolver {
+                name: "b",
+                outcome: Err("binary not found".to_string()),
+            },
+            FakeSolver {
+                name: "c",
+                outcome: Ok(true),
+            },
         ]);
         let result = run_solver_chain(&solvers, &ctx());
         assert!(result.success);
@@ -983,8 +993,14 @@ mod tests {
     #[test]
     fn chain_all_failed_aggregates_every_attempt() {
         let solvers = boxed(vec![
-            FakeSolver { name: "a", outcome: Ok(false) },
-            FakeSolver { name: "b", outcome: Err("binary not found".to_string()) },
+            FakeSolver {
+                name: "a",
+                outcome: Ok(false),
+            },
+            FakeSolver {
+                name: "b",
+                outcome: Err("binary not found".to_string()),
+            },
         ]);
         let result = run_solver_chain(&solvers, &ctx());
         assert!(!result.success);
@@ -1100,7 +1116,11 @@ mod tests {
 
         // APS-C colour stack: NAXIS3 = 3 planes, not a 3-pixel-wide image.
         let rgb = dir.path().join("rgb.fit");
-        std::fs::write(&rgb, planar_fits(&[w, h, 3], &[plane(100), plane(200), plane(300)])).unwrap();
+        std::fs::write(
+            &rgb,
+            planar_fits(&[w, h, 3], &[plane(100), plane(200), plane(300)]),
+        )
+        .unwrap();
         let (px, pw, ph) = read_fits_pixels(rgb.to_str().unwrap()).unwrap();
         assert_eq!((pw, ph), (4, 3));
         assert_eq!(px.len(), 12, "one luminance value per pixel");

@@ -99,7 +99,11 @@ fn main() {
                         m.filename,
                         m.image_id,
                         m.reason,
-                        if m.found.is_empty() { "none".to_string() } else { m.found.join(", ") },
+                        if m.found.is_empty() {
+                            "none".to_string()
+                        } else {
+                            m.found.join(", ")
+                        },
                     );
                 }
                 if report.variants_missing.len() > 50 {

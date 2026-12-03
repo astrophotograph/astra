@@ -95,7 +95,13 @@ fn rendition_content_type(headers: &HeaderMap, bytes: &[u8]) -> Option<&'static 
     let declared = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        });
     if let Some(declared) = declared.as_deref() {
         let declared = match declared {
             "image/jpg" => "image/jpeg",
@@ -341,7 +347,10 @@ pub async fn attach_rendition(
     let content_hash = computed.to_string();
     let already = is_externally_processed(&image)
         && processing_info(&image)
-            .and_then(|p| p.get("content_hash").and_then(|h| h.as_str().map(str::to_string)))
+            .and_then(|p| {
+                p.get("content_hash")
+                    .and_then(|h| h.as_str().map(str::to_string))
+            })
             .is_some_and(|h| h == content_hash);
     if already {
         return Json(serde_json::json!({
@@ -408,7 +417,12 @@ pub async fn attach_rendition(
     let state_for_task = state.clone();
     let image_for_task = image.clone();
     let updated = tokio::task::spawn_blocking(move || {
-        record_processing(&state_for_task, &image_for_task, processing, Some(rendition))
+        record_processing(
+            &state_for_task,
+            &image_for_task,
+            processing,
+            Some(rendition),
+        )
     })
     .await;
     let image = match updated {
@@ -587,8 +601,14 @@ mod tests {
     }
 
     async fn preview_dims(router: &axum::Router, token: &str, id: &str) -> (u32, u32) {
-        let (status, _, bytes) =
-            request(router, "GET", token, &format!("/api/images/{id}/preview"), None).await;
+        let (status, _, bytes) = request(
+            router,
+            "GET",
+            token,
+            &format!("/api/images/{id}/preview"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let decoded = image::load_from_memory(&bytes).unwrap();
         (decoded.width(), decoded.height())
@@ -728,8 +748,14 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
 
         let process_uri = format!("/api/images/{}/process", image.id);
-        let (status, _, bytes) =
-            request(&router, "POST", &alice, &process_uri, Some(serde_json::json!({}))).await;
+        let (status, _, bytes) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({})),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
         let body = json(&bytes);
         assert_eq!(body["error"], "external_processing");
@@ -756,7 +782,12 @@ mod tests {
             Some(serde_json::json!({})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let body = json(&bytes);
         let metadata = metadata_of(&body);
         assert_eq!(metadata["processing"]["engine"], "processinator-native");
@@ -807,7 +838,12 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
 
         let (status, _, bytes) = request(&router, "POST", &alice, &revert_uri, None).await;
-        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
         let body = json(&bytes);
         assert_eq!(body["status"], "stored");
         assert_eq!(body["preview"]["width"], 120);

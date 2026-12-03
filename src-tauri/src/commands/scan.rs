@@ -46,8 +46,7 @@ pub const THUMBNAIL_QUALITY: u8 = 80;
 /// Generate a base64-encoded JPEG thumbnail from an image file
 pub fn generate_thumbnail(image_path: &Path) -> Result<String, String> {
     // Load the image
-    let img = image::open(image_path)
-        .map_err(|e| format!("Failed to open image: {}", e))?;
+    let img = image::open(image_path).map_err(|e| format!("Failed to open image: {}", e))?;
 
     // Resize to thumbnail, maintaining aspect ratio
     let thumbnail = img.resize(THUMBNAIL_SIZE, THUMBNAIL_SIZE, FilterType::Lanczos3);
@@ -57,7 +56,8 @@ pub fn generate_thumbnail(image_path: &Path) -> Result<String, String> {
 
     // Encode as JPEG to a buffer
     let mut buffer = Cursor::new(Vec::new());
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
     encoder
         .encode(
             rgb_image.as_raw(),
@@ -79,11 +79,9 @@ pub fn generate_thumbnail(image_path: &Path) -> Result<String, String> {
 pub fn generate_fits_thumbnail(fits_path: &Path) -> Result<String, String> {
     use fitrs::Fits;
 
-    let fits = Fits::open(fits_path)
-        .map_err(|e| format!("Failed to open FITS: {}", e))?;
+    let fits = Fits::open(fits_path).map_err(|e| format!("Failed to open FITS: {}", e))?;
 
-    let hdu = fits.into_iter().next()
-        .ok_or("No HDU in FITS file")?;
+    let hdu = fits.into_iter().next().ok_or("No HDU in FITS file")?;
 
     // Read pixel data as f64 values
     let (width, height, pixels) = match hdu.read_data() {
@@ -142,10 +140,12 @@ pub fn generate_fits_thumbnail(fits_path: &Path) -> Result<String, String> {
             return vec![128u8; data.len()];
         }
 
-        data.iter().map(|&v| {
-            let normalized = ((v - lo) / range).clamp(0.0, 1.0);
-            (normalized * 255.0) as u8
-        }).collect()
+        data.iter()
+            .map(|&v| {
+                let normalized = ((v - lo) / range).clamp(0.0, 1.0);
+                (normalized * 255.0) as u8
+            })
+            .collect()
     };
 
     let rgb_data: Vec<u8> = if is_color {
@@ -181,13 +181,16 @@ pub fn generate_fits_thumbnail(fits_path: &Path) -> Result<String, String> {
 
     // Encode as JPEG base64
     let mut buffer = Cursor::new(Vec::new());
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
-    encoder.encode(
-        rgb_thumb.as_raw(),
-        rgb_thumb.width(),
-        rgb_thumb.height(),
-        image::ExtendedColorType::Rgb8,
-    ).map_err(|e| format!("Failed to encode thumbnail: {}", e))?;
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, THUMBNAIL_QUALITY);
+    encoder
+        .encode(
+            rgb_thumb.as_raw(),
+            rgb_thumb.width(),
+            rgb_thumb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("Failed to encode thumbnail: {}", e))?;
 
     let base64_data = BASE64.encode(buffer.into_inner());
     Ok(format!("data:image/jpeg;base64,{}", base64_data))
@@ -314,7 +317,9 @@ pub fn parse_fits_metadata(fits_path: &Path) -> Result<FitsMetadata, String> {
             let value_str = format!("{:?}", value);
 
             // Store raw header
-            metadata.raw_headers.insert(key_str.clone(), value_str.clone());
+            metadata
+                .raw_headers
+                .insert(key_str.clone(), value_str.clone());
 
             // Parse specific fields
             match key_str.as_str() {
@@ -416,12 +421,18 @@ pub fn extract_float_value(value: &str) -> Option<f64> {
 
     // Handle Some(IntegerNumber(...)) format
     if trimmed.starts_with("Some(IntegerNumber(") && trimmed.ends_with("))") {
-        return trimmed[19..trimmed.len() - 2].parse::<i64>().ok().map(|v| v as f64);
+        return trimmed[19..trimmed.len() - 2]
+            .parse::<i64>()
+            .ok()
+            .map(|v| v as f64);
     }
 
     // Handle IntegerNumber(...) format
     if trimmed.starts_with("IntegerNumber(") && trimmed.ends_with(")") {
-        return trimmed[14..trimmed.len() - 1].parse::<i64>().ok().map(|v| v as f64);
+        return trimmed[14..trimmed.len() - 1]
+            .parse::<i64>()
+            .ok()
+            .map(|v| v as f64);
     }
 
     trimmed.parse().ok()
@@ -442,12 +453,18 @@ pub fn extract_int_value(value: &str) -> Option<i32> {
 
     // Handle Some(RealFloatingNumber(...)) format
     if trimmed.starts_with("Some(RealFloatingNumber(") && trimmed.ends_with("))") {
-        return trimmed[24..trimmed.len() - 2].parse::<f64>().ok().map(|v| v as i32);
+        return trimmed[24..trimmed.len() - 2]
+            .parse::<f64>()
+            .ok()
+            .map(|v| v as i32);
     }
 
     // Handle FloatingPoint(...) format
     if trimmed.starts_with("FloatingPoint(") && trimmed.ends_with(")") {
-        return trimmed[14..trimmed.len() - 1].parse::<f64>().ok().map(|v| v as i32);
+        return trimmed[14..trimmed.len() - 1]
+            .parse::<f64>()
+            .ok()
+            .map(|v| v as i32);
     }
 
     trimmed.parse().ok()
@@ -520,10 +537,7 @@ where
         files_scanned += 1;
 
         // Get the filename
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         // Skip macOS resource fork files (start with "._")
         if filename.starts_with("._") {
@@ -574,13 +588,15 @@ where
         let key = format!("{}:{}", parent.display(), stem);
 
         // Update or create the discovered image entry
-        let discovered = images.entry(key.clone()).or_insert_with(|| DiscoveredImage {
-            base_name: stem.clone(),
-            directory: parent.clone(),
-            fits_path: None,
-            jpeg_path: None,
-            is_stacked,
-        });
+        let discovered = images
+            .entry(key.clone())
+            .or_insert_with(|| DiscoveredImage {
+                base_name: stem.clone(),
+                directory: parent.clone(),
+                fits_path: None,
+                jpeg_path: None,
+                is_stacked,
+            });
 
         if is_fits {
             discovered.fits_path = Some(path.to_path_buf());
@@ -626,11 +642,8 @@ async fn process_single_image(discovered: DiscoveredImage) -> ProcessedImage {
             match parse_fits_metadata(fits_path) {
                 Ok(m) => processed.metadata = Some(m),
                 Err(e) => {
-                    processed.error = Some(format!(
-                        "Failed to parse {}: {}",
-                        fits_path.display(),
-                        e
-                    ));
+                    processed.error =
+                        Some(format!("Failed to parse {}: {}", fits_path.display(), e));
                     return processed;
                 }
             }
@@ -641,7 +654,11 @@ async fn process_single_image(discovered: DiscoveredImage) -> ProcessedImage {
             match generate_thumbnail(jpeg_path) {
                 Ok(thumb) => processed.thumbnail = Some(thumb),
                 Err(e) => {
-                    log::warn!("Failed to generate thumbnail for {}: {}", jpeg_path.display(), e);
+                    log::warn!(
+                        "Failed to generate thumbnail for {}: {}",
+                        jpeg_path.display(),
+                        e
+                    );
                 }
             }
         }
@@ -652,7 +669,11 @@ async fn process_single_image(discovered: DiscoveredImage) -> ProcessedImage {
                 match generate_fits_thumbnail(fits_path) {
                     Ok(thumb) => processed.thumbnail = Some(thumb),
                     Err(e) => {
-                        log::warn!("Failed to generate FITS thumbnail for {}: {}", fits_path.display(), e);
+                        log::warn!(
+                            "Failed to generate FITS thumbnail for {}: {}",
+                            fits_path.display(),
+                            e
+                        );
                     }
                 }
             }
@@ -696,14 +717,17 @@ pub async fn bulk_scan_directory(
     };
 
     // Emit "Scanning directory" progress
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: 0,
-        current_file: format!("Scanning: {}...", directory.display()),
-        percent: 0,
-        skipped: 0,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: 0,
+            current_file: format!("Scanning: {}...", directory.display()),
+            percent: 0,
+            skipped: 0,
+            cancelled: false,
+        },
+    );
 
     // Scan directory for images with progress updates
     let window_clone = window.clone();
@@ -713,39 +737,51 @@ pub async fn bulk_scan_directory(
         input.max_files,
         &SCAN_CANCELLED,
         |files_scanned, images_found| {
-            let _ = window_clone.emit("scan-progress", &ScanProgress {
-                current: 0,
-                total: 0,
-                current_file: format!("Scanned {} files, found {} images...", files_scanned, images_found),
-                percent: 0,
-                skipped: 0,
-                cancelled: false,
-            });
+            let _ = window_clone.emit(
+                "scan-progress",
+                &ScanProgress {
+                    current: 0,
+                    total: 0,
+                    current_file: format!(
+                        "Scanned {} files, found {} images...",
+                        files_scanned, images_found
+                    ),
+                    percent: 0,
+                    skipped: 0,
+                    cancelled: false,
+                },
+            );
         },
     );
     let total_discovered = discovered_images.len();
 
     if total_discovered == 0 {
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: 0,
-            total: 0,
-            current_file: "No images found".to_string(),
-            percent: 100,
-            skipped: 0,
-            cancelled: false,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: 0,
+                total: 0,
+                current_file: "No images found".to_string(),
+                percent: 100,
+                skipped: 0,
+                cancelled: false,
+            },
+        );
         return Ok(result);
     }
 
     // === DIRECTORY CACHE CHECK: Skip unchanged directories ===
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: "Checking directory cache...".to_string(),
-        percent: 0,
-        skipped: 0,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: "Checking directory cache...".to_string(),
+            percent: 0,
+            skipped: 0,
+            cancelled: false,
+        },
+    );
 
     // Group images by directory and get modification times
     let mut dir_images: HashMap<PathBuf, Vec<DiscoveredImage>> = HashMap::new();
@@ -775,7 +811,9 @@ pub async fn bulk_scan_directory(
             let current_mtime = dir_mtimes.get(&dir).copied().unwrap_or(0);
 
             // Check cache for this directory
-            if let Ok(Some(cached)) = repository::get_scanned_directory(&mut conn, &user_id, &dir_path_str) {
+            if let Ok(Some(cached)) =
+                repository::get_scanned_directory(&mut conn, &user_id, &dir_path_str)
+            {
                 if cached.fs_modified_at == current_mtime {
                     // Directory unchanged - skip these images
                     skipped_from_cache += images.len();
@@ -794,47 +832,62 @@ pub async fn bulk_scan_directory(
     result.images_skipped += skipped_from_cache;
 
     // Emit progress after cache check
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: if skipped_from_cache > 0 {
-            format!(
-                "Found {} images in {} changed directories ({} skipped from {} unchanged)",
-                total_after_cache,
-                changed_dirs.len(),
-                skipped_from_cache,
-                unchanged_dirs.len()
-            )
-        } else {
-            format!("Found {} images, loading database...", total_after_cache)
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: if skipped_from_cache > 0 {
+                format!(
+                    "Found {} images in {} changed directories ({} skipped from {} unchanged)",
+                    total_after_cache,
+                    changed_dirs.len(),
+                    skipped_from_cache,
+                    unchanged_dirs.len()
+                )
+            } else {
+                format!("Found {} images, loading database...", total_after_cache)
+            },
+            percent: 0,
+            skipped: skipped_from_cache,
+            cancelled: false,
         },
-        percent: 0,
-        skipped: skipped_from_cache,
-        cancelled: false,
-    });
+    );
 
     // If all directories are unchanged, we're done
     if total_after_cache == 0 {
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: total_discovered,
-            total: total_discovered,
-            current_file: format!("All {} directories unchanged since last scan", unchanged_dirs.len()),
-            percent: 100,
-            skipped: skipped_from_cache,
-            cancelled: false,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: total_discovered,
+                total: total_discovered,
+                current_file: format!(
+                    "All {} directories unchanged since last scan",
+                    unchanged_dirs.len()
+                ),
+                percent: 100,
+                skipped: skipped_from_cache,
+                cancelled: false,
+            },
+        );
         return Ok(result);
     }
 
     // Emit "Found images" progress
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: format!("Loading database ({} images to check)...", total_after_cache),
-        percent: 0,
-        skipped: skipped_from_cache,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: format!(
+                "Loading database ({} images to check)...",
+                total_after_cache
+            ),
+            percent: 0,
+            skipped: skipped_from_cache,
+            cancelled: false,
+        },
+    );
 
     // Check for cancellation
     if SCAN_CANCELLED.load(Ordering::SeqCst) {
@@ -851,14 +904,17 @@ pub async fn bulk_scan_directory(
     };
 
     // Emit progress after loading URLs
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: format!("Loaded {} existing image records...", existing_urls.len()),
-        percent: 0,
-        skipped: 0,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: format!("Loaded {} existing image records...", existing_urls.len()),
+            percent: 0,
+            skipped: 0,
+            cancelled: false,
+        },
+    );
 
     // Check for cancellation
     if SCAN_CANCELLED.load(Ordering::SeqCst) {
@@ -868,8 +924,8 @@ pub async fn bulk_scan_directory(
     // Pre-load URL to image ID mapping for images we need to add to collections
     let url_to_image_id: HashMap<String, String> = {
         let mut conn = db_pool.get().map_err(|e| e.to_string())?;
-        let images = repository::get_images_by_user(&mut conn, &user_id)
-            .map_err(|e| e.to_string())?;
+        let images =
+            repository::get_images_by_user(&mut conn, &user_id).map_err(|e| e.to_string())?;
         images
             .into_iter()
             .filter_map(|img| img.url.map(|url| (url, img.id)))
@@ -886,14 +942,17 @@ pub async fn bulk_scan_directory(
     };
 
     // Emit "Filtering duplicates" progress
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: "Checking for duplicates...".to_string(),
-        percent: 0,
-        skipped: 0,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: "Checking for duplicates...".to_string(),
+            percent: 0,
+            skipped: 0,
+            cancelled: false,
+        },
+    );
 
     // Check for cancellation
     if SCAN_CANCELLED.load(Ordering::SeqCst) {
@@ -929,38 +988,50 @@ pub async fn bulk_scan_directory(
     let total_to_process = new_images.len();
 
     // Emit initial progress showing duplicates already skipped
-    let _ = window.emit("scan-progress", &ScanProgress {
-        current: 0,
-        total: total_discovered,
-        current_file: format!("Found {} new images ({} duplicates skipped)", total_to_process, skipped_duplicates),
-        percent: 0,
-        skipped: skipped_duplicates,
-        cancelled: false,
-    });
+    let _ = window.emit(
+        "scan-progress",
+        &ScanProgress {
+            current: 0,
+            total: total_discovered,
+            current_file: format!(
+                "Found {} new images ({} duplicates skipped)",
+                total_to_process, skipped_duplicates
+            ),
+            percent: 0,
+            skipped: skipped_duplicates,
+            cancelled: false,
+        },
+    );
 
     // If all images are duplicates, we're done
     if total_to_process == 0 {
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: total_discovered,
-            total: total_discovered,
-            current_file: "All images already exist".to_string(),
-            percent: 100,
-            skipped: skipped_duplicates,
-            cancelled: false,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: total_discovered,
+                total: total_discovered,
+                current_file: "All images already exist".to_string(),
+                percent: 100,
+                skipped: skipped_duplicates,
+                cancelled: false,
+            },
+        );
         return Ok(result);
     }
 
     // Check for cancellation
     if SCAN_CANCELLED.load(Ordering::SeqCst) {
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: 0,
-            total: total_discovered,
-            current_file: "Cancelled".to_string(),
-            percent: 0,
-            skipped: skipped_duplicates,
-            cancelled: true,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: 0,
+                total: total_discovered,
+                current_file: "Cancelled".to_string(),
+                percent: 0,
+                skipped: skipped_duplicates,
+                cancelled: true,
+            },
+        );
         return Ok(result);
     }
 
@@ -975,26 +1046,39 @@ pub async fn bulk_scan_directory(
     for (batch_idx, batch) in new_images.chunks(BATCH_SIZE).enumerate() {
         // Check for cancellation at start of each batch
         if SCAN_CANCELLED.load(Ordering::SeqCst) {
-            let _ = window.emit("scan-progress", &ScanProgress {
-                current: skipped_duplicates + images_processed,
-                total: total_discovered,
-                current_file: "Cancelled".to_string(),
-                percent: ((skipped_duplicates + images_processed) * 100 / total_discovered.max(1)) as u8,
-                skipped: result.images_skipped,
-                cancelled: true,
-            });
+            let _ = window.emit(
+                "scan-progress",
+                &ScanProgress {
+                    current: skipped_duplicates + images_processed,
+                    total: total_discovered,
+                    current_file: "Cancelled".to_string(),
+                    percent: ((skipped_duplicates + images_processed) * 100
+                        / total_discovered.max(1)) as u8,
+                    skipped: result.images_skipped,
+                    cancelled: true,
+                },
+            );
             return Ok(result);
         }
 
         let batch_size = batch.len();
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: skipped_duplicates + images_processed,
-            total: total_discovered,
-            current_file: format!("Processing batch {}/{} ({} images)...", batch_idx + 1, total_batches, batch_size),
-            percent: ((skipped_duplicates + images_processed) * 100 / total_discovered.max(1)) as u8,
-            skipped: result.images_skipped,
-            cancelled: false,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: skipped_duplicates + images_processed,
+                total: total_discovered,
+                current_file: format!(
+                    "Processing batch {}/{} ({} images)...",
+                    batch_idx + 1,
+                    total_batches,
+                    batch_size
+                ),
+                percent: ((skipped_duplicates + images_processed) * 100 / total_discovered.max(1))
+                    as u8,
+                skipped: result.images_skipped,
+                cancelled: false,
+            },
+        );
 
         // PHASE 2: Parallel processing of FITS metadata and thumbnails for this batch
         let mut processing_tasks = Vec::with_capacity(batch_size);
@@ -1039,14 +1123,17 @@ pub async fn bulk_scan_directory(
 
             // Emit progress
             let progress_current = skipped_duplicates + images_processed;
-            let _ = window.emit("scan-progress", &ScanProgress {
-                current: progress_current,
-                total: total_discovered,
-                current_file: processed.discovered.base_name.clone(),
-                percent: (progress_current * 100 / total_discovered.max(1)) as u8,
-                skipped: result.images_skipped,
-                cancelled: false,
-            });
+            let _ = window.emit(
+                "scan-progress",
+                &ScanProgress {
+                    current: progress_current,
+                    total: total_discovered,
+                    current_file: processed.discovered.base_name.clone(),
+                    percent: (progress_current * 100 / total_discovered.max(1)) as u8,
+                    skipped: result.images_skipped,
+                    cancelled: false,
+                },
+            );
 
             // Skip if processing failed
             if let Some(error) = processed.error {
@@ -1062,239 +1149,257 @@ pub async fn bulk_scan_directory(
             };
 
             // Build URL (prefer JPEG for display, fallback to FITS)
-            let url = processed.discovered
+            let url = processed
+                .discovered
                 .jpeg_path
                 .as_ref()
                 .or(processed.discovered.fits_path.as_ref())
                 .map(|p| p.to_string_lossy().to_string());
 
             // Store FITS path separately for processing
-            let fits_url = processed.discovered
+            let fits_url = processed
+                .discovered
                 .fits_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().to_string());
 
-        // Determine session date and get/create collection
-        let session_date = metadata
-            .date_obs
-            .as_ref()
-            .and_then(|d| get_session_date(d));
+            // Determine session date and get/create collection
+            let session_date = metadata.date_obs.as_ref().and_then(|d| get_session_date(d));
 
-        let collection_id = if let Some(date) = session_date {
-            let collection_key = format!("{}", date);
+            let collection_id = if let Some(date) = session_date {
+                let collection_key = format!("{}", date);
 
-            if let Some(id) = session_collections.get(&collection_key) {
-                id.clone()
-            } else {
-                let collection_name =
-                    generate_collection_name(&date, metadata.object_name.as_deref());
+                if let Some(id) = session_collections.get(&collection_key) {
+                    id.clone()
+                } else {
+                    let collection_name =
+                        generate_collection_name(&date, metadata.object_name.as_deref());
 
-                match repository::get_collection_by_name(&mut conn, &user_id, &collection_name) {
-                    Ok(Some(existing)) => {
-                        session_collections.insert(collection_key, existing.id.clone());
-                        existing.id
-                    }
-                    Ok(None) => {
-                        let new_collection = NewCollection {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            user_id: user_id.clone(),
-                            name: collection_name,
-                            description: Some(format!(
-                                "Auto-imported from {}",
-                                directory.display()
-                            )),
-                            visibility: "private".to_string(),
-                            template: Some("astrolog".to_string()),
-                            favorite: false,
-                            tags: input.tags.clone(),
-                            metadata: Some(
-                                serde_json::json!({
-                                    "session_date": date.to_string(),
-                                    "auto_imported": true,
-                                    "source_directory": directory.to_string_lossy(),
-                                })
-                                .to_string(),
-                            ),
-                            archived: false,
-                        };
+                    match repository::get_collection_by_name(&mut conn, &user_id, &collection_name)
+                    {
+                        Ok(Some(existing)) => {
+                            session_collections.insert(collection_key, existing.id.clone());
+                            existing.id
+                        }
+                        Ok(None) => {
+                            let new_collection = NewCollection {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                user_id: user_id.clone(),
+                                name: collection_name,
+                                description: Some(format!(
+                                    "Auto-imported from {}",
+                                    directory.display()
+                                )),
+                                visibility: "private".to_string(),
+                                template: Some("astrolog".to_string()),
+                                favorite: false,
+                                tags: input.tags.clone(),
+                                metadata: Some(
+                                    serde_json::json!({
+                                        "session_date": date.to_string(),
+                                        "auto_imported": true,
+                                        "source_directory": directory.to_string_lossy(),
+                                    })
+                                    .to_string(),
+                                ),
+                                archived: false,
+                            };
 
-                        match repository::create_collection(&mut conn, &new_collection) {
-                            Ok(c) => {
-                                result.collections_created += 1;
-                                session_collections.insert(collection_key, c.id.clone());
-                                c.id
-                            }
-                            Err(e) => {
-                                result.errors.push(format!("Failed to create collection: {}", e));
-                                continue;
+                            match repository::create_collection(&mut conn, &new_collection) {
+                                Ok(c) => {
+                                    result.collections_created += 1;
+                                    session_collections.insert(collection_key, c.id.clone());
+                                    c.id
+                                }
+                                Err(e) => {
+                                    result
+                                        .errors
+                                        .push(format!("Failed to create collection: {}", e));
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        result.errors.push(format!("Failed to check for existing collection: {}", e));
-                        continue;
-                    }
-                }
-            }
-        } else {
-            // No date - use a generic "Unknown Session" collection
-            let unknown_key = "unknown".to_string();
-            if let Some(id) = session_collections.get(&unknown_key) {
-                id.clone()
-            } else {
-                let collection_name = "Unknown Session".to_string();
-
-                match repository::get_collection_by_name(&mut conn, &user_id, &collection_name) {
-                    Ok(Some(existing)) => {
-                        session_collections.insert(unknown_key, existing.id.clone());
-                        existing.id
-                    }
-                    Ok(None) => {
-                        let new_collection = NewCollection {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            user_id: user_id.clone(),
-                            name: collection_name,
-                            description: Some(format!(
-                                "Auto-imported from {} (no date metadata)",
-                                directory.display()
-                            )),
-                            visibility: "private".to_string(),
-                            template: Some("astrolog".to_string()),
-                            favorite: false,
-                            tags: input.tags.clone(),
-                            metadata: Some(
-                                serde_json::json!({
-                                    "auto_imported": true,
-                                    "source_directory": directory.to_string_lossy(),
-                                })
-                                .to_string(),
-                            ),
-                            archived: false,
-                        };
-
-                        match repository::create_collection(&mut conn, &new_collection) {
-                            Ok(c) => {
-                                result.collections_created += 1;
-                                session_collections.insert(unknown_key, c.id.clone());
-                                c.id
-                            }
-                            Err(e) => {
-                                result.errors.push(format!("Failed to create collection: {}", e));
-                                continue;
-                            }
+                        Err(e) => {
+                            result
+                                .errors
+                                .push(format!("Failed to check for existing collection: {}", e));
+                            continue;
                         }
                     }
-                    Err(e) => {
-                        result.errors.push(format!("Failed to check for existing collection: {}", e));
-                        continue;
+                }
+            } else {
+                // No date - use a generic "Unknown Session" collection
+                let unknown_key = "unknown".to_string();
+                if let Some(id) = session_collections.get(&unknown_key) {
+                    id.clone()
+                } else {
+                    let collection_name = "Unknown Session".to_string();
+
+                    match repository::get_collection_by_name(&mut conn, &user_id, &collection_name)
+                    {
+                        Ok(Some(existing)) => {
+                            session_collections.insert(unknown_key, existing.id.clone());
+                            existing.id
+                        }
+                        Ok(None) => {
+                            let new_collection = NewCollection {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                user_id: user_id.clone(),
+                                name: collection_name,
+                                description: Some(format!(
+                                    "Auto-imported from {} (no date metadata)",
+                                    directory.display()
+                                )),
+                                visibility: "private".to_string(),
+                                template: Some("astrolog".to_string()),
+                                favorite: false,
+                                tags: input.tags.clone(),
+                                metadata: Some(
+                                    serde_json::json!({
+                                        "auto_imported": true,
+                                        "source_directory": directory.to_string_lossy(),
+                                    })
+                                    .to_string(),
+                                ),
+                                archived: false,
+                            };
+
+                            match repository::create_collection(&mut conn, &new_collection) {
+                                Ok(c) => {
+                                    result.collections_created += 1;
+                                    session_collections.insert(unknown_key, c.id.clone());
+                                    c.id
+                                }
+                                Err(e) => {
+                                    result
+                                        .errors
+                                        .push(format!("Failed to create collection: {}", e));
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            result
+                                .errors
+                                .push(format!("Failed to check for existing collection: {}", e));
+                            continue;
+                        }
                     }
                 }
-            }
-        };
+            };
 
-        // Check if image already exists using pre-loaded data (O(1) lookup)
-        if let Some(ref url_str) = url {
-            if existing_urls.contains(url_str) {
-                // Image exists, check if it needs to be added to collection
-                if let Some(image_id) = url_to_image_id.get(url_str) {
-                    let pair = (collection_id.clone(), image_id.clone());
-                    if !existing_collection_images.contains(&pair) {
-                        let collection_image = NewCollectionImage {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            collection_id: collection_id.clone(),
-                            image_id: image_id.clone(),
-                        };
-                        let _ = repository::add_image_to_collection(&mut conn, &collection_image);
+            // Check if image already exists using pre-loaded data (O(1) lookup)
+            if let Some(ref url_str) = url {
+                if existing_urls.contains(url_str) {
+                    // Image exists, check if it needs to be added to collection
+                    if let Some(image_id) = url_to_image_id.get(url_str) {
+                        let pair = (collection_id.clone(), image_id.clone());
+                        if !existing_collection_images.contains(&pair) {
+                            let collection_image = NewCollectionImage {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                collection_id: collection_id.clone(),
+                                image_id: image_id.clone(),
+                            };
+                            let _ =
+                                repository::add_image_to_collection(&mut conn, &collection_image);
+                        }
                     }
+                    result.images_skipped += 1;
+                    continue;
                 }
-                result.images_skipped += 1;
-                continue;
             }
-        }
 
-        // Build image record
-        let filename = processed.discovered.base_name.clone();
-        let summary = metadata.object_name.clone();
-        let description = build_description(&metadata);
+            // Build image record
+            let filename = processed.discovered.base_name.clone();
+            let summary = metadata.object_name.clone();
+            let description = build_description(&metadata);
 
-        // Combine user tags with auto-detected tags
-        let mut all_tags = Vec::new();
-        if let Some(user_tags) = &input.tags {
-            all_tags.push(user_tags.clone());
-        }
-        if processed.discovered.is_stacked {
-            all_tags.push("stacked".to_string());
-        }
-        if metadata.telescope.as_ref().map(|t| t.to_lowercase().contains("seestar")).unwrap_or(false) {
-            all_tags.push("seestar".to_string());
-        }
-        let tags_str = if all_tags.is_empty() {
-            None
-        } else {
-            Some(all_tags.join(", "))
-        };
-
-        let metadata_json = serde_json::to_string(&metadata).ok();
-
-        let new_image = NewImage {
-            id: uuid::Uuid::new_v4().to_string(),
-            user_id: user_id.clone(),
-            collection_id: None,
-            filename,
-            url,
-            summary,
-            description: Some(description),
-            content_type: Some("image/jpeg".to_string()),
-            favorite: false,
-            tags: tags_str,
-            visibility: Some("private".to_string()),
-            location: metadata.ra.as_ref().zip(metadata.dec.as_ref()).map(|(ra, dec)| format!("{}, {}", ra, dec)),
-            annotations: None,
-            metadata: metadata_json,
-            thumbnail: processed.thumbnail,
-            fits_url,
-            blob_id: None,
-        };
-
-        // Insert image
-        let image = match repository::create_image(&mut conn, &new_image) {
-            Ok(img) => img,
-            Err(e) => {
-                result.errors.push(format!(
-                    "Failed to create image {}: {}",
-                    processed.discovered.base_name, e
-                ));
-                result.images_skipped += 1;
-                continue;
+            // Combine user tags with auto-detected tags
+            let mut all_tags = Vec::new();
+            if let Some(user_tags) = &input.tags {
+                all_tags.push(user_tags.clone());
             }
-        };
+            if processed.discovered.is_stacked {
+                all_tags.push("stacked".to_string());
+            }
+            if metadata
+                .telescope
+                .as_ref()
+                .map(|t| t.to_lowercase().contains("seestar"))
+                .unwrap_or(false)
+            {
+                all_tags.push("seestar".to_string());
+            }
+            let tags_str = if all_tags.is_empty() {
+                None
+            } else {
+                Some(all_tags.join(", "))
+            };
 
-        // Add image to collection via join table
-        let collection_image = NewCollectionImage {
-            id: uuid::Uuid::new_v4().to_string(),
-            collection_id: collection_id.clone(),
-            image_id: image.id.clone(),
-        };
+            let metadata_json = serde_json::to_string(&metadata).ok();
 
-        if let Err(e) = repository::add_image_to_collection(&mut conn, &collection_image) {
-            result.errors.push(format!(
-                "Failed to add image to collection: {}",
-                e
-            ));
-        }
-
-        // Also add to the user-specified target collection if provided
-        if let Some(ref target_coll_id) = input.add_to_collection {
-            let target_ci = NewCollectionImage {
+            let new_image = NewImage {
                 id: uuid::Uuid::new_v4().to_string(),
-                collection_id: target_coll_id.clone(),
+                user_id: user_id.clone(),
+                collection_id: None,
+                filename,
+                url,
+                summary,
+                description: Some(description),
+                content_type: Some("image/jpeg".to_string()),
+                favorite: false,
+                tags: tags_str,
+                visibility: Some("private".to_string()),
+                location: metadata
+                    .ra
+                    .as_ref()
+                    .zip(metadata.dec.as_ref())
+                    .map(|(ra, dec)| format!("{}, {}", ra, dec)),
+                annotations: None,
+                metadata: metadata_json,
+                thumbnail: processed.thumbnail,
+                fits_url,
+                blob_id: None,
+            };
+
+            // Insert image
+            let image = match repository::create_image(&mut conn, &new_image) {
+                Ok(img) => img,
+                Err(e) => {
+                    result.errors.push(format!(
+                        "Failed to create image {}: {}",
+                        processed.discovered.base_name, e
+                    ));
+                    result.images_skipped += 1;
+                    continue;
+                }
+            };
+
+            // Add image to collection via join table
+            let collection_image = NewCollectionImage {
+                id: uuid::Uuid::new_v4().to_string(),
+                collection_id: collection_id.clone(),
                 image_id: image.id.clone(),
             };
-            if let Err(e) = repository::add_image_to_collection(&mut conn, &target_ci) {
-                // Not fatal — might already be in the collection
-                log::warn!("Failed to add image to target collection: {}", e);
+
+            if let Err(e) = repository::add_image_to_collection(&mut conn, &collection_image) {
+                result
+                    .errors
+                    .push(format!("Failed to add image to collection: {}", e));
             }
-        }
+
+            // Also add to the user-specified target collection if provided
+            if let Some(ref target_coll_id) = input.add_to_collection {
+                let target_ci = NewCollectionImage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    collection_id: target_coll_id.clone(),
+                    image_id: image.id.clone(),
+                };
+                if let Err(e) = repository::add_image_to_collection(&mut conn, &target_ci) {
+                    // Not fatal — might already be in the collection
+                    log::warn!("Failed to add image to target collection: {}", e);
+                }
+            }
 
             result.images_imported += 1;
         } // End of inner loop (for each processed image in batch)
@@ -1303,14 +1408,17 @@ pub async fn bulk_scan_directory(
     // === UPDATE DIRECTORY CACHE ===
     // Save the modification times for all directories that were processed
     if !changed_dirs.is_empty() {
-        let _ = window.emit("scan-progress", &ScanProgress {
-            current: total_discovered,
-            total: total_discovered,
-            current_file: format!("Updating cache for {} directories...", changed_dirs.len()),
-            percent: 99,
-            skipped: result.images_skipped,
-            cancelled: false,
-        });
+        let _ = window.emit(
+            "scan-progress",
+            &ScanProgress {
+                current: total_discovered,
+                total: total_discovered,
+                current_file: format!("Updating cache for {} directories...", changed_dirs.len()),
+                percent: 99,
+                skipped: result.images_skipped,
+                cancelled: false,
+            },
+        );
 
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = db_pool.get().map_err(|e| e.to_string())?;
@@ -1376,9 +1484,7 @@ fn build_description(metadata: &FitsMetadata) -> String {
 
 /// Preview scan results without importing
 #[tauri::command]
-pub fn preview_bulk_scan(
-    input: BulkScanInput,
-) -> Result<BulkScanPreview, String> {
+pub fn preview_bulk_scan(input: BulkScanInput) -> Result<BulkScanPreview, String> {
     let directory = PathBuf::from(&input.directory);
     if !directory.exists() {
         return Err(format!("Directory does not exist: {}", input.directory));
@@ -1566,14 +1672,17 @@ pub async fn collect_raw_files(
     };
 
     // Emit initial progress
-    let _ = window.emit("collect-progress", &CollectProgress {
-        current: 0,
-        total: 0,
-        current_file: "Scanning for subframes...".to_string(),
-        percent: 0,
-        cancelled: false,
-        phase: "scanning".to_string(),
-    });
+    let _ = window.emit(
+        "collect-progress",
+        &CollectProgress {
+            current: 0,
+            total: 0,
+            current_file: "Scanning for subframes...".to_string(),
+            percent: 0,
+            cancelled: false,
+            phase: "scanning".to_string(),
+        },
+    );
 
     // Collect all unique _sub directories and find Light files
     let mut source_files: Vec<PathBuf> = Vec::new();
@@ -1603,13 +1712,12 @@ pub async fn collect_raw_files(
                 {
                     let path = entry.path();
                     if path.is_file() {
-                        let filename = path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("");
+                        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
                         // Match Light_*.fit or Light_*.fits
                         if filename.to_lowercase().starts_with("light_") {
-                            let ext = path.extension()
+                            let ext = path
+                                .extension()
                                 .and_then(|e| e.to_str())
                                 .map(|e| e.to_lowercase());
 
@@ -1628,56 +1736,69 @@ pub async fn collect_raw_files(
     let total_files = source_files.len();
 
     if total_files == 0 {
-        let _ = window.emit("collect-progress", &CollectProgress {
-            current: 0,
-            total: 0,
-            current_file: "No subframe files found".to_string(),
-            percent: 100,
-            cancelled: false,
-            phase: "complete".to_string(),
-        });
+        let _ = window.emit(
+            "collect-progress",
+            &CollectProgress {
+                current: 0,
+                total: 0,
+                current_file: "No subframe files found".to_string(),
+                percent: 100,
+                cancelled: false,
+                phase: "complete".to_string(),
+            },
+        );
         return Ok(result);
     }
 
     // Emit progress with total
-    let _ = window.emit("collect-progress", &CollectProgress {
-        current: 0,
-        total: total_files,
-        current_file: format!("Found {} files to copy", total_files),
-        percent: 0,
-        cancelled: false,
-        phase: "copying".to_string(),
-    });
+    let _ = window.emit(
+        "collect-progress",
+        &CollectProgress {
+            current: 0,
+            total: total_files,
+            current_file: format!("Found {} files to copy", total_files),
+            percent: 0,
+            cancelled: false,
+            phase: "copying".to_string(),
+        },
+    );
 
     // Copy files with progress
     for (idx, source_path) in source_files.iter().enumerate() {
         if COLLECT_CANCELLED.load(Ordering::SeqCst) {
-            let _ = window.emit("collect-progress", &CollectProgress {
-                current: idx,
-                total: total_files,
-                current_file: "Cancelled".to_string(),
-                percent: ((idx * 100) / total_files.max(1)) as u8,
-                cancelled: true,
-                phase: "cancelled".to_string(),
-            });
+            let _ = window.emit(
+                "collect-progress",
+                &CollectProgress {
+                    current: idx,
+                    total: total_files,
+                    current_file: "Cancelled".to_string(),
+                    percent: ((idx * 100) / total_files.max(1)) as u8,
+                    cancelled: true,
+                    phase: "cancelled".to_string(),
+                },
+            );
             return Ok(result);
         }
 
-        let filename = source_path.file_name()
+        let filename = source_path
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
 
         let target_path = target_dir.join(filename);
 
         // Emit progress
-        let _ = window.emit("collect-progress", &CollectProgress {
-            current: idx + 1,
-            total: total_files,
-            current_file: filename.to_string(),
-            percent: (((idx + 1) * 100) / total_files.max(1)) as u8,
-            cancelled: false,
-            phase: "copying".to_string(),
-        });
+        let _ = window.emit(
+            "collect-progress",
+            &CollectProgress {
+                current: idx + 1,
+                total: total_files,
+                current_file: filename.to_string(),
+                percent: (((idx + 1) * 100) / total_files.max(1)) as u8,
+                cancelled: false,
+                phase: "copying".to_string(),
+            },
+        );
 
         // Skip if file already exists
         if target_path.exists() {
@@ -1692,24 +1813,30 @@ pub async fn collect_raw_files(
                 result.bytes_copied += bytes;
             }
             Err(e) => {
-                result.errors.push(format!("Failed to copy {}: {}", filename, e));
+                result
+                    .errors
+                    .push(format!("Failed to copy {}: {}", filename, e));
                 result.files_skipped += 1;
             }
         }
     }
 
     // Emit completion
-    let _ = window.emit("collect-progress", &CollectProgress {
-        current: total_files,
-        total: total_files,
-        current_file: format!("Copied {} files ({} MB)",
-            result.files_copied,
-            result.bytes_copied / 1_000_000
-        ),
-        percent: 100,
-        cancelled: false,
-        phase: "complete".to_string(),
-    });
+    let _ = window.emit(
+        "collect-progress",
+        &CollectProgress {
+            current: total_files,
+            total: total_files,
+            current_file: format!(
+                "Copied {} files ({} MB)",
+                result.files_copied,
+                result.bytes_copied / 1_000_000
+            ),
+            percent: 100,
+            cancelled: false,
+            phase: "complete".to_string(),
+        },
+    );
 
     Ok(result)
 }
@@ -1734,10 +1861,7 @@ mod tests {
     #[test]
     fn extract_string_value_character_string() {
         let input = r#"CharacterString("NGC 7000")"#;
-        assert_eq!(
-            extract_string_value(input),
-            Some("NGC 7000".to_string())
-        );
+        assert_eq!(extract_string_value(input), Some("NGC 7000".to_string()));
     }
 
     #[test]
@@ -1801,10 +1925,7 @@ mod tests {
 
     #[test]
     fn extract_float_value_real_floating() {
-        assert_eq!(
-            extract_float_value("RealFloatingNumber(3.14)"),
-            Some(3.14)
-        );
+        assert_eq!(extract_float_value("RealFloatingNumber(3.14)"), Some(3.14));
     }
 
     #[test]
@@ -1839,10 +1960,7 @@ mod tests {
 
     #[test]
     fn extract_int_value_integer_number_some() {
-        assert_eq!(
-            extract_int_value("Some(IntegerNumber(4096))"),
-            Some(4096)
-        );
+        assert_eq!(extract_int_value("Some(IntegerNumber(4096))"), Some(4096));
     }
 
     #[test]
@@ -1937,9 +2055,6 @@ mod tests {
     fn generate_collection_name_ignores_object_name() {
         let date = NaiveDate::from_ymd_opt(2026, 3, 28).unwrap();
         // The current implementation ignores the object_name parameter
-        assert_eq!(
-            generate_collection_name(&date, Some("M42")),
-            "2026-03-28"
-        );
+        assert_eq!(generate_collection_name(&date, Some("M42")), "2026-03-28");
     }
 }

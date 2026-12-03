@@ -521,8 +521,9 @@ impl NotificationRow {
             event: Event {
                 source: UserId(self.source_id),
                 entity: EntityId::new(decode_entity_kind(&self.entity_kind)?, self.entity_id),
-                kind: serde_json::from_str(&self.event_kind)
-                    .map_err(|e| storage_err(format!("bad event_kind {:?}: {e}", self.event_kind)))?,
+                kind: serde_json::from_str(&self.event_kind).map_err(|e| {
+                    storage_err(format!("bad event_kind {:?}: {e}", self.event_kind))
+                })?,
                 payload: match self.payload_json.as_deref() {
                     None | Some("") => Default::default(),
                     Some(json) => serde_json::from_str(json)
@@ -641,7 +642,8 @@ impl NotificationStore for AstraKithStore {
         let entity_kind = encode_entity_kind(&notification.event.entity.kind);
         let entity_id = notification.event.entity.id.clone();
         let event_kind = serde_json::to_string(&notification.event.kind).map_err(storage_err)?;
-        let payload_json = serde_json::to_string(&notification.event.payload).map_err(storage_err)?;
+        let payload_json =
+            serde_json::to_string(&notification.event.payload).map_err(storage_err)?;
         let created_at = notification.created_at.to_rfc3339();
         let read = notification.read as i32;
 
@@ -911,7 +913,10 @@ mod tests {
         assert_eq!(loaded.target, edge.target);
         assert_eq!(loaded.kind, edge.kind);
         assert_eq!(loaded.weight, 0.9);
-        assert_eq!(loaded.metadata.get("via").map(String::as_str), Some("gallery"));
+        assert_eq!(
+            loaded.metadata.get("via").map(String::as_str),
+            Some("gallery")
+        );
         // RFC3339 TEXT keeps sub-second precision through the round trip.
         assert_eq!(loaded.created_at, edge.created_at);
     }
@@ -991,7 +996,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.circles_for(&alice()).await.unwrap(), ["astro", "friends"]);
+        assert_eq!(
+            store.circles_for(&alice()).await.unwrap(),
+            ["astro", "friends"]
+        );
     }
 
     #[tokio::test]

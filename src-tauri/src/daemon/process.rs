@@ -221,10 +221,8 @@ pub async fn process_image(
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     let lookup_id = id.clone();
-    let image = match tokio::task::spawn_blocking(move || {
-        get_image_core(&db, &user_id, &lookup_id)
-    })
-    .await
+    let image = match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &lookup_id))
+        .await
     {
         Ok(Ok(Some(image))) => image,
         Ok(Ok(None)) => return not_found(),
@@ -253,7 +251,10 @@ pub async fn process_image(
         .metadata
         .as_deref()
         .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
-        .and_then(|v| v.get("object_name").and_then(|n| n.as_str().map(String::from)))
+        .and_then(|v| {
+            v.get("object_name")
+                .and_then(|n| n.as_str().map(String::from))
+        })
         .or_else(|| image.summary.clone());
 
     // Fetch FITS bytes, run the pipeline, and store the processed variants
@@ -285,11 +286,9 @@ pub async fn process_image(
                 m.green_removal,
                 m.saturation,
             )?,
-            None => processing::process_fits_bytes(
-                bytes,
-                &params_for_task,
-                object_name.as_deref(),
-            )?,
+            None => {
+                processing::process_fits_bytes(bytes, &params_for_task, object_name.as_deref())?
+            }
         };
 
         rt.block_on(hfs.add_variant(
@@ -448,10 +447,8 @@ pub async fn stretch_data(
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     let lookup_id = id.clone();
-    let image = match tokio::task::spawn_blocking(move || {
-        get_image_core(&db, &user_id, &lookup_id)
-    })
-    .await
+    let image = match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &lookup_id))
+        .await
     {
         Ok(Ok(Some(image))) => image,
         Ok(Ok(None)) => return not_found(),
@@ -735,7 +732,11 @@ pub(crate) mod tests {
             }
             None => axum::body::Body::empty(),
         };
-        let resp = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let resp = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = to_bytes(resp.into_body(), 64 << 20).await.unwrap().to_vec();
@@ -783,10 +784,14 @@ pub(crate) mod tests {
         let router = crate::daemon::router(state.clone());
         let preview_uri = format!("/api/images/{}/preview", img.id);
 
-        let (status, headers, before) =
-            request(&router, "GET", &alice, &preview_uri, None).await;
+        let (status, headers, before) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_eq!(status, StatusCode::OK);
-        let etag_before = headers.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let etag_before = headers
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
 
         let (status, _, body) = request(
             &router,
@@ -805,20 +810,22 @@ pub(crate) mod tests {
         assert!(result["processingTime"].as_f64().unwrap() > 0.0);
 
         // The served preview is now the processed JPEG with a fresh ETag
-        let (status, headers, after) =
-            request(&router, "GET", &alice, &preview_uri, None).await;
+        let (status, headers, after) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_eq!(status, StatusCode::OK);
         let etag_after = headers.get(header::ETAG).unwrap().to_str().unwrap();
         assert_ne!(etag_before, etag_after);
         assert_ne!(before, after);
-        assert_eq!(
-            headers.get(header::CONTENT_TYPE).unwrap(),
-            "image/jpeg"
-        );
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
 
         // Metadata records the run
-        let (_, _, body) =
-            request(&router, "GET", &alice, &format!("/api/images/{}", img.id), None).await;
+        let (_, _, body) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("/api/images/{}", img.id),
+            None,
+        )
+        .await;
         let record = json(&body);
         let metadata: serde_json::Value =
             serde_json::from_str(record["metadata"].as_str().unwrap()).unwrap();
@@ -955,10 +962,7 @@ pub(crate) mod tests {
             String::from_utf8_lossy(&body)
         );
         let err = json(&body);
-        assert!(
-            err["error"].as_str().unwrap().contains("original"),
-            "{err}"
-        );
+        assert!(err["error"].as_str().unwrap().contains("original"), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1014,8 +1018,14 @@ pub(crate) mod tests {
         assert_eq!(info["confidence"], 0.9);
 
         // Auth required
-        let (status, _, _) =
-            request(&router, "GET", "nope", "/api/processing/classify?name=M42", None).await;
+        let (status, _, _) = request(
+            &router,
+            "GET",
+            "nope",
+            "/api/processing/classify?name=M42",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
@@ -1035,7 +1045,12 @@ pub(crate) mod tests {
             headers.get(header::CACHE_CONTROL).unwrap(),
             "private, no-cache"
         );
-        let etag = headers.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let etag = headers
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         assert!(etag.starts_with("\"sd1-"), "{etag}");
 
         // RGB synthetic → 3 channels, 65536-bin green histogram, and no
@@ -1075,11 +1090,8 @@ pub(crate) mod tests {
         assert!(gz.len() < plain.len(), "{} !< {}", gz.len(), plain.len());
 
         let mut decoded = Vec::new();
-        std::io::Read::read_to_end(
-            &mut flate2::read::GzDecoder::new(&gz[..]),
-            &mut decoded,
-        )
-        .unwrap();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut decoded)
+            .unwrap();
         assert_eq!(decoded, plain);
     }
 
@@ -1235,7 +1247,10 @@ pub(crate) mod tests {
         let width = h["width"].as_u64().unwrap();
         let full_width = h["fullWidth"].as_u64().unwrap();
         assert!(full_width > 512, "{full_width}");
-        assert!(width <= 512 && width < full_width, "{width} vs {full_width}");
+        assert!(
+            width <= 512 && width < full_width,
+            "{width} vs {full_width}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1593,8 +1608,14 @@ pub(crate) mod tests {
 
         // No solver database → processable but not solvable; tetra3 unavailable
         let router = crate::daemon::router(state.clone());
-        let (status, _, body) =
-            request(&router, "GET", &alice, &format!("/api/images/{}", image.id), None).await;
+        let (status, _, body) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("/api/images/{}", image.id),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let v = json(&body);
         assert_eq!(v["processable"], true);
@@ -1621,8 +1642,14 @@ pub(crate) mod tests {
             magic: Default::default(),
         });
         let router = crate::daemon::router(with_db);
-        let (_, _, body) =
-            request(&router, "GET", &alice, &format!("/api/images/{}", image.id), None).await;
+        let (_, _, body) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("/api/images/{}", image.id),
+            None,
+        )
+        .await;
         assert_eq!(json(&body)["solvable"], true);
         let (_, _, caps) = request(&router, "GET", &alice, "/api/solvers", None).await;
         assert_eq!(json(&caps)["tetra3"]["available"], true);

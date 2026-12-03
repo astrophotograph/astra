@@ -27,9 +27,7 @@ impl From<LocationInput> for altitude::ObserverLocation {
 
 /// Look up an astronomical object in SIMBAD
 #[tauri::command]
-pub fn lookup_astronomy_object(
-    name: String,
-) -> Result<Option<simbad::SimbadObject>, String> {
+pub fn lookup_astronomy_object(name: String) -> Result<Option<simbad::SimbadObject>, String> {
     simbad::lookup_object(&name)
 }
 
@@ -63,8 +61,6 @@ pub fn calculate_altitude_data(
 
 /// Get sunrise, sunset, and twilight times for a location
 #[tauri::command]
-pub fn get_sun_times(
-    location: LocationInput,
-) -> Result<altitude::SunTimes, String> {
+pub fn get_sun_times(location: LocationInput) -> Result<altitude::SunTimes, String> {
     altitude::get_sun_times(&location.into())
 }

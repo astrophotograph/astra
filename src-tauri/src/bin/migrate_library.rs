@@ -102,7 +102,11 @@ fn run_relink(data_dir: Option<std::path::PathBuf>, options: astra_lib::relink::
     let dry_run = options.dry_run;
     println!(
         "Re-linking relocated sources{}…\n",
-        if dry_run { " (dry run — nothing will be written)" } else { "" }
+        if dry_run {
+            " (dry run — nothing will be written)"
+        } else {
+            ""
+        }
     );
 
     let started = std::time::Instant::now();

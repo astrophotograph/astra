@@ -3,11 +3,11 @@
 //! This module provides a bridge to Python astronomy libraries for features
 //! that are best implemented in Python (SIMBAD queries, altitude calculations, etc.)
 
-pub mod simbad;
 pub mod altitude;
-pub mod plate_solve;
-pub mod skymap;
 pub mod image_process;
+pub mod plate_solve;
+pub mod simbad;
+pub mod skymap;
 
 use pyo3::prelude::*;
 use std::path::PathBuf;
@@ -33,14 +33,20 @@ pub fn init_python(python_path: Option<PathBuf>) -> PyResult<()> {
                 let venv_site_packages_312 = p.join(".venv/lib/python3.12/site-packages");
                 if venv_site_packages_312.exists() {
                     path.insert(0, venv_site_packages_312.to_string_lossy().to_string())?;
-                    log::info!("Added venv site-packages to Python path: {:?}", venv_site_packages_312);
+                    log::info!(
+                        "Added venv site-packages to Python path: {:?}",
+                        venv_site_packages_312
+                    );
                 }
 
                 // Try Python 3.14 as fallback
                 let venv_site_packages = p.join(".venv/lib/python3.14/site-packages");
                 if venv_site_packages.exists() {
                     path.insert(0, venv_site_packages.to_string_lossy().to_string())?;
-                    log::info!("Added venv site-packages to Python path: {:?}", venv_site_packages);
+                    log::info!(
+                        "Added venv site-packages to Python path: {:?}",
+                        venv_site_packages
+                    );
                 }
             }
 
@@ -56,10 +62,12 @@ pub fn init_python(python_path: Option<PathBuf>) -> PyResult<()> {
             }
 
             Ok::<(), PyErr>(())
-        }).map_err(|e| {
+        })
+        .map_err(|e| {
             log::error!("Failed to initialize Python: {}", e);
             e
-        }).ok();
+        })
+        .ok();
 
         true
     });

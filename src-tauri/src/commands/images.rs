@@ -418,8 +418,7 @@ pub fn populate_fits_urls_core(
     let mut conn = db.get().map_err(|e| e.to_string())?;
 
     // Get all images for this user
-    let images =
-        repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
+    let images = repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
 
     let mut result = PopulateFitsUrlsResult {
         total_checked: 0,
@@ -515,8 +514,7 @@ pub fn check_source_health_core(
     user_id: &str,
 ) -> Result<Vec<(String, bool, usize)>, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let images =
-        repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
+    let images = repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
 
     // Group by mount prefix and check availability
     let mut mounts: std::collections::HashMap<String, (bool, usize)> =
@@ -551,8 +549,7 @@ pub fn migrate_previews_to_local_core(
     let _ = std::fs::create_dir_all(preview_dir);
 
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let images =
-        repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
+    let images = repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
 
     let mut migrated = 0usize;
     let mut skipped = 0usize;
@@ -671,18 +668,12 @@ pub fn get_image(state: State<'_, AppState>, id: String) -> Result<Option<Image>
 }
 
 #[tauri::command]
-pub fn create_image(
-    state: State<'_, AppState>,
-    input: CreateImageInput,
-) -> Result<Image, String> {
+pub fn create_image(state: State<'_, AppState>, input: CreateImageInput) -> Result<Image, String> {
     create_image_core(&state.db, &state.user_id, input)
 }
 
 #[tauri::command]
-pub fn update_image(
-    state: State<'_, AppState>,
-    input: UpdateImageInput,
-) -> Result<Image, String> {
+pub fn update_image(state: State<'_, AppState>, input: UpdateImageInput) -> Result<Image, String> {
     update_image_core(&state.db, &state.user_id, input)
 }
 
@@ -916,13 +907,9 @@ mod tests {
         let collection = make_collection(&db, "alice", "Galaxies");
 
         // Alice links her own image and collection.
-        assert!(
-            add_image_to_collection_core(&db, "alice", &image.id, &collection.id).unwrap()
-        );
+        assert!(add_image_to_collection_core(&db, "alice", &image.id, &collection.id).unwrap());
         // Second add is a no-op.
-        assert!(
-            !add_image_to_collection_core(&db, "alice", &image.id, &collection.id).unwrap()
-        );
+        assert!(!add_image_to_collection_core(&db, "alice", &image.id, &collection.id).unwrap());
         assert_eq!(
             get_collection_image_count_core(&db, "alice", &collection.id).unwrap(),
             1
@@ -952,9 +939,7 @@ mod tests {
         assert!(get_image_collections_core(&db, "bob", &image.id)
             .unwrap()
             .is_empty());
-        assert!(
-            !remove_image_from_collection_core(&db, "bob", &image.id, &collection.id).unwrap()
-        );
+        assert!(!remove_image_from_collection_core(&db, "bob", &image.id, &collection.id).unwrap());
 
         // The link survives Bob's attempts; Alice can remove it.
         assert_eq!(

@@ -158,7 +158,13 @@ pub fn run_standalone_relink(
         None
     };
 
-    relink::relink_library_core(&db_pool, hoardfs.as_ref(), "local-user", &options, on_progress)
+    relink::relink_library_core(
+        &db_pool,
+        hoardfs.as_ref(),
+        "local-user",
+        &options,
+        on_progress,
+    )
 }
 
 /// Get application info
@@ -181,8 +187,7 @@ pub struct AppInfo {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize logging
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

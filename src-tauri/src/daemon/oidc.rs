@@ -229,10 +229,10 @@ pub fn resolve_user(
             UserStatus::Invited => {
                 activate(&mut conn, hoardfs, &user_id, None)?;
                 Ok(AuthedUser {
-                user_id,
-                role,
-                credential: Credential::Oidc,
-            })
+                    user_id,
+                    role,
+                    credential: Credential::Oidc,
+                })
             }
             UserStatus::Disabled => Err(AuthError::Forbidden("account disabled")),
         };
@@ -451,7 +451,10 @@ mod tests {
     async fn verify_accepts_valid_and_rejects_tampered() {
         let v = verifier();
 
-        let token = sign(&valid_claims("z-1", Some("a@example.org"), None), "test-key");
+        let token = sign(
+            &valid_claims("z-1", Some("a@example.org"), None),
+            "test-key",
+        );
         let claims = v.verify(&token).await.unwrap();
         assert_eq!(claims.sub, "z-1");
         assert_eq!(claims.email.as_deref(), Some("a@example.org"));
@@ -601,7 +604,10 @@ mod tests {
                     .unwrap();
                 let status = resp.status();
                 let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-                (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
             }
         };
 

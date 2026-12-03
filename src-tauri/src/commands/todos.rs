@@ -238,7 +238,10 @@ mod tests {
 
         assert_eq!(get_todos_core(&db, "alice").unwrap().len(), 1);
         assert_eq!(
-            get_todo_core(&db, "alice", &created.id).unwrap().unwrap().name,
+            get_todo_core(&db, "alice", &created.id)
+                .unwrap()
+                .unwrap()
+                .name,
             "M42"
         );
 

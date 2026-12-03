@@ -152,19 +152,23 @@ pub struct TokenSummary {
 /// Active (unrevoked) tokens of a user, newest first.
 pub fn list_tokens(db: &DbPool, user_id: &str) -> Result<Vec<TokenSummary>, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let rows: Vec<(String, String, chrono::NaiveDateTime, Option<chrono::NaiveDateTime>)> =
-        access_tokens::table
-            .filter(access_tokens::user_id.eq(user_id))
-            .filter(access_tokens::revoked_at.is_null())
-            .order(access_tokens::created_at.desc())
-            .select((
-                access_tokens::id,
-                access_tokens::name,
-                access_tokens::created_at,
-                access_tokens::last_used_at,
-            ))
-            .load(&mut conn)
-            .map_err(|e| e.to_string())?;
+    let rows: Vec<(
+        String,
+        String,
+        chrono::NaiveDateTime,
+        Option<chrono::NaiveDateTime>,
+    )> = access_tokens::table
+        .filter(access_tokens::user_id.eq(user_id))
+        .filter(access_tokens::revoked_at.is_null())
+        .order(access_tokens::created_at.desc())
+        .select((
+            access_tokens::id,
+            access_tokens::name,
+            access_tokens::created_at,
+            access_tokens::last_used_at,
+        ))
+        .load(&mut conn)
+        .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
         .map(|(id, name, created_at, last_used_at)| TokenSummary {
@@ -216,12 +220,7 @@ pub fn authenticate(db: &DbPool, token: &str) -> Result<AuthedUser, AuthError> {
         .inner_join(users::table)
         .filter(access_tokens::token_hash.eq(&hash))
         .filter(access_tokens::revoked_at.is_null())
-        .select((
-            access_tokens::id,
-            users::id,
-            users::role,
-            users::status,
-        ))
+        .select((access_tokens::id, users::id, users::role, users::status))
         .first(&mut conn)
         .optional()
         .map_err(|e| AuthError::Db(e.to_string()))?;
@@ -476,15 +475,19 @@ where
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        parts.extensions.get::<AuthedUser>().cloned().ok_or_else(|| {
-            // A handler asked for AuthedUser on a route that isn't behind
-            // require_auth — fail loudly rather than invent a context.
-            log::error!(
-                "AuthedUser extracted on a route outside the authenticated /api scope: {}",
-                parts.uri.path()
-            );
-            server_error()
-        })
+        parts
+            .extensions
+            .get::<AuthedUser>()
+            .cloned()
+            .ok_or_else(|| {
+                // A handler asked for AuthedUser on a route that isn't behind
+                // require_auth — fail loudly rather than invent a context.
+                log::error!(
+                    "AuthedUser extracted on a route outside the authenticated /api scope: {}",
+                    parts.uri.path()
+                );
+                server_error()
+            })
     }
 }
 
@@ -645,10 +648,9 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         let db = state.db.clone();
-        let minted =
-            tokio::task::spawn_blocking(move || mint_token(&db, "alice", "test").unwrap())
-                .await
-                .unwrap();
+        let minted = tokio::task::spawn_blocking(move || mint_token(&db, "alice", "test").unwrap())
+            .await
+            .unwrap();
         let (status, body) = get_me(&router, Some(&minted.token)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["userId"], "alice");

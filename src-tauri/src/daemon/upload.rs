@@ -739,7 +739,15 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_ne!(bobs["id"], id);
 
-        let (_, image) = send(&router, "GET", &format!("/api/images/{id}"), &alice, vec![], &[]).await;
+        let (_, image) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
         let meta: serde_json::Value =
             serde_json::from_str(image["metadata"].as_str().unwrap()).unwrap();
         assert_eq!(meta[PENDING_HASH_KEY], format!("blake3:{hash}"));
@@ -754,10 +762,21 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (_, image) = send(&router, "GET", &format!("/api/images/{id}"), &alice, vec![], &[]).await;
+        let (_, image) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
         let meta: serde_json::Value =
             serde_json::from_str(image["metadata"].as_str().unwrap()).unwrap();
-        assert!(meta.get(PENDING_HASH_KEY).is_none(), "dropped once stored: {meta}");
+        assert!(
+            meta.get(PENDING_HASH_KEY).is_none(),
+            "dropped once stored: {meta}"
+        );
         let (status, third) = register_json(&router, &alice, body).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(third["assetStatus"], "present");
@@ -953,13 +972,27 @@ pub(crate) mod tests {
         assert_eq!(image["id"], id);
 
         // Prefixed form accepted; other users see nothing; junk is a 400
-        let (status, _) =
-            send(&router, "GET", &format!("/api/upload/images/by-hash/blake3:{hash}"), &alice, vec![], &[]).await;
+        let (status, _) = send(
+            &router,
+            "GET",
+            &format!("/api/upload/images/by-hash/blake3:{hash}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let (status, _) = send(&router, "GET", &by_hash, &bob, vec![], &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) =
-            send(&router, "GET", "/api/upload/images/by-hash/nope", &alice, vec![], &[]).await;
+        let (status, _) = send(
+            &router,
+            "GET",
+            "/api/upload/images/by-hash/nope",
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 

@@ -98,10 +98,7 @@ impl DaemonClient {
         Self::parse(resp, "identity check").await
     }
 
-    pub async fn push_collection(
-        &self,
-        body: &serde_json::Value,
-    ) -> Result<PushResponse, String> {
+    pub async fn push_collection(&self, body: &serde_json::Value) -> Result<PushResponse, String> {
         let resp = self
             .http
             .post(self.url("/api/push/collections"))

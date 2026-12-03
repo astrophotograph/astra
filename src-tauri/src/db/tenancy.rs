@@ -112,17 +112,18 @@ pub fn validate_username(username: &str) -> Result<(), String> {
             "username '{username}' must start with a lowercase letter or digit"
         ));
     }
-    if let Some(bad) = chars.find(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && *c != '-' && *c != '_') {
-        return Err(format!("username '{username}' contains invalid character '{bad}'"));
+    if let Some(bad) =
+        chars.find(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && *c != '-' && *c != '_')
+    {
+        return Err(format!(
+            "username '{username}' contains invalid character '{bad}'"
+        ));
     }
     Ok(())
 }
 
 /// Ensure the user's HoardFS volume exists (idempotent); returns its name.
-pub fn ensure_user_volume(
-    hfs: &hoardfs_volume::HoardFs,
-    user_id: &str,
-) -> Result<String, String> {
+pub fn ensure_user_volume(hfs: &hoardfs_volume::HoardFs, user_id: &str) -> Result<String, String> {
     let name = volume_name(user_id);
     let exists = hfs
         .list_volumes()

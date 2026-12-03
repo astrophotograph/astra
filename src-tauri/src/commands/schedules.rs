@@ -44,8 +44,7 @@ pub(crate) fn fetch_owned_schedule(
     user_id: &str,
     schedule_id: &str,
 ) -> Result<Option<ObservationSchedule>, String> {
-    let schedule =
-        repository::get_schedule_by_id(conn, schedule_id).map_err(|e| e.to_string())?;
+    let schedule = repository::get_schedule_by_id(conn, schedule_id).map_err(|e| e.to_string())?;
     Ok(schedule.filter(|s| s.user_id == user_id))
 }
 
@@ -53,10 +52,7 @@ pub(crate) fn fetch_owned_schedule(
 // Core functions (no Tauri types — shared with the daemon)
 // ============================================================================
 
-pub fn get_schedules_core(
-    db: &DbPool,
-    user_id: &str,
-) -> Result<Vec<ObservationSchedule>, String> {
+pub fn get_schedules_core(db: &DbPool, user_id: &str) -> Result<Vec<ObservationSchedule>, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
     repository::get_schedules(&mut conn, user_id).map_err(|e| e.to_string())
 }
@@ -304,10 +300,7 @@ mod tests {
         let created = make_schedule(&db, "alice", "July new moon", true);
         assert_eq!(created.items, "[]");
         assert_eq!(get_schedules_core(&db, "alice").unwrap().len(), 1);
-        assert_eq!(
-            get_active_schedules_core(&db, "alice").unwrap().len(),
-            1
-        );
+        assert_eq!(get_active_schedules_core(&db, "alice").unwrap().len(), 1);
 
         // Items keep start-time order regardless of insertion order.
         add_schedule_item_core(&db, "alice", &created.id, make_item("b", "22:00")).unwrap();
@@ -317,8 +310,7 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "a");
 
-        let after_remove =
-            remove_schedule_item_core(&db, "alice", &created.id, "b").unwrap();
+        let after_remove = remove_schedule_item_core(&db, "alice", &created.id, "b").unwrap();
         let items: Vec<ScheduleItem> = serde_json::from_str(&after_remove.items).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, "a");
@@ -374,7 +366,9 @@ mod tests {
         assert!(remove_schedule_item_core(&db, "bob", &alices.id, "x").is_err());
         assert!(!delete_schedule_core(&db, "bob", &alices.id).unwrap());
 
-        let still = get_schedule_core(&db, "alice", &alices.id).unwrap().unwrap();
+        let still = get_schedule_core(&db, "alice", &alices.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(still.name, "Dark site trip");
         assert_eq!(still.items, "[]");
     }

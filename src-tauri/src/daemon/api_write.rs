@@ -24,16 +24,16 @@ use super::api::{internal, not_found, strip_thumbnail};
 use super::auth::AuthedUser;
 use super::DaemonState;
 use crate::commands::collections::{
-    create_collection_core, delete_collection_core, update_collection_core,
-    CreateCollectionInput, UpdateCollectionInput,
+    create_collection_core, delete_collection_core, update_collection_core, CreateCollectionInput,
+    UpdateCollectionInput,
 };
 use crate::commands::images::{
     add_image_to_collection_core, delete_image_core, remove_image_from_collection_core,
     update_image_core, UpdateImageInput,
 };
 use crate::commands::schedules::{
-    add_schedule_item_core, create_schedule_core, delete_schedule_core,
-    remove_schedule_item_core, update_schedule_core, CreateScheduleInput, UpdateScheduleInput,
+    add_schedule_item_core, create_schedule_core, delete_schedule_core, remove_schedule_item_core,
+    update_schedule_core, CreateScheduleInput, UpdateScheduleInput,
 };
 use crate::commands::todos::{
     create_todo_core, delete_todo_core, sync_todos_core, update_todo_core, CreateTodoInput,
@@ -61,8 +61,7 @@ pub async fn create_collection(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    match tokio::task::spawn_blocking(move || create_collection_core(&db, &user_id, input)).await
-    {
+    match tokio::task::spawn_blocking(move || create_collection_core(&db, &user_id, input)).await {
         Ok(Ok(collection)) => (StatusCode::CREATED, Json(collection)).into_response(),
         Ok(Err(e)) => internal("create_collection", e),
         Err(e) => internal("create_collection task", e.to_string()),
@@ -102,8 +101,7 @@ pub async fn update_collection(
     };
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    match tokio::task::spawn_blocking(move || update_collection_core(&db, &user_id, input)).await
-    {
+    match tokio::task::spawn_blocking(move || update_collection_core(&db, &user_id, input)).await {
         Ok(Ok(collection)) => Json(collection).into_response(),
         Ok(Err(e)) => core_error("update_collection", e),
         Err(e) => internal("update_collection task", e.to_string()),
@@ -433,10 +431,8 @@ pub async fn add_schedule_item(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        add_schedule_item_core(&db, &user_id, &id, item)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || add_schedule_item_core(&db, &user_id, &id, item)).await;
     match result {
         Ok(Ok(schedule)) => Json(schedule).into_response(),
         Ok(Err(e)) => core_error("add_schedule_item", e),
@@ -560,7 +556,11 @@ mod tests {
             }
             None => axum::body::Body::empty(),
         };
-        let resp = router.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let resp = router
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
         let status = resp.status();
         let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec();
         (status, bytes)
@@ -655,12 +655,33 @@ mod tests {
         assert_eq!(updated["name"], "Emission Nebulae");
         assert_eq!(updated["favorite"], true);
 
-        let (status, _) = send(&router, &alice, "DELETE", &format!("/api/collections/{id}"), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "DELETE",
+            &format!("/api/collections/{id}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (status, _) = send(&router, &alice, "GET", &format!("/api/collections/{id}"), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "GET",
+            &format!("/api/collections/{id}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         // Second delete: the row is gone, so the core reports no-op.
-        let (status, _) = send(&router, &alice, "DELETE", &format!("/api/collections/{id}"), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "DELETE",
+            &format!("/api/collections/{id}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
@@ -689,8 +710,13 @@ mod tests {
         // Response strips the legacy field...
         assert!(updated["thumbnail"].is_null());
         // ...and the write never reached the row: the seeded value survives.
-        let row = get_image_core(&state.db, "alice", &img.id).unwrap().unwrap();
-        assert_eq!(row.thumbnail.as_deref(), Some("data:image/jpeg;base64,legacy"));
+        let row = get_image_core(&state.db, "alice", &img.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row.thumbnail.as_deref(),
+            Some("data:image/jpeg;base64,legacy")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -701,12 +727,33 @@ mod tests {
         add_image_to_collection_core(&state.db, "alice", &img.id, &coll.id).unwrap();
         let router = crate::daemon::router(state.clone());
 
-        let (status, _) = send(&router, &alice, "DELETE", &format!("/api/images/{}", img.id), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "DELETE",
+            &format!("/api/images/{}", img.id),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        let (status, _) = send(&router, &alice, "GET", &format!("/api/images/{}", img.id), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "GET",
+            &format!("/api/images/{}", img.id),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (_, body) = send(&router, &alice, "GET", &format!("/api/collections/{}", coll.id), None).await;
+        let (_, body) = send(
+            &router,
+            &alice,
+            "GET",
+            &format!("/api/collections/{}", coll.id),
+            None,
+        )
+        .await;
         assert_eq!(json(&body)["images"].as_array().unwrap().len(), 0);
     }
 
@@ -723,7 +770,14 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = send(&router, &alice, "PUT", &uri, None).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let (_, body) = send(&router, &alice, "GET", &format!("/api/collections/{}", coll.id), None).await;
+        let (_, body) = send(
+            &router,
+            &alice,
+            "GET",
+            &format!("/api/collections/{}", coll.id),
+            None,
+        )
+        .await;
         assert_eq!(json(&body)["images"].as_array().unwrap().len(), 1);
 
         // DELETE removes; a second DELETE finds nothing to remove.
@@ -731,7 +785,14 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _) = send(&router, &alice, "DELETE", &uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        let (_, body) = send(&router, &alice, "GET", &format!("/api/collections/{}", coll.id), None).await;
+        let (_, body) = send(
+            &router,
+            &alice,
+            "GET",
+            &format!("/api/collections/{}", coll.id),
+            None,
+        )
+        .await;
         assert_eq!(json(&body)["images"].as_array().unwrap().len(), 0);
     }
 
@@ -745,7 +806,14 @@ mod tests {
             "goal_time": null, "notes": null, "tags": ["winter"]
         });
 
-        let (status, body) = send(&router, &alice, "POST", "/api/todos", Some(todo_json.clone())).await;
+        let (status, body) = send(
+            &router,
+            &alice,
+            "POST",
+            "/api/todos",
+            Some(todo_json.clone()),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED);
         let created = json(&body);
         assert_eq!(created["name"], "M42");
@@ -799,7 +867,14 @@ mod tests {
         // Delete one of the synced todos.
         let (_, body) = send(&router, &alice, "GET", "/api/todos", None).await;
         let target = json(&body)[0]["id"].as_str().unwrap().to_string();
-        let (status, _) = send(&router, &alice, "DELETE", &format!("/api/todos/{target}"), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "DELETE",
+            &format!("/api/todos/{target}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         let (_, body) = send(&router, &alice, "GET", "/api/todos", None).await;
         assert_eq!(json(&body).as_array().unwrap().len(), 1);
@@ -891,7 +966,11 @@ mod tests {
             ("DELETE", format!("/api/schedules/{id}"), None),
         ] {
             let (status, _) = send(&router, &bob, method, &uri, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} should 404 for bob");
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {uri} should 404 for bob"
+            );
         }
 
         // Owner PATCH deactivates; then delete.
@@ -907,7 +986,14 @@ mod tests {
         assert_eq!(json(&body)["is_active"], false);
         let (_, body) = send(&router, &alice, "GET", "/api/schedules/active", None).await;
         assert!(json(&body).as_array().unwrap().is_empty());
-        let (status, _) = send(&router, &alice, "DELETE", &format!("/api/schedules/{id}"), None).await;
+        let (status, _) = send(
+            &router,
+            &alice,
+            "DELETE",
+            &format!("/api/schedules/{id}"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
@@ -933,20 +1019,40 @@ mod tests {
                 Some(serde_json::json!({ "favorite": true })),
             ),
             ("DELETE", format!("/api/images/{}", img.id), None),
-            ("PUT", format!("/api/collections/{}/images/{}", coll.id, img.id), None),
-            ("DELETE", format!("/api/collections/{}/images/{}", coll.id, img.id), None),
+            (
+                "PUT",
+                format!("/api/collections/{}/images/{}", coll.id, img.id),
+                None,
+            ),
+            (
+                "DELETE",
+                format!("/api/collections/{}/images/{}", coll.id, img.id),
+                None,
+            ),
             // Cross-tenant link: bob's own collection, alice's image.
-            ("PUT", format!("/api/collections/{}/images/{}", bobs_coll.id, img.id), None),
+            (
+                "PUT",
+                format!("/api/collections/{}/images/{}", bobs_coll.id, img.id),
+                None,
+            ),
         ];
         for (method, uri, body) in attempts {
             let (status, _) = send(&router, &bob, method, &uri, body).await;
-            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri} should 404 for bob");
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} {uri} should 404 for bob"
+            );
         }
 
         // Alice's data is untouched: name, image, and membership all intact.
-        let still = get_collection_core(&state.db, "alice", &coll.id).unwrap().unwrap();
+        let still = get_collection_core(&state.db, "alice", &coll.id)
+            .unwrap()
+            .unwrap();
         assert_eq!(still.name, "Nebulae");
-        let row = get_image_core(&state.db, "alice", &img.id).unwrap().unwrap();
+        let row = get_image_core(&state.db, "alice", &img.id)
+            .unwrap()
+            .unwrap();
         assert!(!row.favorite);
         let (_, body) = send(
             &router,

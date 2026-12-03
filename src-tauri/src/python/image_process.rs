@@ -208,9 +208,7 @@ pub fn process_image(
                         })
                     })
                     .collect();
-                Some(serde_json::Value::Object(
-                    params_map.into_iter().collect(),
-                ))
+                Some(serde_json::Value::Object(params_map.into_iter().collect()))
             })
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 
@@ -291,7 +289,13 @@ pub fn process_image_with_progress(
         let result = astra_astro
             .call_method1(
                 "process_image_from_dict",
-                (input_fits_path, output_dir, params_dict, object_name, progress_callback),
+                (
+                    input_fits_path,
+                    output_dir,
+                    params_dict,
+                    object_name,
+                    progress_callback,
+                ),
             )
             .map_err(|e| format!("Image processing failed: {}", e))?;
 
@@ -370,9 +374,7 @@ pub fn process_image_with_progress(
                         })
                     })
                     .collect();
-                Some(serde_json::Value::Object(
-                    params_map.into_iter().collect(),
-                ))
+                Some(serde_json::Value::Object(params_map.into_iter().collect()))
             })
             .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
 

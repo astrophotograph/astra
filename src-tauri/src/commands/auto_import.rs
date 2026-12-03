@@ -24,9 +24,7 @@ use crate::python::image_process as py_image;
 use crate::python::plate_solve as py_plate_solve;
 use crate::state::{AppState, AutoImportStatus};
 
-use super::scan::{
-    generate_fits_thumbnail, generate_thumbnail, parse_fits_metadata, FitsMetadata,
-};
+use super::scan::{generate_fits_thumbnail, generate_thumbnail, parse_fits_metadata, FitsMetadata};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,15 +55,24 @@ pub struct AutoImportConfig {
 
 /// Check if a file is a FITS file
 fn is_fits(path: &Path) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     ext == "fit" || ext == "fits"
 }
 
 /// Check if a file is a subframe (Light frame)
 fn is_subframe(path: &Path) -> bool {
-    if !is_fits(path) { return false; }
+    if !is_fits(path) {
+        return false;
+    }
     let path_str = path.to_string_lossy().to_lowercase();
-    let file_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     // ASI Air: Light_*.fit in /Light/ directories
     // SharpCap: frame_*.fits in /rawframes/ directories
     ((path_str.contains("/light/") || file_name.starts_with("light_"))
@@ -75,12 +82,20 @@ fn is_subframe(path: &Path) -> bool {
 
 /// Check if a file is a calibration frame (Dark, Flat, Bias)
 fn is_calibration(path: &Path) -> bool {
-    if !is_fits(path) { return false; }
+    if !is_fits(path) {
+        return false;
+    }
     let path_str = path.to_string_lossy().to_lowercase();
-    let file_name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    path_str.contains("/dark/") || file_name.starts_with("dark_")
-        || path_str.contains("/flat/") || file_name.starts_with("flat_")
-        || path_str.contains("/bias/") || file_name.starts_with("bias_")
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    path_str.contains("/dark/")
+        || file_name.starts_with("dark_")
+        || path_str.contains("/flat/")
+        || file_name.starts_with("flat_")
+        || path_str.contains("/bias/")
+        || file_name.starts_with("bias_")
         || file_name.starts_with("master_")
 }
 
@@ -101,10 +116,13 @@ fn is_stacked_fits(path: &Path) -> bool {
     if is_calibration(path) {
         return false;
     }
-    if file_name.starts_with("light_") || file_name.starts_with("dark_")
-        || file_name.starts_with("flat_") || file_name.starts_with("bias_")
+    if file_name.starts_with("light_")
+        || file_name.starts_with("dark_")
+        || file_name.starts_with("flat_")
+        || file_name.starts_with("bias_")
         || file_name.starts_with("master_")
-        || file_name.starts_with("frame_")  // SharpCap raw subframes
+        || file_name.starts_with("frame_")
+    // SharpCap raw subframes
     {
         return false;
     }
@@ -153,17 +171,30 @@ pub(crate) fn extract_target_name(path: &Path, metadata: &FitsMetadata) -> Optio
         let dir_name = dir.file_name()?.to_string_lossy().to_string();
         let lower = dir_name.to_lowercase();
         // Skip generic directory names
-        if ["stacked", "light", "autorun", "plan", "live", "dark", "flat", "bias",
-            "rawframes", "processed", "sharpcap"]
-            .contains(&lower.as_str())
+        if [
+            "stacked",
+            "light",
+            "autorun",
+            "plan",
+            "live",
+            "dark",
+            "flat",
+            "bias",
+            "rawframes",
+            "processed",
+            "sharpcap",
+        ]
+        .contains(&lower.as_str())
         {
             current = dir.parent();
             continue;
         }
         // Skip timestamp-like dirs (HH_MM_SS) and date-like dirs (YYYY-MM-DD)
-        if lower.len() <= 10 && (
-            lower.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '-')
-        ) {
+        if lower.len() <= 10
+            && (lower
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '_' || c == '-'))
+        {
             current = dir.parent();
             continue;
         }
@@ -221,15 +252,21 @@ fn copy_supporting_files(
     source: &ImportSource,
     progress_tx: Option<&mpsc::Sender<AutoImportProgress>>,
 ) {
-    let Some(lib_path) = &source.library_path else { return };
+    let Some(lib_path) = &source.library_path else {
+        return;
+    };
     let lib_base = PathBuf::from(lib_path);
 
     let copy_subs = source.copy_subframes.unwrap_or(false);
     let copy_cal = source.copy_calibration.unwrap_or(false);
-    if !copy_subs && !copy_cal { return; }
+    if !copy_subs && !copy_cal {
+        return;
+    }
 
     let watch = PathBuf::from(&source.watch_folder);
-    if !watch.exists() { return; }
+    if !watch.exists() {
+        return;
+    }
 
     let emit = |detail: &str| {
         if let Some(tx) = progress_tx {
@@ -252,10 +289,14 @@ fn copy_supporting_files(
         .filter_map(|e| e.ok())
     {
         let path = entry.path();
-        if !path.is_file() { continue; }
+        if !path.is_file() {
+            continue;
+        }
 
         let should_copy = (copy_subs && is_subframe(path)) || (copy_cal && is_calibration(path));
-        if !should_copy { continue; }
+        if !should_copy {
+            continue;
+        }
 
         // Determine destination: preserve relative path structure
         let rel_path = path.strip_prefix(&watch).unwrap_or(path);
@@ -284,7 +325,11 @@ fn copy_supporting_files(
     }
 
     if copied > 0 {
-        log::info!("Copied {} supporting files to library ({} skipped)", copied, skipped);
+        log::info!(
+            "Copied {} supporting files to library ({} skipped)",
+            copied,
+            skipped
+        );
         emit(&format!("Copied {} files to library", copied));
     }
 }
@@ -312,13 +357,16 @@ fn run_scan_cycle(
     let sources: Vec<ImportSource> = if !config.sources.is_empty() {
         config.sources.clone()
     } else if let Some(folders) = &config.watch_folders {
-        folders.iter().map(|f| ImportSource {
-            name: f.split('/').last().unwrap_or("source").to_string(),
-            watch_folder: f.clone(),
-            library_path: config.library_path.clone(),
-            copy_subframes: None,
-            copy_calibration: None,
-        }).collect()
+        folders
+            .iter()
+            .map(|f| ImportSource {
+                name: f.split('/').last().unwrap_or("source").to_string(),
+                watch_folder: f.clone(),
+                library_path: config.library_path.clone(),
+                copy_subframes: None,
+                copy_calibration: None,
+            })
+            .collect()
     } else {
         vec![]
     };
@@ -339,19 +387,36 @@ fn run_scan_cycle(
     drop(conn);
 
     // Track session collections: session_date_string → collection_id
-    let mut session_collections: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut session_collections: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     emit("scanning", "Scanning sources...", None, 0, 0);
 
     for source in &sources {
         let folder_path = PathBuf::from(&source.watch_folder);
         if !folder_path.exists() || std::fs::read_dir(&folder_path).is_err() {
-            log::info!("Source {} unavailable ({}), skipping", source.name, source.watch_folder);
-            emit("skipped", &format!("{} not mounted, skipping", source.name), None, 0, 0);
+            log::info!(
+                "Source {} unavailable ({}), skipping",
+                source.name,
+                source.watch_folder
+            );
+            emit(
+                "skipped",
+                &format!("{} not mounted, skipping", source.name),
+                None,
+                0,
+                0,
+            );
             continue;
         }
 
-        emit("scanning", &format!("Scanning {}...", source.name), None, 0, 0);
+        emit(
+            "scanning",
+            &format!("Scanning {}...", source.name),
+            None,
+            0,
+            0,
+        );
 
         // Copy supporting files (subframes, calibration) to library
         copy_supporting_files(source, progress_tx);
@@ -377,14 +442,26 @@ fn run_scan_cycle(
             // (the FITS was copied to library on a previous import)
             if let Some(lib_path) = &source.library_path {
                 let file_name_str = path.file_name().unwrap_or_default().to_string_lossy();
-                let lib_check = existing_fits.iter().any(|f| f.ends_with(file_name_str.as_ref()));
+                let lib_check = existing_fits
+                    .iter()
+                    .any(|f| f.ends_with(file_name_str.as_ref()));
                 if lib_check {
                     continue;
                 }
             }
 
-            let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            emit("found", &format!("Found: {}", file_name), Some(&file_name), imported + 1, 0);
+            let file_name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            emit(
+                "found",
+                &format!("Found: {}", file_name),
+                Some(&file_name),
+                imported + 1,
+                0,
+            );
 
             // Parse FITS metadata
             let metadata = match parse_fits_metadata(path) {
@@ -419,12 +496,15 @@ fn run_scan_cycle(
                 let lib_base = PathBuf::from(lib_path);
 
                 // Organize: {library}/{YYYY-MM-DD}/{target}/filename.fit
-                let date_dir = metadata.date_obs.as_ref()
+                let date_dir = metadata
+                    .date_obs
+                    .as_ref()
                     .and_then(|d| d.split('T').next())
                     .unwrap_or("unknown-date");
                 let target_dir = target.as_deref().unwrap_or("unknown");
                 // Sanitize directory names
-                let target_dir = target_dir.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+                let target_dir =
+                    target_dir.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
 
                 let dest_dir = lib_base.join(date_dir).join(&target_dir);
                 if let Err(e) = std::fs::create_dir_all(&dest_dir) {
@@ -436,7 +516,13 @@ fn run_scan_cycle(
                         // Already copied
                         dest_file.to_string_lossy().to_string()
                     } else {
-                        emit("copying", &format!("Copying to library: {}", file_name), Some(&file_name), imported + 1, 0);
+                        emit(
+                            "copying",
+                            &format!("Copying to library: {}", file_name),
+                            Some(&file_name),
+                            imported + 1,
+                            0,
+                        );
                         match std::fs::copy(path, &dest_file) {
                             Ok(bytes) => {
                                 log::info!("Copied {} to library ({} bytes)", file_name, bytes);
@@ -491,13 +577,19 @@ fn run_scan_cycle(
                     if let Some(date_obs) = &metadata.date_obs {
                         if let Some(session_date) = super::scan::get_session_date(date_obs) {
                             let session_key = session_date.to_string();
-                            let session_coll_id = if let Some(id) = session_collections.get(&session_key) {
+                            let session_coll_id = if let Some(id) =
+                                session_collections.get(&session_key)
+                            {
                                 id.clone()
                             } else {
-                                let coll_name = super::scan::generate_collection_name(&session_date, None);
-                                match repository::get_collection_by_name(&mut conn, user_id, &coll_name) {
+                                let coll_name =
+                                    super::scan::generate_collection_name(&session_date, None);
+                                match repository::get_collection_by_name(
+                                    &mut conn, user_id, &coll_name,
+                                ) {
                                     Ok(Some(existing)) => {
-                                        session_collections.insert(session_key.clone(), existing.id.clone());
+                                        session_collections
+                                            .insert(session_key.clone(), existing.id.clone());
                                         existing.id
                                     }
                                     _ => {
@@ -506,26 +598,40 @@ fn run_scan_cycle(
                                             id: coll_id.clone(),
                                             user_id: user_id.to_string(),
                                             name: coll_name,
-                                            description: Some(format!("Observing session {}", session_key)),
+                                            description: Some(format!(
+                                                "Observing session {}",
+                                                session_key
+                                            )),
                                             visibility: "private".to_string(),
                                             template: Some("astrolog".to_string()),
                                             favorite: false,
                                             tags: Some("session,auto-import".to_string()),
-                                            metadata: Some(serde_json::json!({
-                                                "session_date": session_key,
-                                                "auto_imported": true,
-                                                "source": source.name,
-                                            }).to_string()),
+                                            metadata: Some(
+                                                serde_json::json!({
+                                                    "session_date": session_key,
+                                                    "auto_imported": true,
+                                                    "source": source.name,
+                                                })
+                                                .to_string(),
+                                            ),
                                             archived: false,
                                         };
                                         match repository::create_collection(&mut conn, &new_coll) {
                                             Ok(c) => {
-                                                log::info!("Created session collection: {} ({})", c.name, session_key);
-                                                session_collections.insert(session_key.clone(), c.id.clone());
+                                                log::info!(
+                                                    "Created session collection: {} ({})",
+                                                    c.name,
+                                                    session_key
+                                                );
+                                                session_collections
+                                                    .insert(session_key.clone(), c.id.clone());
                                                 c.id
                                             }
                                             Err(e) => {
-                                                log::warn!("Failed to create session collection: {}", e);
+                                                log::warn!(
+                                                    "Failed to create session collection: {}",
+                                                    e
+                                                );
                                                 String::new()
                                             }
                                         }
@@ -547,12 +653,16 @@ fn run_scan_cycle(
 
                     // Generate a full-size preview JPEG via Python stretch
                     // Save preview locally (not on remote mount) using image ID
-                    let preview_path = preview_dir.join(
-                        format!("{}.jpg", image_id)
-                    );
+                    let preview_path = preview_dir.join(format!("{}.jpg", image_id));
                     let preview_path_str = preview_path.to_string_lossy().to_string();
 
-                    emit("stretching", &format!("Stretching: {}", new_image.filename), Some(&new_image.filename), imported, 0);
+                    emit(
+                        "stretching",
+                        &format!("Stretching: {}", new_image.filename),
+                        Some(&new_image.filename),
+                        imported,
+                        0,
+                    );
                     // Use native Rust stretch pipeline (no Python/PyO3 overhead)
                     let stretch_params = crate::stretch::StretchParams {
                         bg_percent: config.stretch_bg_percent.unwrap_or(0.15),
@@ -571,7 +681,8 @@ fn run_scan_cycle(
                                 url: Some(output_path.clone()),
                                 ..Default::default()
                             };
-                            if let Err(e) = repository::update_image(&mut conn, &image_id, &update) {
+                            if let Err(e) = repository::update_image(&mut conn, &image_id, &update)
+                            {
                                 log::warn!("Failed to update image URL: {}", e);
                             }
                             // Also generate a proper thumbnail from the preview
@@ -580,37 +691,63 @@ fn run_scan_cycle(
                                     thumbnail: Some(thumb),
                                     ..Default::default()
                                 };
-                                let _ = repository::update_image(&mut conn, &image_id, &thumb_update);
+                                let _ =
+                                    repository::update_image(&mut conn, &image_id, &thumb_update);
                             }
                         }
                         Err(e) => {
-                            log::warn!("Failed to generate preview for {}: {}", new_image.filename, e);
+                            log::warn!(
+                                "Failed to generate preview for {}: {}",
+                                new_image.filename,
+                                e
+                            );
                         }
                     }
 
                     // Plate solve if enabled
                     if config.plate_solve.unwrap_or(false) {
                         let solver = config.plate_solve_solver.as_deref().unwrap_or("local");
-                        emit("plate-solving", &format!("Plate solving: {}", new_image.filename), Some(&new_image.filename), imported, 0);
+                        emit(
+                            "plate-solving",
+                            &format!("Plate solving: {}", new_image.filename),
+                            Some(&new_image.filename),
+                            imported,
+                            0,
+                        );
                         log::info!("Auto plate-solving: {} with {}", new_image.filename, solver);
                         match py_plate_solve::solve_image(
                             &fits_path_str,
                             solver,
                             config.plate_solve_api_key.as_deref(),
                             config.plate_solve_api_url.as_deref(),
-                            None, None, Some(120), None, None, None, None,
+                            None,
+                            None,
+                            Some(120),
+                            None,
+                            None,
+                            None,
+                            None,
                         ) {
                             Ok(result) if result.success => {
-                                log::info!("Plate solved {}: RA={:.4} Dec={:.4}", new_image.filename, result.center_ra, result.center_dec);
+                                log::info!(
+                                    "Plate solved {}: RA={:.4} Dec={:.4}",
+                                    new_image.filename,
+                                    result.center_ra,
+                                    result.center_dec
+                                );
 
                                 // Query catalog objects in FOV
                                 let objects = py_plate_solve::query_objects_in_fov(
-                                    result.center_ra, result.center_dec,
-                                    result.width_deg, result.height_deg,
-                                    None, None,
+                                    result.center_ra,
+                                    result.center_dec,
+                                    result.width_deg,
+                                    result.height_deg,
+                                    None,
+                                    None,
                                     Some(&fits_path_str),
                                     Some(&result),
-                                ).unwrap_or_default();
+                                )
+                                .unwrap_or_default();
 
                                 // Build annotations JSON
                                 let annotations = serde_json::to_string(&objects).ok();
@@ -632,9 +769,14 @@ fn run_scan_cycle(
 
                                 // Merge with existing metadata
                                 let merged_meta = if let Some(existing) = &new_image.metadata {
-                                    if let Ok(mut existing_json) = serde_json::from_str::<serde_json::Value>(existing) {
+                                    if let Ok(mut existing_json) =
+                                        serde_json::from_str::<serde_json::Value>(existing)
+                                    {
                                         if let Some(obj) = existing_json.as_object_mut() {
-                                            obj.insert("plate_solve".to_string(), ps_meta["plate_solve"].clone());
+                                            obj.insert(
+                                                "plate_solve".to_string(),
+                                                ps_meta["plate_solve"].clone(),
+                                            );
                                         }
                                         Some(existing_json.to_string())
                                     } else {
@@ -656,7 +798,11 @@ fn run_scan_cycle(
                                 let _ = repository::update_image(&mut conn, &image_id, &update);
                             }
                             Ok(result) => {
-                                log::warn!("Plate solve failed for {}: {}", new_image.filename, result.error_message.unwrap_or_default());
+                                log::warn!(
+                                    "Plate solve failed for {}: {}",
+                                    new_image.filename,
+                                    result.error_message.unwrap_or_default()
+                                );
                             }
                             Err(e) => {
                                 log::warn!("Plate solve error for {}: {}", new_image.filename, e);
@@ -713,7 +859,9 @@ pub async fn start_auto_import(
     let poll_interval = std::time::Duration::from_secs(config.poll_interval_secs.max(30));
     let config = config.clone();
     let status_ref = state.auto_import_status.clone();
-    let pdir = app.path().app_data_dir()
+    let pdir = app
+        .path()
+        .app_data_dir()
         .map(|d| d.join("previews"))
         .unwrap_or_else(|_| PathBuf::from("/tmp/astra-previews"));
     let _ = std::fs::create_dir_all(&pdir);
@@ -753,7 +901,8 @@ pub async fn start_auto_import(
                     }
                 });
                 run_scan_cycle(&db, &uid, &cfg, &pd, Some(&tx))
-            }).await;
+            })
+            .await;
 
             // Update status with results
             {
@@ -827,7 +976,9 @@ pub async fn scan_auto_import_now(
 ) -> Result<AutoImportStatus, String> {
     let db_pool = state.db.clone();
     let user_id = state.user_id.clone();
-    let pdir = app.path().app_data_dir()
+    let pdir = app
+        .path()
+        .app_data_dir()
         .map(|d| d.join("previews"))
         .unwrap_or_else(|_| PathBuf::from("/tmp/astra-previews"));
     let _ = std::fs::create_dir_all(&pdir);
@@ -848,7 +999,8 @@ pub async fn scan_auto_import_now(
             }
         });
         run_scan_cycle(&db_pool, &user_id, &config, &pdir, Some(&tx))
-    }).await;
+    })
+    .await;
 
     let mut status = state.auto_import_status.lock().unwrap();
     status.is_scanning = false;
@@ -924,7 +1076,9 @@ mod tests {
 
     #[test]
     fn is_subframe_light_directory() {
-        assert!(is_subframe(Path::new("/asiair/Autorun/Light/M42/Light_00001.fit")));
+        assert!(is_subframe(Path::new(
+            "/asiair/Autorun/Light/M42/Light_00001.fit"
+        )));
     }
 
     #[test]
@@ -945,7 +1099,9 @@ mod tests {
     #[test]
     fn is_subframe_not_stacked() {
         // A stacked file in Light directory should NOT be a subframe
-        assert!(!is_subframe(Path::new("/asiair/Autorun/Light/M42/Stacked/Stacked_M42.fit")));
+        assert!(!is_subframe(Path::new(
+            "/asiair/Autorun/Light/M42/Stacked/Stacked_M42.fit"
+        )));
     }
 
     #[test]

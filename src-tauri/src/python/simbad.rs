@@ -45,7 +45,8 @@ pub struct DistanceInfo {
 pub fn lookup_object(object_name: &str) -> Result<Option<SimbadObject>, String> {
     Python::attach(|py| {
         // Import our module
-        let astra_astro = py.import("astra_astro")
+        let astra_astro = py
+            .import("astra_astro")
             .map_err(|e| format!("Failed to import astra_astro: {}", e))?;
 
         // Call lookup_object function
@@ -59,83 +60,97 @@ pub fn lookup_object(object_name: &str) -> Result<Option<SimbadObject>, String> 
         }
 
         // Convert Python dict to Rust struct
-        let dict: &Bound<'_, PyDict> = result.cast()
+        let dict: &Bound<'_, PyDict> = result
+            .cast()
             .map_err(|e| format!("Expected dict result: {}", e))?;
 
         // Extract fields
-        let name: String = dict.get_item("name")
+        let name: String = dict
+            .get_item("name")
             .map_err(|e| format!("Missing name: {}", e))?
             .ok_or("Missing name field")?
             .extract()
             .map_err(|e| format!("Invalid name: {}", e))?;
 
-        let object_type: String = dict.get_item("objectType")
+        let object_type: String = dict
+            .get_item("objectType")
             .map_err(|e| format!("Missing objectType: {}", e))?
             .ok_or("Missing objectType field")?
             .extract()
             .map_err(|e| format!("Invalid objectType: {}", e))?;
 
-        let ra: String = dict.get_item("ra")
+        let ra: String = dict
+            .get_item("ra")
             .map_err(|e| format!("Missing ra: {}", e))?
             .ok_or("Missing ra field")?
             .extract()
             .map_err(|e| format!("Invalid ra: {}", e))?;
 
-        let dec: String = dict.get_item("dec")
+        let dec: String = dict
+            .get_item("dec")
             .map_err(|e| format!("Missing dec: {}", e))?
             .ok_or("Missing dec field")?
             .extract()
             .map_err(|e| format!("Invalid dec: {}", e))?;
 
-        let ra_deg: Option<f64> = dict.get_item("raDeg")
+        let ra_deg: Option<f64> = dict
+            .get_item("raDeg")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let dec_deg: Option<f64> = dict.get_item("decDeg")
+        let dec_deg: Option<f64> = dict
+            .get_item("decDeg")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let magnitude: Option<String> = dict.get_item("magnitude")
+        let magnitude: Option<String> = dict
+            .get_item("magnitude")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let size: Option<String> = dict.get_item("size")
+        let size: Option<String> = dict
+            .get_item("size")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let common_name: Option<String> = dict.get_item("commonName")
+        let common_name: Option<String> = dict
+            .get_item("commonName")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let spectral_type: Option<String> = dict.get_item("spectralType")
+        let spectral_type: Option<String> = dict
+            .get_item("spectralType")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let alternative_names: Option<Vec<String>> = dict.get_item("alternativeNames")
+        let alternative_names: Option<Vec<String>> = dict
+            .get_item("alternativeNames")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
-        let catalogs: Option<std::collections::HashMap<String, String>> = dict.get_item("catalogs")
+        let catalogs: Option<std::collections::HashMap<String, String>> = dict
+            .get_item("catalogs")
             .ok()
             .flatten()
             .and_then(|v| v.extract().ok());
 
         // Extract distance if present
-        let distance: Option<DistanceInfo> = dict.get_item("distance")
-            .ok()
-            .flatten()
-            .and_then(|d| {
+        let distance: Option<DistanceInfo> =
+            dict.get_item("distance").ok().flatten().and_then(|d| {
                 let d_dict: &Bound<'_, PyDict> = d.cast().ok()?;
                 let parsecs: f64 = d_dict.get_item("parsecs").ok()??.extract().ok()?;
                 let light_years: f64 = d_dict.get_item("lightYears").ok()??.extract().ok()?;
-                Some(DistanceInfo { parsecs, light_years })
+                Some(DistanceInfo {
+                    parsecs,
+                    light_years,
+                })
             });
 
         Ok(Some(SimbadObject {

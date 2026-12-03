@@ -40,8 +40,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub fn load_or_create_session_key(data_dir: &Path) -> Result<[u8; 32], String> {
     let path = data_dir.join("session-key");
     if path.exists() {
-        let hex_str = std::fs::read_to_string(&path)
-            .map_err(|e| format!("read session key: {e}"))?;
+        let hex_str =
+            std::fs::read_to_string(&path).map_err(|e| format!("read session key: {e}"))?;
         let bytes = hex::decode(hex_str.trim()).map_err(|e| format!("session key: {e}"))?;
         return bytes
             .try_into()
@@ -141,10 +141,9 @@ pub async fn create_session(
     let (sub, email) = (claims.sub.clone(), claims.email.clone());
     let db = state.db.clone();
     let hoardfs = state.hoardfs.clone();
-    let resolved = tokio::task::spawn_blocking(move || {
-        super::oidc::resolve_user(&db, &hoardfs, &claims)
-    })
-    .await;
+    let resolved =
+        tokio::task::spawn_blocking(move || super::oidc::resolve_user(&db, &hoardfs, &claims))
+            .await;
 
     let user = match resolved {
         Ok(Ok(user)) => user,
@@ -159,7 +158,7 @@ pub async fn create_session(
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({ "error": "forbidden", "message": message })),
             )
-                .into_response()
+                .into_response();
         }
         Ok(Err(super::auth::AuthError::Db(e))) => {
             log::error!("session login backend error: {e}");
@@ -416,11 +415,7 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         // Expired cookie → 401.
-        let expired = mint_cookie_value(
-            &TEST_KEY,
-            "u-web",
-            chrono::Utc::now().timestamp() - 10,
-        );
+        let expired = mint_cookie_value(&TEST_KEY, "u-web", chrono::Utc::now().timestamp() - 10);
         let (status, _) = get_with_cookie(&router, "/api/me", &expired).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 

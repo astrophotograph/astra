@@ -187,10 +187,9 @@ pub fn verify_library_core(
         };
 
         // 2. Size drift vs what HoardFS recorded at registration
-        if let (Some(actual), Some(recorded_size)) = (
-            on_disk_size,
-            recorded.as_ref().and_then(|r| r.size),
-        ) {
+        if let (Some(actual), Some(recorded_size)) =
+            (on_disk_size, recorded.as_ref().and_then(|r| r.size))
+        {
             if actual != recorded_size {
                 report.drifted.push(FlaggedImage {
                     image_id: image.id.clone(),

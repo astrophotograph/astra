@@ -18,7 +18,12 @@ use crate::db::schema::users;
 
 /// Fire-and-forget wrapper for the publish handler: log-and-continue on any
 /// error (worker `ctx.waitUntil` parity).
-pub async fn emit_new_gallery(state: Arc<DaemonState>, publisher: String, title: String, slug: String) {
+pub async fn emit_new_gallery(
+    state: Arc<DaemonState>,
+    publisher: String,
+    title: String,
+    slug: String,
+) {
     match emit_new_gallery_inner(&state, &publisher, &title, &slug).await {
         Ok(sent) if sent > 0 => {
             log::info!("new-gallery fan-out for @{publisher}/{slug}: {sent} notification(s)")
@@ -137,7 +142,11 @@ mod tests {
         // herself (self-suppression must skip her).
         for user in ["carol", "dave", "alice"] {
             store
-                .subscribe(&UserId::from(user), &alice_topic, SubscriptionFilter::default())
+                .subscribe(
+                    &UserId::from(user),
+                    &alice_topic,
+                    SubscriptionFilter::default(),
+                )
                 .await
                 .unwrap();
         }
@@ -163,7 +172,10 @@ mod tests {
         let event = &notifs[0].event;
         assert_eq!(event.kind, EventKind::NewContent);
         assert_eq!(event.source, UserId::from("alice"));
-        assert_eq!(event.payload.get("title").map(String::as_str), Some("Orion Widefield"));
+        assert_eq!(
+            event.payload.get("title").map(String::as_str),
+            Some("Orion Widefield")
+        );
         assert_eq!(event.payload.get("slug").map(String::as_str), Some("orion"));
         assert_eq!(
             event.payload.get("url").map(String::as_str),

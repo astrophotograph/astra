@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::db::{models::{NewCollectionImage, NewImage}, repository};
+use crate::db::{
+    models::{NewCollectionImage, NewImage},
+    repository,
+};
 use crate::state::AppState;
 
 /// Result of a HoardFS import operation
@@ -50,7 +53,9 @@ pub async fn import_images_hoardfs(
     collection_id: Option<String>,
     session_name: Option<String>,
 ) -> Result<HoardfsImportResult, String> {
-    let hoardfs_arc = state.hoardfs.as_ref()
+    let hoardfs_arc = state
+        .hoardfs
+        .as_ref()
         .ok_or("HoardFS is not initialized. Image storage features are unavailable.")?
         .clone();
 
@@ -62,7 +67,8 @@ pub async fn import_images_hoardfs(
     // Build HoardFS path prefix from session name and date
     let date_prefix = chrono::Local::now().format("%Y-%m").to_string();
     let session = session_name.unwrap_or_else(|| {
-        source.file_name()
+        source
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("import")
             .to_string()
@@ -109,12 +115,15 @@ pub async fn import_images_hoardfs(
             .unwrap_or("unknown")
             .to_string();
 
-        let _ = app.emit("hoardfs-import-progress", ImportProgressEvent {
-            current: idx as u32 + 1,
-            total,
-            filename: filename.clone(),
-            status: "importing".to_string(),
-        });
+        let _ = app.emit(
+            "hoardfs-import-progress",
+            ImportProgressEvent {
+                current: idx as u32 + 1,
+                total,
+                filename: filename.clone(),
+                status: "importing".to_string(),
+            },
+        );
 
         // Build destination path in HoardFS
         let relative = file_path.strip_prefix(source).unwrap_or(file_path);
@@ -137,25 +146,31 @@ pub async fn import_images_hoardfs(
                 size: file_size,
                 content_hash: None, // register_external computes the hash
             };
-            let hfs = hfs_clone.lock().map_err(|e| format!("Lock poisoned: {}", e))?;
-            let (file_record, _variants) = rt.block_on(hfs.register_external(
-                "default",
-                &hfs_path_clone,
-                &external,
-                true, // generate variants
-            )).map_err(|e| format!("{}", e))?;
-            let blob_id = hfs.get_file_info("default", &hfs_path_clone)
+            let hfs = hfs_clone
+                .lock()
+                .map_err(|e| format!("Lock poisoned: {}", e))?;
+            let (file_record, _variants) = rt
+                .block_on(hfs.register_external(
+                    "default",
+                    &hfs_path_clone,
+                    &external,
+                    true, // generate variants
+                ))
+                .map_err(|e| format!("{}", e))?;
+            let blob_id = hfs
+                .get_file_info("default", &hfs_path_clone)
                 .ok()
                 .map(|info| info.current_version.blob_id.clone());
             Ok::<_, String>((file_record, blob_id))
-        }).await
-            .map_err(|e| format!("Task panicked: {}", e))?;
+        })
+        .await
+        .map_err(|e| format!("Task panicked: {}", e))?;
 
         match put_result {
             Ok((file_record, blob_id)) => {
-
                 // Detect content type
-                let ext = file_path.extension()
+                let ext = file_path
+                    .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("")
                     .to_lowercase();
@@ -169,7 +184,8 @@ pub async fn import_images_hoardfs(
                 };
 
                 // Build summary from filename (strip extension, replace underscores)
-                let stem = file_path.file_stem()
+                let stem = file_path
+                    .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&filename);
                 let summary = stem.replace('_', " ");
@@ -252,16 +268,22 @@ pub async fn import_images_hoardfs(
         }
     }
 
-    let _ = app.emit("hoardfs-import-progress", ImportProgressEvent {
-        current: total,
-        total,
-        filename: "".to_string(),
-        status: "done".to_string(),
-    });
+    let _ = app.emit(
+        "hoardfs-import-progress",
+        ImportProgressEvent {
+            current: total,
+            total,
+            filename: "".to_string(),
+            status: "done".to_string(),
+        },
+    );
 
     log::info!(
         "HoardFS import complete: {}/{} imported, {} skipped, {} errors",
-        result.files_imported, result.files_scanned, result.files_skipped, result.errors.len()
+        result.files_imported,
+        result.files_scanned,
+        result.files_skipped,
+        result.errors.len()
     );
 
     Ok(result)
@@ -269,11 +291,16 @@ pub async fn import_images_hoardfs(
 
 /// Helper: resolve HoardFS path for an image from its metadata
 pub(crate) fn resolve_hfs_path(image: &crate::db::models::Image) -> Option<String> {
-    image.metadata.as_ref().and_then(|m| {
-        serde_json::from_str::<serde_json::Value>(m).ok()
-    }).and_then(|v| {
-        v.get("hoardfs")?.get("hfs_path")?.as_str().map(String::from)
-    })
+    image
+        .metadata
+        .as_ref()
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .and_then(|v| {
+            v.get("hoardfs")?
+                .get("hfs_path")?
+                .as_str()
+                .map(String::from)
+        })
 }
 
 /// Get a thumbnail for an image, preferring HoardFS variant with filesystem fallback.
@@ -298,7 +325,9 @@ pub async fn get_image_thumbnail_hoardfs(
             rt.block_on(hfs.get_file_quality("default", &hfs_path, Quality::Thumbnail))
                 .map(|(data, _quality, _ct)| data)
                 .map_err(|e| format!("{}", e))
-        }).await.map_err(|e| format!("Task: {}", e))?;
+        })
+        .await
+        .map_err(|e| format!("Task: {}", e))?;
 
         if let Ok(data) = result {
             return Ok(data);
@@ -322,7 +351,8 @@ pub async fn get_image_thumbnail_hoardfs(
             let img = image::load_from_memory(&data).map_err(|e| format!("Decode: {}", e))?;
             let thumb = img.resize(256, 256, image::imageops::FilterType::Lanczos3);
             let mut buf = std::io::Cursor::new(Vec::new());
-            thumb.write_to(&mut buf, image::ImageFormat::Jpeg)
+            thumb
+                .write_to(&mut buf, image::ImageFormat::Jpeg)
                 .map_err(|e| format!("Encode: {}", e))?;
             return Ok(buf.into_inner());
         }
@@ -353,7 +383,9 @@ pub async fn get_image_preview_hoardfs(
             rt.block_on(hfs.get_file_quality("default", &hfs_path, Quality::Preview))
                 .map(|(data, _quality, _ct)| data)
                 .map_err(|e| format!("{}", e))
-        }).await.map_err(|e| format!("Task: {}", e))?;
+        })
+        .await
+        .map_err(|e| format!("Task: {}", e))?;
 
         if let Ok(data) = result {
             return Ok(data);
@@ -396,9 +428,15 @@ pub async fn get_image_variants_hoardfs(
         let result = tokio::task::spawn_blocking(move || {
             let hfs = hfs_arc.lock().map_err(|e| format!("Lock: {}", e))?;
             hfs.list_variants("default", &hfs_path)
-                .map(|vs| vs.into_iter().map(|v| format!("{:?}", v.quality).to_lowercase()).collect::<Vec<_>>())
+                .map(|vs| {
+                    vs.into_iter()
+                        .map(|v| format!("{:?}", v.quality).to_lowercase())
+                        .collect::<Vec<_>>()
+                })
                 .map_err(|e| format!("{}", e))
-        }).await.map_err(|e| format!("Task: {}", e))?;
+        })
+        .await
+        .map_err(|e| format!("Task: {}", e))?;
 
         if let Ok(hfs_variants) = result {
             variants.extend(hfs_variants);
@@ -435,7 +473,9 @@ pub async fn migrate_images_to_hoardfs(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<MigrationReport, String> {
-    let hoardfs = state.hoardfs.as_ref()
+    let hoardfs = state
+        .hoardfs
+        .as_ref()
         .ok_or("HoardFS is not initialized.")?
         .clone();
     let db = state.db.clone();
@@ -447,27 +487,36 @@ pub async fn migrate_images_to_hoardfs(
     // block_on), so run it off the async executor.
     let report = tokio::task::spawn_blocking(move || {
         migrate_library_core(&db, &hoardfs, &rt, &user_id, |current, total, filename| {
-            let _ = progress_app.emit("hoardfs-migration-progress", serde_json::json!({
-                "current": current,
-                "total": total,
-                "filename": filename,
-                "status": "migrating",
-            }));
+            let _ = progress_app.emit(
+                "hoardfs-migration-progress",
+                serde_json::json!({
+                    "current": current,
+                    "total": total,
+                    "filename": filename,
+                    "status": "migrating",
+                }),
+            );
         })
     })
     .await
     .map_err(|e| format!("Task panicked: {}", e))??;
 
-    let _ = app.emit("hoardfs-migration-progress", serde_json::json!({
-        "current": report.total,
-        "total": report.total,
-        "filename": "",
-        "status": "done",
-    }));
+    let _ = app.emit(
+        "hoardfs-migration-progress",
+        serde_json::json!({
+            "current": report.total,
+            "total": report.total,
+            "filename": "",
+            "status": "done",
+        }),
+    );
 
     log::info!(
         "Migration complete: {}/{} migrated, {} unreachable, {} errors",
-        report.migrated, report.total, report.unreachable, report.errors.len()
+        report.migrated,
+        report.total,
+        report.unreachable,
+        report.errors.len()
     );
 
     Ok(report)
@@ -494,11 +543,12 @@ pub fn migrate_library_core(
     mut on_progress: impl FnMut(u32, u32, &str),
 ) -> Result<MigrationReport, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let all_images = repository::get_images_by_user(&mut conn, user_id)
-        .map_err(|e| e.to_string())?;
+    let all_images =
+        repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
     drop(conn);
 
-    let to_migrate: Vec<_> = all_images.into_iter()
+    let to_migrate: Vec<_> = all_images
+        .into_iter()
         .filter(|img| img.blob_id.is_none() && (img.url.is_some() || img.fits_url.is_some()))
         .collect();
 
@@ -540,7 +590,10 @@ pub fn migrate_library_core(
         let date_prefix = image.created_at.format("%Y-%m").to_string();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let stem = if !ext.is_empty()
-            && image.filename.to_lowercase().ends_with(&format!(".{}", ext.to_lowercase()))
+            && image
+                .filename
+                .to_lowercase()
+                .ends_with(&format!(".{}", ext.to_lowercase()))
         {
             &image.filename[..image.filename.len() - ext.len() - 1]
         } else {
@@ -571,7 +624,8 @@ pub fn migrate_library_core(
             let hfs = hoardfs.lock().map_err(|e| format!("Lock: {}", e))?;
             rt.block_on(hfs.register_external("default", &hfs_path, &external, true))
                 .map_err(|e| format!("{}", e))?;
-            Ok(hfs.get_file_info("default", &hfs_path)
+            Ok(hfs
+                .get_file_info("default", &hfs_path)
                 .ok()
                 .map(|info| info.current_version.blob_id.clone()))
         })();
@@ -582,7 +636,9 @@ pub fn migrate_library_core(
                 let mut conn = match db.get() {
                     Ok(c) => c,
                     Err(e) => {
-                        report.errors.push(format!("{}: DB pool: {}", image.filename, e));
+                        report
+                            .errors
+                            .push(format!("{}: DB pool: {}", image.filename, e));
                         continue;
                     }
                 };
@@ -602,7 +658,9 @@ pub fn migrate_library_core(
                     }
                 }
 
-                let mut existing_meta: serde_json::Value = image.metadata.as_ref()
+                let mut existing_meta: serde_json::Value = image
+                    .metadata
+                    .as_ref()
                     .and_then(|m| serde_json::from_str(m).ok())
                     .unwrap_or_else(|| serde_json::json!({}));
 
@@ -618,7 +676,9 @@ pub fn migrate_library_core(
                     ..Default::default()
                 };
                 if let Err(e) = repository::update_image(&mut conn, &image.id, &update) {
-                    report.errors.push(format!("{}: DB update failed: {}", image.filename, e));
+                    report
+                        .errors
+                        .push(format!("{}: DB update failed: {}", image.filename, e));
                 } else {
                     report.migrated += 1;
                 }
@@ -668,11 +728,12 @@ pub fn verify_variants_core(
     mut on_progress: impl FnMut(u32, u32, &str),
 ) -> Result<VariantVerificationReport, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let all_images = repository::get_images_by_user(&mut conn, user_id)
-        .map_err(|e| e.to_string())?;
+    let all_images =
+        repository::get_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
     drop(conn);
 
-    let migrated: Vec<_> = all_images.into_iter()
+    let migrated: Vec<_> = all_images
+        .into_iter()
         .filter(|img| img.blob_id.is_some())
         .collect();
 
@@ -699,15 +760,20 @@ pub fn verify_variants_core(
 
         let listed = {
             let hfs = hoardfs.lock().map_err(|e| format!("Lock: {}", e))?;
-            hfs.list_variants("default", &hfs_path).map_err(|e| format!("{}", e))
+            hfs.list_variants("default", &hfs_path)
+                .map_err(|e| format!("{}", e))
         };
 
         match listed {
             Ok(variants) => {
-                let found: Vec<String> = variants.iter()
+                let found: Vec<String> = variants
+                    .iter()
                     .map(|v| format!("{:?}", v.quality).to_lowercase())
                     .collect();
-                if variants.iter().any(|v| matches!(v.quality, Quality::Thumbnail)) {
+                if variants
+                    .iter()
+                    .any(|v| matches!(v.quality, Quality::Thumbnail))
+                {
                     report.variants_ok += 1;
                 } else {
                     report.variants_missing.push(MissingVariantEntry {
@@ -764,19 +830,22 @@ pub async fn start_fuse_mount(
     }
 
     // Open a separate HoardFS instance for the FUSE thread
-    let hoardfs_dir = app.path()
+    let hoardfs_dir = app
+        .path()
         .app_data_dir()
         .map(|d| d.join("hoardfs"))
         .map_err(|e| format!("App data dir: {}", e))?;
 
     let rt = tokio::runtime::Handle::current();
-    let hfs = rt.block_on(async {
-        hoardfs_volume::HoardFs::open(&hoardfs_dir).await
-    }).map_err(|e| format!("Failed to open HoardFS for FUSE: {}", e))?;
+    let hfs = rt
+        .block_on(async { hoardfs_volume::HoardFs::open(&hoardfs_dir).await })
+        .map_err(|e| format!("Failed to open HoardFS for FUSE: {}", e))?;
 
     // Get volume ID
     let volumes = hfs.list_volumes().map_err(|e| format!("{}", e))?;
-    let vol = volumes.iter().find(|v| v.name == "default")
+    let vol = volumes
+        .iter()
+        .find(|v| v.name == "default")
         .ok_or("Default volume not found")?;
     let volume_id = vol.id.clone();
 
@@ -806,9 +875,7 @@ pub async fn start_fuse_mount(
 /// Stop the FUSE mount.
 #[cfg(feature = "fuse")]
 #[tauri::command]
-pub async fn stop_fuse_mount(
-    fuse_state: State<'_, FuseMountState>,
-) -> Result<(), String> {
+pub async fn stop_fuse_mount(fuse_state: State<'_, FuseMountState>) -> Result<(), String> {
     let handle = {
         let mut guard = fuse_state.handle.lock().unwrap();
         guard.take()

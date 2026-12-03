@@ -61,8 +61,8 @@ impl VariantGenerator for FitsVariantGenerator {
             .map_err(|e| hoardfs_core::HoardError::Backend(format!("Temp write: {}", e)))?;
         let result = read_fits(&tmp);
         let _ = std::fs::remove_file(&tmp);
-        let data = result
-            .map_err(|e| hoardfs_core::HoardError::Backend(format!("FITS parse: {}", e)))?;
+        let data =
+            result.map_err(|e| hoardfs_core::HoardError::Backend(format!("FITS parse: {}", e)))?;
 
         // Normalize + MTF stretch (no autocrop for variants, matching the
         // pre-processinator behavior)
@@ -86,7 +86,10 @@ impl VariantGenerator for FitsVariantGenerator {
         // Resize if needed
         let (out_w, out_h) = if width > max_dim || height > max_dim {
             let scale = max_dim as f64 / (width.max(height) as f64);
-            ((width as f64 * scale) as u32, (height as f64 * scale) as u32)
+            (
+                (width as f64 * scale) as u32,
+                (height as f64 * scale) as u32,
+            )
         } else {
             (width, height)
         };
@@ -99,13 +102,16 @@ impl VariantGenerator for FitsVariantGenerator {
 
         // Encode as JPEG
         let mut buf = Cursor::new(Vec::new());
-        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_quality);
-        encoder.encode(
-            resized.as_raw(),
-            out_w,
-            out_h,
-            image::ExtendedColorType::Rgb8,
-        ).map_err(|e| hoardfs_core::HoardError::Backend(format!("JPEG encode: {}", e)))?;
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, jpeg_quality);
+        encoder
+            .encode(
+                resized.as_raw(),
+                out_w,
+                out_h,
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| hoardfs_core::HoardError::Backend(format!("JPEG encode: {}", e)))?;
 
         Ok(Some(VariantOutput {
             data: buf.into_inner(),

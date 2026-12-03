@@ -72,11 +72,7 @@ impl Api {
             .send()
             .await
             .unwrap();
-        assert!(
-            resp.status().is_success(),
-            "GET {path}: {}",
-            resp.status()
-        );
+        assert!(resp.status().is_success(), "GET {path}: {}", resp.status());
         resp.json().await.unwrap()
     }
 }
@@ -257,7 +253,10 @@ async fn follow_publish_notify_slice() {
     let second: serde_json::Value = resp.json().await.unwrap();
     let resp = api
         .post(
-            &format!("/api/collections/{}/publish", second["id"].as_str().unwrap()),
+            &format!(
+                "/api/collections/{}/publish",
+                second["id"].as_str().unwrap()
+            ),
             &bob,
             None,
         )
