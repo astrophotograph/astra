@@ -365,8 +365,9 @@ fn errors(nsid_str: &str, body: &Value) -> Vec<ValidationError> {
 fn registry_loads_the_four_gallery_astra_lexicons() {
     let reg = registry();
     // Four gallery.astra.* lexicons plus kenning's private-record stub
-    // (`sh.kenning.private.stub`, published for circle collections).
-    assert_eq!(reg.len(), 5);
+    // (`sh.kenning.private.stub`, published for circle collections) and
+    // its repo manifest (`sh.kenning.repo.manifest`, for mirrors).
+    assert_eq!(reg.len(), 6);
     for (id, key) in [
         (COLLECTION, "any"),
         (IMAGE, "tid"),

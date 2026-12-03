@@ -18,6 +18,7 @@ One file per NSID, all `"lexicon": 1`:
 | `gallery.astra.equipment` | `tid` | equipment sets (`src/lib/astronomy-utils.tsx`) |
 | `gallery.astra.profile` | `literal:self` | `users` row |
 | `sh.kenning.private.stub` | `any` (the subject's rkey) | kenning's public stand-in for a private record (not a `gallery.astra.*` type; see below) |
+| `sh.kenning.repo.manifest` | `literal:self` | kenning's signed list of the user's public records, for mirrors (not a `gallery.astra.*` type; a copy of the lexicon embedded in kenning, see `docs/hosting.md`) |
 
 "Source" means the manifest shape in `viewer/src/types.ts`, as built by
 `src-tauri/src/share/manifest.rs`, with the DB column it is populated from

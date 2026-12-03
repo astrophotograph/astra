@@ -62,7 +62,8 @@ dedicated VM with egress filtering so a compromise can't move laterally.
 | `/at/{did}/{collection}/{rkey}` | none | 302 to the gallery for a stored signed record |
 | `/xrpc/com.atproto.repo.getRecord?repo=&collection=&rkey=` | none (optional session/PAT for `circle:` records) | one stored signed record as `{uri, cid, value, envelope}`; `repo` is the DID or the username. `envelope` = `{methodId, signedAt, algo, sig}` from the stored SignedRecord (additive to the AT Protocol shape) |
 | `/xrpc/com.atproto.repo.listRecords?repo=&collection=&limit=&cursor=&reverse=` | none (optional session/PAT for `circle:` records) | a page of one collection's records in rkey order, `limit` 1–100 (default 50), `cursor` = last rkey, present only while more exist. Each entry is `{uri, cid, value, envelope}` with `value` the stored record bytes and `envelope` the signature fields, so a mirror can verify a page on its own. Records the viewer may not read are omitted silently (a page may be short or empty and still carry a cursor). Unknown repo → 404 `RepoNotFound` |
-| `/xrpc/com.atproto.repo.describeRepo?repo=` | none (optional session/PAT) | `{handle, did, didDoc: null, collections, handleIsCorrect}`; `collections` are the NSIDs the viewer can read at least one record of; `handle` is the verified DID-document handle, else the username with `handleIsCorrect: false`. A user without a DID → 404 `RepoNotFound` |
+| `/xrpc/com.atproto.repo.listRecords?repo=&since=<seq>[&collection=][&limit=]` | none (optional session/PAT for `circle:` records) | the change feed: everything stored or removed after seq N, oldest first, as `{records, seq, cursor?}`. A live entry is `{uri, cid, value, envelope, seq}`, a removal is `{uri, seq, deleted: true}`. `seq` is how far the answer is complete (pass it as the next `since`); `cursor` is present only while more remain. `collection` is optional. Removals of `circle:` records are shown only to viewers who could read the record; a public record that turns private shows as removed to everyone else. Tombstones are kept 90 days: an older `since` → 400 `CursorExpired`, walk the collections again and resume from `describeRepo.seq`. `cursor`/`reverse` with `since` → 400 |
+| `/xrpc/com.atproto.repo.describeRepo?repo=` | none (optional session/PAT) | `{handle, did, didDoc: null, collections, handleIsCorrect, seq}`; `seq` is the repo's position in the change feed; `collections` are the NSIDs the viewer can read at least one record of; `handle` is the verified DID-document handle, else the username with `handleIsCorrect: false`. A user without a DID → 404 `RepoNotFound` |
 | `/auth/magic/request`, `/auth/magic/{token}`, `/auth/logout` | none (the link is the credential) | magic-link sign-in for custodial viewers, see below |
 | `/api/*` | bearer (PAT or OIDC JWT) or `astra_session` cookie | default-deny |
 
@@ -331,6 +332,35 @@ to the gallery that contains the image. Unknown DID, rkey or NSID → 404.
 implement this route**: it is the entry point a link rooted in a DID
 needs on whichever host currently holds the author's records (resolve the
 DID → find the record → send the visitor to the host's own page for it).
+
+### Repo manifest and change feed (what a mirror relies on)
+
+Per-record signatures prove each record; they do not prove how many there
+are. Two things close that gap for a mirror such as `kenning-host`:
+
+- **Manifest.** `at://<did>/sh.kenning.repo.manifest/self` is a signed
+  record listing every **public** record of the user as `(collection,
+  rkey, cid)` (`kenning::manifest::RepoManifest`). It is rewritten, with
+  `prev` naming the manifest it replaced, whenever that set changes:
+  after a signed publish, after an unpublish through the API, and once at
+  daemon start (so repos signed before manifests existed get one).
+  `circle:` records are absent, their public stubs present, the manifest
+  itself is not listed. A mirror compares what it holds against it and
+  knows whether its copy is complete. The lexicon ships inside kenning,
+  so a deployed `lexicons/` directory without the file still signs it;
+  `lexicons/sh.kenning.repo.manifest.json` is a copy for readers.
+- **Change feed.** Every stored record carries a sequence number
+  (`published_records.seq`, from the per-database counter `record_seq`),
+  fresh on every insert and every re-sign. Every removal leaves a row in
+  `record_tombstones`. `listRecords?since=<seq>` returns both, in order;
+  `describeRepo.seq` is where a full walk may start following. Tombstones
+  older than 90 days are pruned at the next write.
+
+A removal's tombstone freezes who could read the record (`private`,
+`grants`), so the removal of a `circle:` record is told to exactly those
+viewers after its publish row is gone. When a public record turns private
+a public tombstone is written just before the private row: an anonymous
+mirror drops it, an admitted one sees removal then record and keeps it.
 
 ### Circle visibility (`circle:<name>`)
 

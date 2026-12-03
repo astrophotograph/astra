@@ -1,0 +1,63 @@
+{
+  "lexicon": 1,
+  "id": "sh.kenning.repo.manifest",
+  "description": "A host's signed statement of every public record it holds for a DID: one entry per record, key and CID. Per-record signatures prove each record a mirror holds; this proves which records there are, so a mirror can tell a complete copy from one a host withheld from or rolled back. It is a stand-in for the commit a real PDS signs over its repo tree, and lists only what is public: records in a host's private store are absent, their public stubs are present.",
+  "defs": {
+    "main": {
+      "type": "record",
+      "key": "literal:self",
+      "description": "The live manifest for this DID on this host. Rewritten whenever a public record is added, changed or removed; `prev` links the manifest it replaced.",
+      "record": {
+        "type": "object",
+        "required": ["generatedAt", "collections"],
+        "properties": {
+          "host": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "Base URL of the host that wrote this manifest."
+          },
+          "generatedAt": {
+            "type": "string",
+            "format": "datetime",
+            "description": "When this manifest was written."
+          },
+          "collections": {
+            "type": "array",
+            "description": "Every collection with at least one public record, ordered by NSID. The manifest's own collection is not listed.",
+            "items": { "type": "ref", "ref": "#collection" }
+          },
+          "prev": {
+            "type": "string",
+            "format": "cid",
+            "description": "CID of the manifest this one replaced, absent on the first. Lets a reader notice a manifest it never saw; an entry that disappears between two manifests is an ordinary unpublish."
+          }
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "required": ["nsid", "entries"],
+      "properties": {
+        "nsid": { "type": "string", "format": "nsid" },
+        "entries": {
+          "type": "array",
+          "description": "The collection's public records, ordered by record key.",
+          "items": { "type": "ref", "ref": "#entry" }
+        }
+      }
+    },
+    "entry": {
+      "type": "object",
+      "required": ["rkey", "cid"],
+      "properties": {
+        "rkey": { "type": "string", "format": "record-key", "maxLength": 512 },
+        "cid": {
+          "type": "string",
+          "format": "cid",
+          "description": "CID of the record body, as the record's signed envelope carries it."
+        }
+      }
+    }
+  }
+}

@@ -599,8 +599,11 @@ mod tests {
         assert!(
             unpublish_collection_core(&c.f.state.db, "alice", &c.f.public_collection.id).unwrap()
         );
+        // Nothing of the gallery is left; the repo manifest row is not
+        // part of any gallery and stays.
         let n: i64 = published_records::table
             .filter(published_records::user_id.eq("alice"))
+            .filter(published_records::collection.ne(kenning::manifest::MANIFEST_NSID))
             .count()
             .get_result(&mut c.f.state.db.get().unwrap())
             .unwrap();

@@ -49,7 +49,7 @@ use crate::commands::publish::{
 };
 use crate::db::models::PublishedRecord;
 use crate::db::schema::{published_records, users};
-use crate::share::records::{self, IMAGE_NSID};
+use crate::share::records::{self, Change, ChangeFeedError, IMAGE_NSID};
 
 pub const RECORD_CACHE_CONTROL: &str = "public, max-age=60";
 
@@ -305,7 +305,7 @@ pub async fn xrpc_get_record(
                 }
             }
             let mut out = String::with_capacity(row.signed_json.len() + 32);
-            if let Err(e) = push_list_entry(&mut out, &row) {
+            if let Err(e) = push_list_entry(&mut out, &row, false) {
                 log::error!("getRecord: {e}");
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
@@ -405,8 +405,17 @@ impl EnvelopeParts<'_> {
     }
 }
 
-/// One `records[]` entry, appended to `out`.
-fn push_list_entry(out: &mut String, row: &PublishedRecord) -> Result<(), String> {
+/// A removed record in the change feed: `{ uri, seq, deleted: true }`.
+fn push_tombstone_entry(out: &mut String, uri: &str, seq: i64) -> Result<(), String> {
+    out.push_str("{\"uri\":");
+    out.push_str(&serde_json::to_string(uri).map_err(|e| e.to_string())?);
+    out.push_str(&format!(",\"seq\":{seq},\"deleted\":true}}"));
+    Ok(())
+}
+
+/// One `records[]` entry, appended to `out`. `with_seq` adds the row's
+/// change-feed position (`since` mode only).
+fn push_list_entry(out: &mut String, row: &PublishedRecord, with_seq: bool) -> Result<(), String> {
     let parts: EnvelopeParts = serde_json::from_str(&row.signed_json)
         .map_err(|e| format!("stored json for {}: {e}", row.uri))?;
     out.push_str("{\"uri\":");
@@ -417,6 +426,9 @@ fn push_list_entry(out: &mut String, row: &PublishedRecord) -> Result<(), String
     out.push_str(parts.record.get());
     out.push_str(",\"envelope\":");
     parts.push_envelope(out);
+    if with_seq {
+        out.push_str(&format!(",\"seq\":{}", row.seq));
+    }
     out.push('}');
     Ok(())
 }
@@ -447,6 +459,7 @@ pub struct ListRecordsParams {
     limit: Option<u32>,
     cursor: Option<String>,
     reverse: Option<bool>,
+    since: Option<String>,
 }
 
 /// `GET /xrpc/com.atproto.repo.listRecords?repo=&collection=&limit=&cursor=&reverse=`
@@ -461,11 +474,31 @@ pub struct ListRecordsParams {
 /// (`{ methodId, signedAt, algo, sig }`, beyond the AT Protocol
 /// `{uri, cid, value}` shape) is what makes a listing verifiable on its
 /// own. Unknown repo → 404 `RepoNotFound`.
+///
+/// # Change feed: `since=<seq>`
+///
+/// With `since` the route answers "what changed after seq N" instead of
+/// paging a collection: `{ records: [...], seq, cursor? }`, entries in seq
+/// order, each either a live record `{ uri, cid, value, envelope, seq }`
+/// (created or re-signed after N) or a tombstone
+/// `{ uri, seq, deleted: true }` (removed after N). `collection` is
+/// optional here; without it the feed covers the whole repo. `seq` is how
+/// far the answer is complete: pass it as the next `since`. `cursor`
+/// (equal to `seq`) is present only while more changes remain. Entries the
+/// viewer may not read are omitted, tombstones included: the removal of a
+/// `circle:` record is shown only to those who could read the record.
+/// `since=0` replays everything still known. Tombstones are kept for 90
+/// days; a `since` older than a pruned one → 400 `CursorExpired`, and the
+/// reader walks the collections afresh, starting from `describeRepo.seq`.
+/// `cursor` and `reverse` do not combine with `since` → 400.
 pub async fn xrpc_list_records(
     State(state): State<Arc<DaemonState>>,
     Query(params): Query<ListRecordsParams>,
     viewer: MaybeViewer,
 ) -> Response {
+    if params.since.is_some() {
+        return list_changes(state, params, viewer).await;
+    }
     let (Some(repo), Some(collection)) = (
         params.repo.filter(|s| !s.is_empty()),
         params.collection.filter(|s| !s.is_empty()),
@@ -576,7 +609,7 @@ pub async fn xrpc_list_records(
             body.push(',');
         }
         first = false;
-        if let Err(e) = push_list_entry(&mut body, row) {
+        if let Err(e) = push_list_entry(&mut body, row, false) {
             log::error!("listRecords: {e}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -601,13 +634,152 @@ pub async fn xrpc_list_records(
     response
 }
 
+/// `listRecords?since=`: the change feed (documented on
+/// [`xrpc_list_records`]).
+async fn list_changes(
+    state: Arc<DaemonState>,
+    params: ListRecordsParams,
+    viewer: MaybeViewer,
+) -> Response {
+    let invalid = |message: &str| {
+        xrpc_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidRequest",
+            message.to_string(),
+        )
+    };
+    let Some(repo) = params.repo.filter(|s| !s.is_empty()) else {
+        return invalid("repo is required");
+    };
+    let since = match params.since.as_deref().map(str::parse::<i64>) {
+        Some(Ok(n)) if n >= 0 => n,
+        _ => return invalid("since must be a non-negative integer"),
+    };
+    if params.cursor.is_some() || params.reverse.is_some() {
+        return invalid("cursor and reverse do not combine with since; page with since=<seq>");
+    }
+    let collection = params.collection.filter(|s| !s.is_empty());
+    if let Some(c) = collection.as_deref() {
+        if kenning::record::Nsid::new(c).is_err() {
+            return invalid("collection must be an NSID");
+        }
+    }
+    let limit = params.limit.unwrap_or(LIST_RECORDS_DEFAULT_LIMIT);
+    if !(1..=LIST_RECORDS_MAX_LIMIT).contains(&limit) {
+        return invalid(&format!(
+            "limit must be between 1 and {LIST_RECORDS_MAX_LIMIT}"
+        ));
+    }
+
+    /// The page's entries with their access, how far it is complete, and
+    /// whether more remain.
+    type Page = (Vec<(Change, Access)>, i64, bool);
+    let db = state.db.clone();
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<Result<Page, ChangeFeedError>>, String> {
+            let mut conn = db.get().map_err(|e| e.to_string())?;
+            let Some(owner) = resolve_repo(&mut conn, &repo)? else {
+                return Ok(None);
+            };
+            let page = match records::changes_since(
+                &mut conn,
+                &owner.user_id,
+                collection.as_deref(),
+                since,
+                limit as usize,
+            ) {
+                Ok(page) => page,
+                Err(e) => return Ok(Some(Err(e))),
+            };
+            let mut out = Vec::with_capacity(page.changes.len());
+            for change in page.changes {
+                let access = match &change {
+                    Change::Live(row) => records::access_for_record(&mut conn, row)?,
+                    Change::Gone(tombstone) => records::access_for_tombstone(tombstone),
+                };
+                out.push((change, access));
+            }
+            Ok(Some(Ok((out, page.through, page.more))))
+        },
+    )
+    .await;
+
+    let (changes, through, more) = match result {
+        Ok(Ok(Some(Ok(page)))) => page,
+        Ok(Ok(Some(Err(ChangeFeedError::Expired {
+            since,
+            pruned_through,
+        })))) => {
+            return xrpc_error(
+                StatusCode::BAD_REQUEST,
+                "CursorExpired",
+                format!(
+                    "since={since} is older than the retained change history (through {pruned_through}); \
+                     walk the collections again and resume from describeRepo.seq"
+                ),
+            )
+        }
+        Ok(Ok(Some(Err(ChangeFeedError::Db(e))))) | Ok(Err(e)) => {
+            log::error!("listRecords since: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Ok(Ok(None)) => return repo_not_found(),
+        Err(e) => {
+            log::error!("listRecords since task: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let mut body = String::from("{\"records\":[");
+    let mut first = true;
+    let mut gated = false;
+    for (change, access) in &changes {
+        match acl::allowed(&state, access, viewer.0.as_ref()).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                log::error!("listRecords since acl: {e}");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+        gated |= !access.is_public();
+        if !first {
+            body.push(',');
+        }
+        first = false;
+        let pushed = match change {
+            Change::Live(row) => push_list_entry(&mut body, row, true),
+            Change::Gone(t) => push_tombstone_entry(&mut body, &t.uri, t.seq),
+        };
+        if let Err(e) = pushed {
+            log::error!("listRecords since: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    body.push_str(&format!("],\"seq\":{through}"));
+    if more {
+        body.push_str(&format!(",\"cursor\":\"{through}\""));
+    }
+    body.push('}');
+
+    let mut response = composite_json_response(body);
+    if gated {
+        acl::mark_private(&mut response);
+    }
+    response
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DescribeRepoParams {
     repo: Option<String>,
 }
 
 /// `GET /xrpc/com.atproto.repo.describeRepo?repo=` →
-/// `{ handle, did, didDoc: null, collections, handleIsCorrect }`.
+/// `{ handle, did, didDoc: null, collections, handleIsCorrect, seq }`.
+///
+/// `seq` is the repo's position in the change feed: every later change has
+/// a greater one. A mirror reads it, walks the collections, and from then
+/// on asks `listRecords?since=<seq>`.
 ///
 /// `collections` lists every NSID the viewer could read at least one
 /// record of: all with a public row, plus those whose private rows the
@@ -632,7 +804,7 @@ pub async fn xrpc_describe_repo(
     type PrivateByNsid = Vec<(String, Vec<Access>)>;
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(
-        move || -> Result<Option<(RepoOwner, Vec<String>, PrivateByNsid)>, String> {
+        move || -> Result<Option<(RepoOwner, Vec<String>, PrivateByNsid, i64)>, String> {
             let mut conn = db.get().map_err(|e| e.to_string())?;
             let Some(owner) = resolve_repo(&mut conn, &repo)? else {
                 return Ok(None);
@@ -671,12 +843,13 @@ pub async fn xrpc_describe_repo(
                 }
                 private.push((nsid, grants));
             }
-            Ok(Some((owner, public, private)))
+            let seq = records::latest_seq(&mut conn, &owner.user_id).map_err(|e| e.to_string())?;
+            Ok(Some((owner, public, private, seq)))
         },
     )
     .await;
 
-    let (owner, mut collections, private) = match result {
+    let (owner, mut collections, private, seq) = match result {
         Ok(Ok(Some(found))) => found,
         Ok(Ok(None)) => return repo_not_found(),
         Ok(Err(e)) => {
@@ -720,6 +893,7 @@ pub async fn xrpc_describe_repo(
         "didDoc": serde_json::Value::Null,
         "collections": collections,
         "handleIsCorrect": handle_is_correct,
+        "seq": seq,
     });
     let mut response = composite_json_response(out.to_string());
     if gated {
@@ -1154,11 +1328,18 @@ pub(crate) mod tests {
         assert_eq!(v["handleIsCorrect"], true);
         assert!(v["didDoc"].is_null());
         // Image and collection NSIDs have public rows; the private rows add
-        // nothing new for an anonymous viewer.
+        // nothing new for an anonymous viewer. The repo manifest is a
+        // public record like any other.
         assert_eq!(
             v["collections"],
-            serde_json::json!([COLLECTION_NSID, IMAGE_NSID, kenning::private::STUB_NSID])
+            serde_json::json!([
+                COLLECTION_NSID,
+                IMAGE_NSID,
+                kenning::private::STUB_NSID,
+                kenning::manifest::MANIFEST_NSID
+            ])
         );
+        assert!(v["seq"].as_i64().unwrap() > 0);
         let (status, _, body) = get(
             &verified,
             &format!("/xrpc/com.atproto.repo.describeRepo?repo={DID}"),
@@ -1616,5 +1797,474 @@ pub(crate) mod tests {
         let again = sign_publish(&f, &f.public_collection.id).await.unwrap();
         assert_eq!(again.uri, result.uri);
         assert_eq!(image_rkey(&f), rkey);
+    }
+
+    // ----- change feed (`since`) and repo manifest --------------------------
+
+    use crate::db::schema::record_tombstones;
+    use kenning::manifest::{RepoManifest, MANIFEST_NSID};
+
+    /// One feed entry, reduced to what the assertions compare.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Live(String),
+        Gone(String),
+    }
+
+    fn seen(v: &serde_json::Value) -> Vec<Seen> {
+        v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let uri = r["uri"].as_str().unwrap().to_string();
+                if r["deleted"] == true {
+                    assert!(r.get("value").is_none() && r.get("cid").is_none());
+                    Seen::Gone(uri)
+                } else {
+                    assert_eq!(r["cid"].as_str().unwrap(), cid_of_value(&r["value"]));
+                    assert_envelope(r);
+                    Seen::Live(uri)
+                }
+            })
+            .collect()
+    }
+
+    /// `listRecords?since=` for the whole repo; asserts seq order.
+    async fn feed(
+        router: &axum::Router,
+        since: i64,
+        token: Option<&str>,
+        extra: &str,
+    ) -> serde_json::Value {
+        let (status, _, body) = request(
+            router,
+            "GET",
+            &format!("/xrpc/com.atproto.repo.listRecords?repo={DID}&since={since}{extra}"),
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v = json(&body);
+        let seqs: Vec<i64> = v["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["seq"].as_i64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seq order: {seqs:?}");
+        assert!(seqs.iter().all(|s| *s > since));
+        assert!(v["seq"].as_i64().unwrap() >= seqs.last().copied().unwrap_or(since));
+        v
+    }
+
+    async fn repo_seq(router: &axum::Router) -> i64 {
+        let (status, _, body) = get(
+            router,
+            &format!("/xrpc/com.atproto.repo.describeRepo?repo={DID}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        json(&body)["seq"].as_i64().unwrap()
+    }
+
+    /// The signed manifest, verified against the fixture's key.
+    async fn manifest(f: &Fixture, router: &axum::Router) -> (String, RepoManifest) {
+        let (status, _, body) = get(
+            router,
+            &format!(
+                "/xrpc/com.atproto.repo.getRecord?repo={DID}&collection={MANIFEST_NSID}&rkey=self"
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let uri = format!("at://{DID}/{MANIFEST_NSID}/self");
+        let signed: SignedRecord<RepoManifest> = serde_json::from_str(&stored(f, &uri)).unwrap();
+        kenning::envelope::verify(&signed, &resolver(f))
+            .await
+            .unwrap();
+        assert_eq!(json(&body)["cid"], signed.cid.to_string());
+        (signed.cid.to_string(), signed.record.body)
+    }
+
+    /// What an anonymous mirror collects by walking every collection
+    /// `describeRepo` names: `(nsid, rkey, cid)`.
+    async fn full_walk(router: &axum::Router) -> Vec<(String, String, String)> {
+        let (_, _, body) = get(
+            router,
+            &format!("/xrpc/com.atproto.repo.describeRepo?repo={DID}"),
+        )
+        .await;
+        let mut out = Vec::new();
+        for nsid in json(&body)["collections"].as_array().unwrap() {
+            let nsid = nsid.as_str().unwrap();
+            let mut cursor: Option<String> = None;
+            loop {
+                let c = cursor
+                    .as_ref()
+                    .map(|c| format!("&cursor={c}"))
+                    .unwrap_or_default();
+                let (_, _, body) = get(
+                    router,
+                    &format!(
+                        "/xrpc/com.atproto.repo.listRecords?repo={DID}&collection={nsid}&limit=1{c}"
+                    ),
+                )
+                .await;
+                let page = json(&body);
+                for r in page["records"].as_array().unwrap() {
+                    let rkey = r["uri"].as_str().unwrap().rsplit('/').next().unwrap();
+                    out.push((
+                        nsid.to_string(),
+                        rkey.to_string(),
+                        r["cid"].as_str().unwrap().to_string(),
+                    ));
+                }
+                match page["cursor"].as_str() {
+                    Some(c) => cursor = Some(c.to_string()),
+                    None => break,
+                }
+            }
+        }
+        out
+    }
+
+    /// The manifest lists exactly what a full anonymous walk finds.
+    async fn assert_manifest_matches_walk(
+        f: &Fixture,
+        router: &axum::Router,
+    ) -> (String, RepoManifest) {
+        let (cid, m) = manifest(f, router).await;
+        let walked = full_walk(router).await;
+        let drift = m.diff(walked.clone());
+        assert!(drift.is_empty(), "{drift:?}");
+        assert_eq!(
+            m.len(),
+            walked.iter().filter(|(n, _, _)| n != MANIFEST_NSID).count()
+        );
+        assert_eq!(m.host.as_deref(), Some("https://astra.test"));
+        (cid, m)
+    }
+
+    async fn unpublish_via_api(router: &axum::Router, token: &str, collection_id: &str) {
+        let (status, _, body) = request(
+            router,
+            "DELETE",
+            &format!("/api/collections/{collection_id}/publish"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NO_CONTENT,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_feed_yields_creates_tombstones_and_resigns_in_seq_order() {
+        let f = fixture().await;
+        link_did(&f);
+        let token = mint_token(&f.state.db, "alice", "t").unwrap().token;
+        let router = crate::daemon::router(f.state.clone());
+        let manifest_uri = format!("at://{DID}/{MANIFEST_NSID}/self");
+        let collection_uri = format!("at://{DID}/{COLLECTION_NSID}/andromeda-nights");
+
+        // Nothing published as records yet.
+        assert_eq!(repo_seq(&router).await, 0);
+        assert!(seen(&feed(&router, 0, None, "").await).is_empty());
+
+        // Publish: image, collection, then the manifest that lists them.
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let image_uri = format!("at://{DID}/{IMAGE_NSID}/{}", image_rkey(&f));
+        let created = feed(&router, 0, None, "").await;
+        assert_eq!(
+            seen(&created),
+            vec![
+                Seen::Live(image_uri.clone()),
+                Seen::Live(collection_uri.clone()),
+                Seen::Live(manifest_uri.clone()),
+            ]
+        );
+        assert!(created.get("cursor").is_none(), "one page holds it all");
+        let s1 = created["seq"].as_i64().unwrap();
+        assert_eq!(s1, repo_seq(&router).await);
+        assert!(seen(&feed(&router, s1, None, "").await).is_empty());
+        let (first_manifest_cid, first) = assert_manifest_matches_walk(&f, &router).await;
+        assert_eq!(first.len(), 2);
+        assert!(first.prev.is_none());
+
+        // Unpublish: a tombstone per record, and a manifest that lists
+        // nothing and links the one it replaced.
+        unpublish_via_api(&router, &token, &f.public_collection.id).await;
+        let removed = feed(&router, s1, None, "").await;
+        let removed_seen = seen(&removed);
+        assert_eq!(removed_seen.len(), 3, "{removed_seen:?}");
+        assert!(removed_seen[..2].contains(&Seen::Gone(image_uri.clone())));
+        assert!(removed_seen[..2].contains(&Seen::Gone(collection_uri.clone())));
+        assert_eq!(removed_seen[2], Seen::Live(manifest_uri.clone()));
+        let s2 = removed["seq"].as_i64().unwrap();
+        let (second_manifest_cid, second) = assert_manifest_matches_walk(&f, &router).await;
+        assert!(second.is_empty());
+        assert_eq!(second.prev.as_deref(), Some(first_manifest_cid.as_str()));
+
+        // Re-publish: the same URIs come back as creates.
+        publish_collection_core(
+            &f.state.db,
+            "alice",
+            &f.public_collection.id,
+            PublishVisibility::Public,
+            None,
+        )
+        .unwrap();
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let recreated = feed(&router, s2, None, "").await;
+        assert_eq!(
+            seen(&recreated),
+            vec![
+                Seen::Live(image_uri.clone()),
+                Seen::Live(collection_uri.clone()),
+                Seen::Live(manifest_uri.clone()),
+            ]
+        );
+        let s3 = recreated["seq"].as_i64().unwrap();
+        let (_, third) = assert_manifest_matches_walk(&f, &router).await;
+        assert_eq!(third.prev.as_deref(), Some(second_manifest_cid.as_str()));
+
+        // A replay from zero is the tombstones, then what is live now: a
+        // mirror applying it in order ends up with the current repo.
+        let replay = seen(&feed(&router, 0, None, "").await);
+        assert_eq!(replay.len(), 5, "{replay:?}");
+        assert!(matches!(&replay[0], Seen::Gone(_)) && matches!(&replay[1], Seen::Gone(_)));
+        assert_eq!(replay[2..], seen(&recreated)[..]);
+
+        // The same replay one entry at a time: `seq` advances, the cursor
+        // is there until the last page.
+        let mut paged = Vec::new();
+        let mut since = 0;
+        loop {
+            let page = feed(&router, since, None, "&limit=1").await;
+            paged.extend(seen(&page));
+            since = page["seq"].as_i64().unwrap();
+            match page["cursor"].as_str() {
+                Some(c) => assert_eq!(c, since.to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(paged, replay);
+        assert_eq!(since, s3);
+
+        // Narrowed to one collection.
+        let only_images = seen(&feed(&router, 0, None, &format!("&collection={IMAGE_NSID}")).await);
+        assert_eq!(
+            only_images,
+            vec![Seen::Gone(image_uri.clone()), Seen::Live(image_uri.clone())]
+        );
+
+        // A re-sign (what a changed blob digest triggers) gives every
+        // record of the collection a new seq and leaves no tombstone.
+        let state = f.state.clone();
+        let image_id = f.image.id.clone();
+        let resigned = tokio::task::spawn_blocking(move || {
+            records::resign_collections_with_image(
+                &state.db,
+                &state.hoardfs,
+                state.signer.as_ref().unwrap(),
+                "alice",
+                &image_id,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resigned, 1);
+        let after_resign = feed(&router, s3, None, "").await;
+        let after_resign_seen = seen(&after_resign);
+        assert!(after_resign_seen.contains(&Seen::Live(image_uri.clone())));
+        assert!(after_resign_seen.contains(&Seen::Live(collection_uri.clone())));
+        assert!(
+            after_resign_seen.iter().all(|s| matches!(s, Seen::Live(_))),
+            "{after_resign_seen:?}"
+        );
+        assert_manifest_matches_walk(&f, &router).await;
+        let s4 = after_resign["seq"].as_i64().unwrap();
+
+        // Tombstones older than the retention are pruned at the next
+        // write; a reader that far behind is told to start over.
+        diesel::update(record_tombstones::table)
+            .set(
+                record_tombstones::deleted_at
+                    .eq(chrono::Utc::now().naive_utc() - chrono::Duration::days(91)),
+            )
+            .execute(&mut f.state.db.get().unwrap())
+            .unwrap();
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let left: i64 = record_tombstones::table
+            .count()
+            .get_result(&mut f.state.db.get().unwrap())
+            .unwrap();
+        assert_eq!(left, 0);
+        let (status, _, body) = get(
+            &router,
+            &format!("/xrpc/com.atproto.repo.listRecords?repo={DID}&since=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&body)["error"], "CursorExpired");
+        // Anyone at or past the pruned tombstones carries on.
+        assert!(!seen(&feed(&router, s4, None, "").await).is_empty());
+        let now = repo_seq(&router).await;
+        assert!(seen(&feed(&router, now, None, "").await).is_empty());
+
+        // Malformed requests.
+        for q in [
+            format!("repo={DID}&since=abc"),
+            format!("repo={DID}&since=-1"),
+            format!("repo={DID}&since=0&cursor=3lb7a"),
+            format!("repo={DID}&since=0&reverse=true"),
+            format!("repo={DID}&since=0&collection=not%20an%20nsid"),
+            "since=0".to_string(),
+        ] {
+            let (status, _, body) =
+                get(&router, &format!("/xrpc/com.atproto.repo.listRecords?{q}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+            assert_eq!(json(&body)["error"], "InvalidRequest", "{q}");
+        }
+        let (status, _, _) = get(
+            &router,
+            "/xrpc/com.atproto.repo.listRecords?repo=nobody&since=0",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn circle_records_and_their_removal_stay_out_of_the_public_feed_and_manifest() {
+        let f = fixture().await;
+        link_did(&f);
+        let token = mint_token(&f.state.db, "alice", "t").unwrap().token;
+        let router = crate::daemon::router(f.state.clone());
+        let collection_uri = format!("at://{DID}/{COLLECTION_NSID}/andromeda-nights");
+        let stub_uri = format!(
+            "at://{DID}/{}/andromeda-nights",
+            kenning::private::STUB_NSID
+        );
+
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let image_uri = format!("at://{DID}/{IMAGE_NSID}/{}", image_rkey(&f));
+        let s1 = repo_seq(&router).await;
+        let (_, before) = assert_manifest_matches_walk(&f, &router).await;
+        assert_eq!(before.len(), 2);
+
+        // The public gallery turns family-only. To an anonymous reader its
+        // records are gone and a stub appeared; the owner sees them live.
+        publish_collection_core(
+            &f.state.db,
+            "alice",
+            &f.public_collection.id,
+            PublishVisibility::circle("family").unwrap(),
+            None,
+        )
+        .unwrap();
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+
+        let anonymous = seen(&feed(&router, s1, None, "").await);
+        assert!(
+            anonymous.contains(&Seen::Gone(image_uri.clone())),
+            "{anonymous:?}"
+        );
+        assert!(anonymous.contains(&Seen::Gone(collection_uri.clone())));
+        assert!(anonymous.contains(&Seen::Live(stub_uri.clone())));
+        assert!(!anonymous.contains(&Seen::Live(image_uri.clone())));
+        assert!(!anonymous.contains(&Seen::Live(collection_uri.clone())));
+
+        let owner_view = feed(&router, s1, Some(&token), "").await;
+        let owner = seen(&owner_view);
+        assert!(owner.contains(&Seen::Live(image_uri.clone())), "{owner:?}");
+        assert!(owner.contains(&Seen::Live(collection_uri.clone())));
+        // For the owner the public tombstone precedes the private record,
+        // so applying the feed in order leaves the record in place.
+        let at = |s: &Seen| owner.iter().position(|x| x == s).unwrap();
+        assert!(at(&Seen::Gone(image_uri.clone())) < at(&Seen::Live(image_uri.clone())));
+
+        // The manifest lists what is public now: the stub alone.
+        let (_, after) = assert_manifest_matches_walk(&f, &router).await;
+        let listed: Vec<_> = after.entries().map(|(n, r, _)| (n, r)).collect();
+        assert_eq!(
+            listed,
+            vec![(kenning::private::STUB_NSID, "andromeda-nights")]
+        );
+
+        // Unpublishing it: the stub's tombstone is public, the private
+        // records' tombstones reach only those who could read them.
+        let s2 = repo_seq(&router).await;
+        unpublish_via_api(&router, &token, &f.public_collection.id).await;
+        let anonymous = seen(&feed(&router, s2, None, "").await);
+        assert!(
+            anonymous.contains(&Seen::Gone(stub_uri.clone())),
+            "{anonymous:?}"
+        );
+        assert!(!anonymous.contains(&Seen::Gone(image_uri.clone())));
+        assert!(!anonymous.contains(&Seen::Gone(collection_uri.clone())));
+        let owner = seen(&feed(&router, s2, Some(&token), "").await);
+        assert!(owner.contains(&Seen::Gone(image_uri.clone())), "{owner:?}");
+        assert!(owner.contains(&Seen::Gone(collection_uri.clone())));
+        assert!(owner.contains(&Seen::Gone(stub_uri)));
+        let (_, empty) = assert_manifest_matches_walk(&f, &router).await;
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn manifest_is_rewritten_only_when_the_public_set_changes() {
+        let f = fixture().await;
+        link_did(&f);
+        let router = crate::daemon::router(f.state.clone());
+        let signer = f.state.signer.clone().unwrap();
+
+        // No DID records yet: nothing to state.
+        let mut conn = f.state.db.get().unwrap();
+        assert!(records::refresh_manifest(&mut conn, &signer, "alice")
+            .unwrap()
+            .is_none());
+        drop(conn);
+
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let (cid, _) = manifest(&f, &router).await;
+        let seq = repo_seq(&router).await;
+
+        // Asking again changes nothing: same CID, no new seq.
+        let mut conn = f.state.db.get().unwrap();
+        let again = records::refresh_manifest(&mut conn, &signer, "alice")
+            .unwrap()
+            .unwrap();
+        drop(conn);
+        assert_eq!(again.cid, cid);
+        assert_eq!(repo_seq(&router).await, seq);
+        assert_eq!(records::refresh_all_manifests(&f.state.db, &signer), 1);
+        assert_eq!(repo_seq(&router).await, seq);
+
+        // The shipped lexicon file is the one kenning embeds.
+        let shipped = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lexicons/sh.kenning.repo.manifest.json"
+        ))
+        .unwrap();
+        assert_eq!(shipped, kenning::manifest::MANIFEST_LEXICON);
+
+        // describeRepo names the manifest's collection like any other.
+        let (_, _, body) = get(
+            &router,
+            &format!("/xrpc/com.atproto.repo.describeRepo?repo={DID}"),
+        )
+        .await;
+        let collections = json(&body)["collections"].clone();
+        assert!(collections
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == MANIFEST_NSID));
     }
 }

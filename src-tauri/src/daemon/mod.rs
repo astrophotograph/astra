@@ -36,12 +36,6 @@ pub mod api_write;
 pub mod auth;
 pub mod blob;
 pub mod circles;
-pub mod process;
-pub mod rendition;
-pub mod signed_edges;
-pub mod records;
-pub mod solve;
-pub mod webapp;
 pub mod gallery;
 pub mod handles;
 pub mod identity;
@@ -49,12 +43,18 @@ pub mod ingest;
 pub mod kith_store;
 pub mod magic_link;
 pub mod oidc;
+pub mod process;
+pub mod records;
+pub mod rendition;
 pub mod session;
+pub mod signed_edges;
 pub mod social_events;
-pub mod social_widgets;
 pub mod social_routes;
+pub mod social_widgets;
+pub mod solve;
 pub mod tokens;
 pub mod upload;
+pub mod webapp;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -250,10 +250,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         // Single-image upload for the CLI (upload.rs): register by content
         // hash, then PUT the bytes through /push/images/{id}/asset.
         .route("/upload/images", axum::routing::post(upload::create_upload))
-        .route(
-            "/upload/images/by-hash/{hash}",
-            get(upload::lookup_by_hash),
-        )
+        .route("/upload/images/by-hash/{hash}", get(upload::lookup_by_hash))
         .route("/images", get(api::list_images))
         .route(
             "/images/{id}",
@@ -383,10 +380,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         .route("/galleries/recent", get(recent_galleries))
         // Public aggregate follow counts for the gallery pages' follow
         // widget — only counts of already-public edges, never who.
-        .route(
-            "/social/counts/{kind}/{id}",
-            get(social_routes::counts),
-        );
+        .route("/social/counts/{kind}/{id}", get(social_routes::counts));
 
     Router::new()
         .route("/healthz", get(healthz))
@@ -407,7 +401,10 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         .route("/{user}", get(gallery::profile_page))
         .route("/{user}/{slug}", get(gallery::gallery_page))
         .route("/{user}/{slug}/", get(gallery::gallery_page))
-        .route("/{user}/{slug}/manifest.json", get(gallery::gallery_manifest))
+        .route(
+            "/{user}/{slug}/manifest.json",
+            get(gallery::gallery_manifest),
+        )
         // Signed kenning records (records.rs): the bundle the viewer
         // prefers, per-image records, and the atproto read shape.
         .route("/{user}/{slug}/bundle.json", get(records::gallery_bundle))
@@ -646,7 +643,13 @@ async fn init_backend(data_dir: &Path) -> Result<DaemonState, String> {
     // Set but unloadable is a startup error (the `?`): a daemon must not
     // come up believing it signs when it cannot.
     let signer = match crate::share::records::Signer::from_env(data_dir)? {
-        Some(s) => Some(Arc::new(s)),
+        Some(s) => {
+            // Repos signed before manifests existed get one now; for the
+            // rest this is a no-op read per user.
+            let n = crate::share::records::refresh_all_manifests(&db, &s);
+            log::info!("repo manifests checked for {n} user(s) with a DID");
+            Some(Arc::new(s))
+        }
         None => {
             log::info!(
                 "signed publishing disabled — {} not set; galleries serve the live manifest",

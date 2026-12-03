@@ -203,6 +203,28 @@ diesel::table! {
         signed_json -> Text,
         updated_at -> Timestamp,
         private -> Bool,
+        seq -> BigInt,
+    }
+}
+
+diesel::table! {
+    record_seq (id) {
+        id -> Integer,
+        value -> BigInt,
+        pruned_through -> BigInt,
+    }
+}
+
+diesel::table! {
+    record_tombstones (seq) {
+        seq -> BigInt,
+        uri -> Text,
+        user_id -> Text,
+        collection -> Text,
+        rkey -> Text,
+        private -> Bool,
+        grants -> Text,
+        deleted_at -> Timestamp,
     }
 }
 
@@ -296,6 +318,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     observation_schedules,
     published_collections,
     published_records,
+    record_seq,
+    record_tombstones,
     scan_roots,
     scanned_directories,
     simbad_cache,

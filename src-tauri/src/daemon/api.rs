@@ -27,8 +27,7 @@ use crate::commands::collections::{get_collection_core, get_collections_core};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::{get_collection_images_core, get_image_core, get_images_core};
 use crate::commands::publish::{
-    get_publish_status_core, publish_collection_core, unpublish_collection_core,
-    PublishVisibility,
+    get_publish_status_core, publish_collection_core, unpublish_collection_core, PublishVisibility,
 };
 use crate::commands::schedules::{
     get_active_schedules_core, get_schedule_core, get_schedules_core,
@@ -163,10 +162,7 @@ pub async fn get_image(
     }
 }
 
-pub async fn list_collections(
-    State(state): State<Arc<DaemonState>>,
-    user: AuthedUser,
-) -> Response {
+pub async fn list_collections(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     match tokio::task::spawn_blocking(move || get_collections_core(&db, &user_id)).await {
@@ -233,10 +229,7 @@ pub async fn get_todo(
     }
 }
 
-pub async fn list_schedules(
-    State(state): State<Arc<DaemonState>>,
-    user: AuthedUser,
-) -> Response {
+pub async fn list_schedules(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     match tokio::task::spawn_blocking(move || get_schedules_core(&db, &user_id)).await {
@@ -247,10 +240,7 @@ pub async fn list_schedules(
 }
 
 /// The plural active list; a singular consumer takes the first element.
-pub async fn active_schedules(
-    State(state): State<Arc<DaemonState>>,
-    user: AuthedUser,
-) -> Response {
+pub async fn active_schedules(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     match tokio::task::spawn_blocking(move || get_active_schedules_core(&db, &user_id)).await {
@@ -317,15 +307,18 @@ pub async fn target_search(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        search_images_by_target_core(&db, &user_id, &params.q)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || search_images_by_target_core(&db, &user_id, &params.q))
+            .await;
     let solver = super::solve::solver_available_for(&state);
     match result {
-        Ok(Ok(images)) => {
-            Json(images.into_iter().map(|i| image_out(i, solver)).collect::<Vec<_>>()).into_response()
-        }
+        Ok(Ok(images)) => Json(
+            images
+                .into_iter()
+                .map(|i| image_out(i, solver))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Ok(Err(e)) => internal("target_search", e),
         Err(e) => internal("target_search task", e.to_string()),
     }
@@ -338,15 +331,18 @@ pub async fn target_images(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        get_images_by_target_core(&db, &user_id, &params.name)
-    })
-    .await;
+    let result =
+        tokio::task::spawn_blocking(move || get_images_by_target_core(&db, &user_id, &params.name))
+            .await;
     let solver = super::solve::solver_available_for(&state);
     match result {
-        Ok(Ok(images)) => {
-            Json(images.into_iter().map(|i| image_out(i, solver)).collect::<Vec<_>>()).into_response()
-        }
+        Ok(Ok(images)) => Json(
+            images
+                .into_iter()
+                .map(|i| image_out(i, solver))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
         Ok(Err(e)) => internal("target_images", e),
         Err(e) => internal("target_images task", e.to_string()),
     }
@@ -476,8 +472,7 @@ pub async fn publish_status(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    match tokio::task::spawn_blocking(move || get_publish_status_core(&db, &user_id, &id)).await
-    {
+    match tokio::task::spawn_blocking(move || get_publish_status_core(&db, &user_id, &id)).await {
         Ok(Ok(Some(record))) => Json(record).into_response(),
         Ok(Ok(None)) => not_found(),
         Ok(Err(e)) => internal("publish_status", e),
@@ -491,9 +486,17 @@ pub async fn unpublish_collection(
     Path(id): Path<String>,
 ) -> Response {
     let db = state.db.clone();
+    let signer = state.signer.clone();
     let user_id = user.user_id.clone();
-    match tokio::task::spawn_blocking(move || unpublish_collection_core(&db, &user_id, &id))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        let removed = unpublish_collection_core(&db, &user_id, &id)?;
+        if let (true, Some(signer)) = (removed, signer.as_deref()) {
+            // The records are gone; the manifest says so.
+            records::refresh_manifest_logged(&db, signer, &user_id);
+        }
+        Ok::<bool, String>(removed)
+    })
+    .await
     {
         Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Ok(false)) => not_found(),
@@ -550,10 +553,8 @@ async fn serve_variant(
     let db = state.db.clone();
     let user_id = user.user_id.clone();
     let lookup_id = image_id.clone();
-    let image = match tokio::task::spawn_blocking(move || {
-        get_image_core(&db, &user_id, &lookup_id)
-    })
-    .await
+    let image = match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &lookup_id))
+        .await
     {
         Ok(Ok(Some(image))) => image,
         Ok(Ok(None)) => return not_found(),
@@ -611,10 +612,11 @@ pub(crate) async fn variant_response(
 
     let hfs_arc = state.hoardfs.clone();
     let rt = tokio::runtime::Handle::current();
-    let fits = hoardfs_core::detect_content_type(&hfs_path)
-        .is_some_and(|t| t.contains("fits"));
+    let fits = hoardfs_core::detect_content_type(&hfs_path).is_some_and(|t| t.contains("fits"));
     let fetched = tokio::task::spawn_blocking(move || {
-        let hfs = hfs_arc.lock().map_err(|_| "HoardFS lock poisoned".to_string())?;
+        let hfs = hfs_arc
+            .lock()
+            .map_err(|_| "HoardFS lock poisoned".to_string())?;
         let mut served = rt
             .block_on(hfs.get_file_quality(&volume, &hfs_path, quality.clone()))
             .map_err(|e| e.to_string())?;
@@ -963,11 +965,7 @@ mod tests {
         // legacy embedded thumbnail set.
         for (filename, summary, annotations) in [
             ("m42-a.png", Some("M 42"), None),
-            (
-                "m42-b.png",
-                None,
-                Some(r#"[{"name":"M 42","type":"neb"}]"#),
-            ),
+            ("m42-b.png", None, Some(r#"[{"name":"M 42","type":"neb"}]"#)),
             ("m31.png", Some("M 31"), None),
         ] {
             create_image_core(
@@ -1010,8 +1008,7 @@ mod tests {
         assert_eq!(hits.as_array().unwrap().len(), 2);
         assert!(hits[0]["thumbnail"].is_null());
 
-        let (status, _, body) =
-            get(&router, &alice, "/api/targets/images?name=M%2031", &[]).await;
+        let (status, _, body) = get(&router, &alice, "/api/targets/images?name=M%2031", &[]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body).as_array().unwrap().len(), 1);
 
@@ -1044,7 +1041,12 @@ mod tests {
             headers.get(header::CACHE_CONTROL).unwrap(),
             "private, max-age=3600"
         );
-        let etag = headers.get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        let etag = headers
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         assert!(etag.starts_with('"') && etag.ends_with('"'));
 
         // Conditional round trip: 304, no body, ETag repeated.

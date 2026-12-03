@@ -105,6 +105,30 @@ pub struct PublishedRecord {
     /// (`daemon::acl`), never listed, never relayed. The public stub for it
     /// is a separate row with `private = false`.
     pub private: bool,
+    /// Position in the change feed (`record_seq`): fresh on every insert
+    /// and every re-sign, so `listRecords?since=` can order changes.
+    pub seq: i64,
+}
+
+/// A removed record, kept so a mirror following the change feed learns of
+/// the removal (see `share::records::changes_since`).
+#[derive(Debug, Clone, Queryable, Selectable, Insertable, Serialize, Deserialize)]
+#[diesel(table_name = record_tombstones)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub struct RecordTombstone {
+    pub seq: i64,
+    /// `at://<did>/<collection>/<rkey>` of the record that went away.
+    pub uri: String,
+    pub user_id: String,
+    pub collection: String,
+    pub rkey: String,
+    /// Whether the removed record was private; then only the viewers in
+    /// `grants` are told.
+    pub private: bool,
+    /// JSON `[[ownerDid, circle], ...]`: who could read the record when it
+    /// was removed.
+    pub grants: String,
+    pub deleted_at: NaiveDateTime,
 }
 
 /// Digest of one HoardFS variant rendition, as a `BlobRef` needs it.

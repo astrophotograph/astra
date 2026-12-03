@@ -53,14 +53,20 @@ use kenning::envelope::{sign, SignedRecord};
 use kenning::keys::SigningKey;
 use kenning::keystore::{load_signing_key, KeySource};
 use kenning::lexicon::LexiconRegistry;
+use kenning::manifest::{RepoManifest, MANIFEST_NSID};
 use kenning::private::{StubRecord, Visibility, STUB_NSID};
 use kenning::record::{AtUri, BlobRef, Nsid, Record, Rkey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::commands::publish::{self, Access};
-use crate::db::models::{BlobDigest, Collection, Image, PublishedCollection, PublishedRecord};
-use crate::db::schema::{blob_digests, images, published_collections, published_records, users};
+use crate::commands::publish::{self, Access, CircleGrant};
+use crate::db::models::{
+    BlobDigest, Collection, Image, PublishedCollection, PublishedRecord, RecordTombstone,
+};
+use crate::db::schema::{
+    blob_digests, images, published_collections, published_records, record_seq, record_tombstones,
+    users,
+};
 use crate::db::{repository, tenancy, DbPool};
 use crate::share::manifest::{self, ManifestImage, ManifestObject, ManifestPlateSolve};
 
@@ -78,6 +84,14 @@ pub const LEXICONS_DIR_ENV: &str = "ASTRA_LEXICONS_DIR";
 /// collection; nothing else reads it.
 pub const PUBLIC_URL_ENV: &str = "ASTRA_PUBLIC_URL";
 pub const DEFAULT_METHOD_ID: &str = "astra";
+
+/// `published_records.collection_id` of the repo manifest row: it belongs
+/// to the user's repo as a whole, not to one gallery collection, so no
+/// publish or unpublish of a collection ever sweeps it up.
+pub const MANIFEST_COLLECTION_ID: &str = "__repo_manifest__";
+/// How long a tombstone is kept. A mirror that has not synced for longer
+/// gets `CursorExpired` from the change feed and does a full walk.
+pub const TOMBSTONE_RETENTION_DAYS: i64 = 90;
 
 /// Multicodec `raw` — blob CIDs address the bytes themselves.
 const RAW_CODEC: u64 = 0x55;
@@ -100,7 +114,14 @@ pub struct Signer {
 }
 
 impl Signer {
-    pub fn new(key: SigningKey, method_id: impl Into<String>, lexicons: LexiconRegistry) -> Self {
+    pub fn new(
+        key: SigningKey,
+        method_id: impl Into<String>,
+        mut lexicons: LexiconRegistry,
+    ) -> Self {
+        // The manifest lexicon ships inside kenning, so a lexicons
+        // directory deployed before it existed still signs manifests.
+        RepoManifest::register(&mut lexicons).expect("kenning's embedded manifest lexicon parses");
         Self {
             key,
             method_id: method_id.into(),
@@ -826,8 +847,363 @@ fn sign_and_store<T: Serialize>(
             signed_json,
             updated_at: now,
             private,
+            // Assigned from `record_seq` in the transaction that stores it.
+            seq: 0,
         },
     })
+}
+
+// ---------------------------------------------------------------------------
+// Change feed: sequence numbers and tombstones
+// ---------------------------------------------------------------------------
+
+/// The next change sequence number. Call inside the write transaction that
+/// stores what it numbers, so commit order is seq order.
+fn next_seq(conn: &mut SqliteConnection) -> QueryResult<i64> {
+    diesel::update(record_seq::table.find(1))
+        .set(record_seq::value.eq(record_seq::value + 1))
+        .execute(conn)?;
+    record_seq::table
+        .find(1)
+        .select(record_seq::value)
+        .first(conn)
+}
+
+fn grants_json(access: &Access) -> String {
+    let pairs: Vec<[&str; 2]> = match access {
+        Access::Public => Vec::new(),
+        Access::Circles(grants) => grants
+            .iter()
+            .map(|g| [g.owner_did.as_str(), g.circle.as_str()])
+            .collect(),
+    };
+    serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// Who may be told about a tombstone: the access of the record it
+/// replaced, frozen when the record was removed.
+pub fn access_for_tombstone(tombstone: &RecordTombstone) -> Access {
+    if !tombstone.private {
+        return Access::Public;
+    }
+    let pairs: Vec<[String; 2]> = serde_json::from_str(&tombstone.grants).unwrap_or_default();
+    Access::Circles(
+        pairs
+            .into_iter()
+            .map(|[owner_did, circle]| CircleGrant { owner_did, circle })
+            .collect(),
+    )
+}
+
+/// Record that `row` is gone. `as_public` writes the tombstone every
+/// reader sees (the row was public, or stops being public); otherwise the
+/// row's own access is frozen into it, which is why this must run before
+/// the publish row or the image membership it depends on is touched.
+fn tombstone(
+    conn: &mut SqliteConnection,
+    row: &PublishedRecord,
+    as_public: bool,
+    now: NaiveDateTime,
+) -> QueryResult<i64> {
+    let (private, grants) = if as_public || !row.private {
+        (false, "[]".to_string())
+    } else {
+        // A failure to compute the access hides the tombstone from
+        // everyone (empty grants) rather than failing the removal.
+        let access = access_for_record(conn, row).unwrap_or(Access::Circles(Vec::new()));
+        (true, grants_json(&access))
+    };
+    let seq = next_seq(conn)?;
+    diesel::insert_into(record_tombstones::table)
+        .values(&RecordTombstone {
+            seq,
+            uri: row.uri.clone(),
+            user_id: row.user_id.clone(),
+            collection: row.collection.clone(),
+            rkey: row.rkey.clone(),
+            private,
+            grants,
+            deleted_at: now,
+        })
+        .execute(conn)?;
+    Ok(seq)
+}
+
+/// Drop tombstones older than [`TOMBSTONE_RETENTION_DAYS`] and remember
+/// how far the feed has been cut (`record_seq.pruned_through`).
+fn prune_tombstones(conn: &mut SqliteConnection, now: NaiveDateTime) -> QueryResult<usize> {
+    let cutoff = now - chrono::Duration::days(TOMBSTONE_RETENTION_DAYS);
+    let newest_expired: Option<i64> = record_tombstones::table
+        .filter(record_tombstones::deleted_at.lt(cutoff))
+        .select(diesel::dsl::max(record_tombstones::seq))
+        .first(conn)?;
+    let Some(through) = newest_expired else {
+        return Ok(0);
+    };
+    let n =
+        diesel::delete(record_tombstones::table.filter(record_tombstones::deleted_at.lt(cutoff)))
+            .execute(conn)?;
+    diesel::update(
+        record_seq::table
+            .find(1)
+            .filter(record_seq::pruned_through.lt(through)),
+    )
+    .set(record_seq::pruned_through.eq(through))
+    .execute(conn)?;
+    Ok(n)
+}
+
+/// Store `row` under a fresh seq (insert or replace). When a public row
+/// turns private, anonymous readers are told it is gone first.
+fn store_record(
+    conn: &mut SqliteConnection,
+    row: &PublishedRecord,
+    now: NaiveDateTime,
+) -> QueryResult<i64> {
+    if row.private {
+        let before: Option<PublishedRecord> = published_records::table
+            .find(&row.uri)
+            .first(conn)
+            .optional()?;
+        if let Some(before) = before.filter(|b| !b.private) {
+            tombstone(conn, &before, true, now)?;
+        }
+    }
+    let seq = next_seq(conn)?;
+    let mut row = row.clone();
+    row.seq = seq;
+    diesel::replace_into(published_records::table)
+        .values(&row)
+        .execute(conn)?;
+    Ok(seq)
+}
+
+/// One entry of the change feed.
+#[derive(Debug, Clone)]
+pub enum Change {
+    /// A record stored (created or re-signed) at `seq`.
+    Live(PublishedRecord),
+    /// A record removed at `seq`.
+    Gone(RecordTombstone),
+}
+
+impl Change {
+    pub fn seq(&self) -> i64 {
+        match self {
+            Self::Live(r) => r.seq,
+            Self::Gone(t) => t.seq,
+        }
+    }
+}
+
+/// A page of the change feed.
+#[derive(Debug, Clone)]
+pub struct ChangePage {
+    /// In seq order, every seq greater than the `since` asked for.
+    pub changes: Vec<Change>,
+    /// The feed is complete through this seq: pass it as the next `since`.
+    pub through: i64,
+    /// More changes exist beyond `through`.
+    pub more: bool,
+}
+
+/// Why a change-feed read was refused.
+#[derive(Debug)]
+pub enum ChangeFeedError {
+    /// `since` predates pruned tombstones: deletions may have been missed.
+    Expired {
+        since: i64,
+        pruned_through: i64,
+    },
+    Db(String),
+}
+
+impl From<diesel::result::Error> for ChangeFeedError {
+    fn from(e: diesel::result::Error) -> Self {
+        Self::Db(e.to_string())
+    }
+}
+
+/// The user's highest seq across live records and tombstones (0 when the
+/// repo has never held anything). Every later change gets a greater one.
+pub fn latest_seq(conn: &mut SqliteConnection, user_id: &str) -> QueryResult<i64> {
+    let live: Option<i64> = published_records::table
+        .filter(published_records::user_id.eq(user_id))
+        .select(diesel::dsl::max(published_records::seq))
+        .first(conn)?;
+    let gone: Option<i64> = record_tombstones::table
+        .filter(record_tombstones::user_id.eq(user_id))
+        .select(diesel::dsl::max(record_tombstones::seq))
+        .first(conn)?;
+    Ok(live.unwrap_or(0).max(gone.unwrap_or(0)))
+}
+
+/// Changes to the user's records with a seq greater than `since`, oldest
+/// first, at most `limit`: live rows and tombstones interleaved. A record
+/// re-signed since shows once, at its newest seq; a removed one shows as
+/// its tombstone (and again as a live row if it was stored afresh later).
+/// `collection` narrows the feed to one NSID.
+pub fn changes_since(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    collection: Option<&str>,
+    since: i64,
+    limit: usize,
+) -> Result<ChangePage, ChangeFeedError> {
+    let pruned_through: i64 = record_seq::table
+        .find(1)
+        .select(record_seq::pruned_through)
+        .first(conn)
+        .optional()?
+        .unwrap_or(0);
+    if since < pruned_through {
+        return Err(ChangeFeedError::Expired {
+            since,
+            pruned_through,
+        });
+    }
+    let fetch = limit as i64 + 1;
+    let mut live = published_records::table
+        .filter(published_records::user_id.eq(user_id))
+        .filter(published_records::seq.gt(since))
+        .into_boxed();
+    let mut gone = record_tombstones::table
+        .filter(record_tombstones::user_id.eq(user_id))
+        .filter(record_tombstones::seq.gt(since))
+        .into_boxed();
+    if let Some(nsid) = collection {
+        live = live.filter(published_records::collection.eq(nsid));
+        gone = gone.filter(record_tombstones::collection.eq(nsid));
+    }
+    let live: Vec<PublishedRecord> = live
+        .order(published_records::seq.asc())
+        .limit(fetch)
+        .load(conn)?;
+    let gone: Vec<RecordTombstone> = gone
+        .order(record_tombstones::seq.asc())
+        .limit(fetch)
+        .load(conn)?;
+    let mut changes: Vec<Change> = live
+        .into_iter()
+        .map(Change::Live)
+        .chain(gone.into_iter().map(Change::Gone))
+        .collect();
+    changes.sort_by_key(Change::seq);
+    let more = changes.len() > limit;
+    changes.truncate(limit);
+    let through = match (more, changes.last()) {
+        // A full page is complete only up to its last entry.
+        (true, Some(last)) => last.seq(),
+        // The last page is complete through everything this user has.
+        _ => latest_seq(conn, user_id)?.max(since),
+    };
+    Ok(ChangePage {
+        changes,
+        through,
+        more,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Repo manifest
+// ---------------------------------------------------------------------------
+
+/// Bring the user's `sh.kenning.repo.manifest` record in line with their
+/// public records: one entry per public row (stubs included, private rows
+/// and the manifest itself left out). Rewritten, with `prev` naming the
+/// manifest it replaces, only when the set of `(collection, rkey, cid)`
+/// changed. `Ok(None)` when the user has no DID or has never published.
+pub fn refresh_manifest(
+    conn: &mut SqliteConnection,
+    signer: &Signer,
+    user_id: &str,
+) -> Result<Option<PublishedRecord>, SignError> {
+    let Some(did) = user_did(conn, user_id)? else {
+        return Ok(None);
+    };
+    let listed: Vec<(String, String, String)> = published_records::table
+        .filter(published_records::user_id.eq(user_id))
+        .filter(published_records::private.eq(false))
+        .filter(published_records::collection.ne(MANIFEST_NSID))
+        .select((
+            published_records::collection,
+            published_records::rkey,
+            published_records::cid,
+        ))
+        .load(conn)?;
+    let uri = RepoManifest::uri(did).map_err(|e| e.to_string())?;
+    let previous: Option<PublishedRecord> = published_records::table
+        .find(uri.to_string())
+        .first(conn)
+        .optional()?;
+    if listed.is_empty() && previous.is_none() {
+        return Ok(None);
+    }
+    let manifest = RepoManifest::build(
+        signer.public_url.clone(),
+        previous.as_ref().map(|p| p.cid.clone()),
+        listed,
+    );
+    if let Some(previous) = previous {
+        let unchanged = serde_json::from_str::<serde_json::Value>(&previous.signed_json)
+            .ok()
+            .and_then(|v| v.get("record").cloned())
+            .and_then(|body| serde_json::from_value::<RepoManifest>(body).ok())
+            .is_some_and(|old| old.same_records(&manifest));
+        if unchanged {
+            return Ok(Some(previous));
+        }
+    }
+    let now = Utc::now().naive_utc();
+    let signed = sign_and_store(
+        signer,
+        uri,
+        manifest,
+        MANIFEST_COLLECTION_ID,
+        user_id,
+        now,
+        false,
+    )?;
+    let mut row = signed.row;
+    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+        row.seq = store_record(conn, &row, now)?;
+        Ok(())
+    })?;
+    Ok(Some(row))
+}
+
+/// [`refresh_manifest`] for callers that must not fail on it: a publish
+/// or unpublish has already happened, the manifest follows if it can.
+pub fn refresh_manifest_logged(db: &DbPool, signer: &Signer, user_id: &str) {
+    let result = db
+        .get()
+        .map_err(|e| SignError::Other(e.to_string()))
+        .and_then(|mut conn| refresh_manifest(&mut conn, signer, user_id));
+    match result {
+        Ok(Some(row)) => log::debug!("repo manifest for {user_id}: {} (seq {})", row.cid, row.seq),
+        Ok(None) => {}
+        Err(e) => log::warn!("repo manifest for {user_id} not refreshed: {e}"),
+    }
+}
+
+/// Refresh the manifest of every user with a DID: at startup, so repos
+/// signed before manifests existed get one without waiting for a publish.
+pub fn refresh_all_manifests(db: &DbPool, signer: &Signer) -> usize {
+    let user_ids: Vec<String> = match db.get() {
+        Ok(mut conn) => users::table
+            .filter(users::did.is_not_null())
+            .select(users::id)
+            .load(&mut conn)
+            .unwrap_or_default(),
+        Err(e) => {
+            log::warn!("repo manifests not refreshed at startup: {e}");
+            return 0;
+        }
+    };
+    for user_id in &user_ids {
+        refresh_manifest_logged(db, signer, user_id);
+    }
+    user_ids.len()
 }
 
 /// The user's DID, if linked.
@@ -1026,6 +1402,13 @@ pub fn publish_signed(
             .chain(stub.iter())
             .map(|s| s.row.uri.as_str())
             .collect();
+        let pruned: Vec<PublishedRecord> = published_records::table
+            .filter(published_records::collection_id.eq(collection_id))
+            .filter(published_records::uri.ne_all(&keep))
+            .load(conn)?;
+        for row in &pruned {
+            tombstone(conn, row, false, now_naive)?;
+        }
         diesel::delete(
             published_records::table
                 .filter(published_records::collection_id.eq(collection_id))
@@ -1037,12 +1420,17 @@ pub fn publish_signed(
             .chain(std::iter::once(&signed_collection))
             .chain(stub.iter())
         {
-            diesel::replace_into(published_records::table)
-                .values(&s.row)
-                .execute(conn)?;
+            store_record(conn, &s.row, now_naive)?;
         }
+        prune_tombstones(conn, now_naive)?;
         Ok(())
     })?;
+    // The manifest follows the records. Best-effort: the publish stands
+    // either way and the next mutation (or restart) catches it up.
+    match refresh_manifest(&mut conn, signer, user_id) {
+        Ok(_) => {}
+        Err(e) => log::warn!("repo manifest for {user_id} not refreshed: {e}"),
+    }
 
     log::info!(
         "signed publish: {} ({} images, {} skipped{}) cid {}",
@@ -1207,15 +1595,30 @@ pub fn bundle_json(
     Ok(out)
 }
 
-/// Drop every stored record of a collection (unpublish).
+/// Drop every stored record of a collection (unpublish), leaving a
+/// tombstone for each. Call it before the publish row is deleted, in the
+/// same transaction: a private record's tombstone freezes the access that
+/// publish row grants. The caller refreshes the manifest afterwards
+/// ([`refresh_manifest_logged`]) where a signer exists.
 pub fn delete_records_for_collection(
     conn: &mut SqliteConnection,
     collection_id: &str,
 ) -> QueryResult<usize> {
-    diesel::delete(
+    let now = Utc::now().naive_utc();
+    let rows: Vec<PublishedRecord> = published_records::table
+        .filter(published_records::collection_id.eq(collection_id))
+        .load(conn)?;
+    for row in &rows {
+        tombstone(conn, row, false, now)?;
+    }
+    let n = diesel::delete(
         published_records::table.filter(published_records::collection_id.eq(collection_id)),
     )
-    .execute(conn)
+    .execute(conn)?;
+    if n > 0 {
+        prune_tombstones(conn, now)?;
+    }
+    Ok(n)
 }
 
 #[cfg(test)]
