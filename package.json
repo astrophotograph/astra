@@ -10,9 +10,7 @@
     "build": "tsc && vite build",
     "build:web": "tsc && vite build --mode web",
     "test": "vitest run",
-    "preview": "pnpm run build && wrangler dev",
-    "tauri": "tauri",
-    "deploy": "pnpm run build && wrangler deploy"
+    "tauri": "tauri"
   },
   "dependencies": {
     "@date-fns/tz": "^1.4.1",
@@ -60,7 +58,6 @@
     "zustand": "^5.0.3"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.30.2",
     "@tailwindcss/postcss": "^4.1.18",
     "@tailwindcss/typography": "^0.5.16",
     "@tauri-apps/cli": "^2",
@@ -76,7 +73,6 @@
     "tailwindcss": "^4.1.2",
     "typescript": "~5.8.3",
     "vite": "^7.0.4",
-    "vitest": "^5.1.2",
-    "wrangler": "^4.78.0"
+    "vitest": "^5.1.2"
   }
 }

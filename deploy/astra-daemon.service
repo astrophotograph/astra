@@ -4,7 +4,7 @@
 # /opt/astra/bin/astra_daemon, and data under /var/lib/astra/data.
 # Adjust paths and the OIDC settings for your deployment; see
 # docs/hosting.md. Operator-specific unit files can live out of tree —
-# `just deploy-staging` reads them from $ASTRA_DEPLOY_DIR (default:
+# `just deploy` reads them from $ASTRA_DEPLOY_DIR (default:
 # this directory).
 [Unit]
 Description=Astra daemon (hosted gallery service)
@@ -24,7 +24,7 @@ Environment=ASTRA_DATA_DIR=/var/lib/astra/data
 # user with `kenning keygen --out file:/var/lib/astra/signing.key`. Set but
 # unloadable (missing file, wrong mode, no lexicons) → the daemon refuses
 # to start. ASTRA_LEXICONS_DIR is optional: the default already resolves
-# $ASTRA_DATA_DIR/lexicons, which `just deploy-staging` ships.
+# $ASTRA_DATA_DIR/lexicons, which `just deploy` ships.
 # Environment=ASTRA_SIGNING_KEY_SOURCE=file:/var/lib/astra/signing.key
 # Environment=ASTRA_SIGNING_METHOD_ID=astra
 # Environment=ASTRA_LEXICONS_DIR=/var/lib/astra/data/lexicons

@@ -2,15 +2,12 @@ import { defineConfig, type PluginOption } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "path";
 
-import { cloudflare } from "@cloudflare/vite-plugin";
-
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(({ mode }) => {
   // `--mode web` builds the browser bundle the daemon serves under /app:
-  // base-pathed assets, dist-web/ output, and no Cloudflare worker plugin
-  // (that belongs to the astra.gallery worker, not the app).
+  // base-pathed assets and dist-web/ output.
   const web = mode === "web";
   // Plausible only in the hosted browser bundle — the desktop app must not
   // phone home. landing.html carries its own copy of this tag.
@@ -24,9 +21,7 @@ export default defineConfig(({ mode }) => {
       );
     },
   };
-  const plugins: PluginOption[] = web
-    ? [react(), plausible]
-    : [react(), cloudflare()];
+  const plugins: PluginOption[] = web ? [react(), plausible] : [react()];
   const desktopTarget =
     process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari13";
 

@@ -2,7 +2,7 @@
 //!
 //! The Vite web build (`pnpm build:web`, `base: "/app/"`) lands in a
 //! directory on disk — `{data_dir}/web` by default, `ASTRA_WEB_DIST` to
-//! override; `just deploy-staging` copies `dist-web/` there. Nothing is
+//! override; `just deploy` copies `dist-web/` there. Nothing is
 //! embedded in the binary, so the bundle redeploys without a rebuild.
 //!
 //! Routes (merged into the daemon router ahead of nothing — axum static

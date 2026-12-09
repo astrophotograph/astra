@@ -10,7 +10,8 @@ Use `just` for all common tasks (`just --list` shows recipes). The justfile sets
 just dev         # Full Tauri desktop app in dev mode
 just dev-web     # Vite frontend dev server only
 just build       # Build desktop binary (release)
-just deploy      # Deploy Cloudflare Worker (astra.gallery)
+just deploy      # PRODUCTION: daemon + web bundle to the astra Incus VM (back up astra.db first)
+just deploy-downloads  # downloads-only Cloudflare Worker (astra.gallery/downloads/*)
 just py-sync     # Sync Python deps via uv
 just check       # Frontend build + cargo check
 just test        # Rust + Python tests
@@ -22,7 +23,8 @@ just release     # CalVer release (wraps scripts/release.sh)
 - **Frontend:** React 19 + TypeScript + Vite + Tailwind CSS
 - **Desktop shell:** Tauri 2 (Rust backend)
 - **Python bridge:** PyO3 for astronomy operations (astropy, plate solving, image processing)
-- **Gallery worker:** Cloudflare Workers at astra.gallery
+- **Hosted service:** the daemon (`astra_daemon`) serves astra.gallery from a self-hosted Incus VM via a cloudflared tunnel; see `docs/hosting.md`
+- **Downloads worker:** Cloudflare Worker for `astra.gallery/downloads/*` only (R2: tetra3 databases, installers)
 - **Viewer:** Preact-based single-HTML gallery viewer for sharing
 - **Database:** SQLite via Diesel ORM (in Tauri backend)
 
@@ -36,7 +38,7 @@ just release     # CalVer release (wraps scripts/release.sh)
 - `src-tauri/src/commands/` — Tauri commands (images, collections, plate_solve, scan, backup, etc.)
 - `src-tauri/src/db/` — Diesel models and migrations
 - `python/astra_astro/` — Python astronomy modules
-- `worker/` — Cloudflare Worker for astra.gallery
+- `worker/` — downloads-only Cloudflare Worker (astra.gallery/downloads/*)
 - `viewer/` — Preact gallery viewer
 - `legacy/` — Archived old codebase (do not modify)
 

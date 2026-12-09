@@ -50,13 +50,11 @@ build-web:
 build-app:
     pnpm build:web
 
-# Preview Cloudflare Worker locally (builds first)
-preview:
-    pnpm preview
-
-# Deploy Cloudflare Worker to astra.gallery (builds first)
-deploy:
-    pnpm deploy
+# The worker serves only astra.gallery/downloads/* (tetra3 databases +
+# installers from R2). Needs CLOUDFLARE_API_TOKEN or `wrangler login`.
+# Deploy the downloads-only Cloudflare Worker
+deploy-downloads:
+    cd worker && pnpm exec wrangler deploy --config wrangler.jsonc
 
 # Sync Python dependencies via uv (dev extra keeps pytest/ruff for test-py)
 py-sync:
@@ -95,11 +93,13 @@ cli *ARGS:
 test-cli:
     cd cli && cargo test
 
-# Rebuild the release daemon + web bundle and deploy them plus lexicons/ (as
-# /var/lib/astra/data/lexicons, for signed publishing) into the `astra` Incus
-# VM (hekaton). Build happens here (glibc-compatible Debian 13 on both ends);
-# the VM never needs a toolchain.
-deploy-staging:
+# astra.gallery. Rebuilds the release daemon + web bundle
+# and deploy them plus lexicons/ (as /var/lib/astra/data/lexicons, for signed
+# publishing) into the `astra` Incus VM. Build happens here (glibc-compatible
+# Debian 13 on both ends); the VM never needs a toolchain. Back up the VM's
+# astra.db first.
+# PRODUCTION: build daemon + web bundle and deploy to the astra VM
+deploy:
     cd src-tauri && cargo build --release --bin astra_daemon
     pnpm build:web
     incus file push src-tauri/target/release/astra_daemon astra/opt/astra/bin/astra_daemon.new --mode 0755
@@ -112,13 +112,13 @@ deploy-staging:
     incus exec astra -- sh -c 'rm -rf /var/lib/astra/data/lexicons && mv /var/lib/astra/data/lexicons.new/lexicons /var/lib/astra/data/lexicons && rmdir /var/lib/astra/data/lexicons.new && chown -R astra:astra /var/lib/astra/data/lexicons'
     incus file push {{deploy_dir}}/astra-daemon.service {{deploy_dir}}/astra-tunnel.service astra/etc/systemd/system/ --mode 0644
     incus exec astra -- sh -c 'systemctl daemon-reload && systemctl enable astra-daemon astra-tunnel >/dev/null 2>&1; systemctl restart astra-daemon astra-tunnel'
-    sleep 3 && curl -sf https://staging.astra.gallery/healthz && echo
+    sleep 3 && curl -sf https://astra.gallery/healthz && echo
 
-# Status of the staging daemon + tunnel units
+# Status of the production daemon + tunnel units
 daemon-status:
     incus exec astra -- systemctl status astra-daemon astra-tunnel --no-pager || true
 
-# Follow the staging daemon + tunnel journals
+# Follow the production daemon + tunnel journals
 daemon-logs:
     incus exec astra -- journalctl -u astra-daemon -u astra-tunnel -f
 

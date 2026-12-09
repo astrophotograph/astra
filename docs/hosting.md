@@ -118,15 +118,15 @@ deserializes it once — in the background at startup, or on the first solve
 
 ## Deploying
 
-`just deploy-staging` builds the release daemon + web bundle and pushes
-them into the maintainer's staging VM (Incus), swapping the binary via
+`just deploy` builds the release daemon + web bundle and pushes
+them into the maintainer's production VM (Incus), swapping the binary via
 push-to-temp + rename (overwriting a running binary in place fails with
 "text file busy"). Unit files are pushed from `$ASTRA_DEPLOY_DIR`
 (default `deploy/`), so real, environment-specific units can live outside
 the repo — set it in a gitignored `.env`.
 
 ```bash
-just deploy-staging   # build → push binary/web/units → restart → healthz
+just deploy   # build → push binary/web/units → restart → healthz
 just daemon-status    # unit status inside the VM
 just daemon-logs      # follow both journals
 ```
@@ -147,7 +147,7 @@ startup that signed publishing is disabled.
 |---|---|
 | `ASTRA_SIGNING_KEY_SOURCE` | Where the app key lives, in kenning `KeySource` form: `ho:<name>` (homelab secret store), `file:<path>` (multikey string, mode 0600) or `env:<VAR>`. Unset → disabled. Set but unloadable → the daemon refuses to start. |
 | `ASTRA_SIGNING_METHOD_ID` | Verification method id the key is registered under in the author's DID document. Default `astra`. |
-| `ASTRA_LEXICONS_DIR` | Directory with the `gallery.astra.*.json` lexicons **and `sh.kenning.private.stub.json`** (the daemon refuses to start signing without it). Default `$ASTRA_DATA_DIR/lexicons`, falling back to the source checkout's `lexicons/` when running from a build tree. `just deploy-staging` ships the repo's `lexicons/` there, next to `web/`. |
+| `ASTRA_LEXICONS_DIR` | Directory with the `gallery.astra.*.json` lexicons **and `sh.kenning.private.stub.json`** (the daemon refuses to start signing without it). Default `$ASTRA_DATA_DIR/lexicons`, falling back to the source checkout's `lexicons/` when running from a build tree. `just deploy` ships the repo's `lexicons/` there, next to `web/`. |
 | `ASTRA_PUBLIC_URL` | This daemon's public base URL, e.g. `https://astra.gallery`. Written as `host` into every private-record stub (below). Unset → public/unlisted publishing is unaffected, publishing a `circle:` collection fails with a message naming this variable, and the daemon warns once at startup. |
 
 ### Enabling signed publishing
@@ -168,7 +168,7 @@ kenning repo (`docs/cli.md`).
    It prints the public `did:key` only. Where `ho` is available, prefer
    `--out ho:astra-signing` and `ASTRA_SIGNING_KEY_SOURCE=ho:astra-signing`
    so the key lives in the homelab secret store. If `kenning` is not
-   installed on the host (the staging VM carries no toolchain), run
+   installed on the host (the production VM carries no toolchain), run
    `keygen` on the build machine with `--out file:<tmp>` and push the
    file with `incus file push <tmp> astra/var/lib/astra/signing.key
    --mode 0600 --uid $(incus exec astra -- id -u astra) --gid $(incus exec astra -- id -g astra)`,
@@ -201,7 +201,7 @@ kenning repo (`docs/cli.md`).
    `ASTRA_LEXICONS_DIR` only need setting when they differ from the
    defaults.
 
-4. **Deploy.** `just deploy-staging` now pushes `lexicons/` to
+4. **Deploy.** `just deploy` now pushes `lexicons/` to
    `/var/lib/astra/data/lexicons` along with the binary, web bundle and
    units, then restarts the daemon.
 

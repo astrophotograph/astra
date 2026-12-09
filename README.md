@@ -74,15 +74,16 @@ pnpm install
 pnpm build    # builds and copies to src-tauri/src/share/viewer.html
 ```
 
-### Worker (astra.gallery)
+### Hosting (astra.gallery)
 
-The gallery service runs on Cloudflare Workers:
+astra.gallery is served by the self-hosted daemon behind a cloudflared
+tunnel; `just deploy` builds and ships it. See [docs/hosting.md](docs/hosting.md).
+
+A small Cloudflare Worker in `worker/` serves only `astra.gallery/downloads/*`
+(tetra3 databases and installers from R2):
 
 ```sh
-cd worker
-pnpm install
-npx wrangler dev      # local development
-npx wrangler deploy   # deploy to production
+just deploy-downloads   # needs CLOUDFLARE_API_TOKEN or `wrangler login`
 ```
 
 ### Project structure
@@ -92,5 +93,5 @@ src/              React frontend (Tauri webview)
 src-tauri/        Rust backend (Tauri commands, database, sharing)
 python/           Python modules via PyO3 (image processing, plate solving)
 viewer/           Gallery viewer (Preact → single HTML file)
-worker/           astra.gallery Cloudflare Worker
+worker/           downloads-only Cloudflare Worker (astra.gallery/downloads/*)
 ```
