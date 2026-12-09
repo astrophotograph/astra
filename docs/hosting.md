@@ -43,7 +43,14 @@ dedicated VM with egress filtering so a compromise can't move laterally.
   the `/` and `/app` routes to mount.
 - If your library references original files by absolute path (external
   refs), those paths must resolve wherever the daemon runs — mount them
-  read-only.
+  read-only. On the maintainer's astra VM, image rows store paths under
+  `/mnt/mouseion/astronomy/…` (recorded before the NAS reorg), while the
+  files now live at `/mnt/mouseion/Migrated/astronomy` on the host. The
+  Incus disk device `mouseion` (9p, read-only) mounts the host's
+  `Migrated/astronomy` at the VM's `/mnt/mouseion/astronomy`, so the
+  stored paths resolve unchanged. This is intentional: keep that mount
+  path, or rewrite the rows with `migrate_library --remap OLD=NEW` before
+  changing it.
 - OIDC (`ASTRA_OIDC_ISSUER` + `ASTRA_OIDC_CLIENT_ID`, a public PKCE SPA
   client) enables browser sessions; without it only personal access
   tokens (`astra_daemon --mint-token`) authenticate. JWT validation needs
