@@ -54,6 +54,7 @@ pub mod social_widgets;
 pub mod solve;
 pub mod tokens;
 pub mod upload;
+pub mod user_settings;
 pub mod webapp;
 
 use std::future::Future;
@@ -298,6 +299,17 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             "/collections/{id}/images/{image_id}",
             axum::routing::put(api_write::add_collection_image)
                 .delete(api_write::remove_collection_image),
+        )
+        .route("/equipment", get(user_settings::list_equipment))
+        .route(
+            "/equipment/{id}",
+            axum::routing::put(user_settings::put_equipment)
+                .delete(user_settings::delete_equipment),
+        )
+        .route("/locations", get(user_settings::list_locations))
+        .route(
+            "/locations/{id}",
+            axum::routing::put(user_settings::put_location).delete(user_settings::delete_location),
         )
         .route("/todos", get(api::list_todos).post(api_write::create_todo))
         // Static segments outrank captures, so /sync and /active never

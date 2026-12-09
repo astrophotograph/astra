@@ -77,6 +77,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    equipment_sets (user_id, id) {
+        user_id -> Text,
+        id -> Text,
+        data -> Text,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     images (id) {
         id -> Text,
         user_id -> Text,
@@ -175,6 +185,16 @@ diesel::table! {
         size -> BigInt,
         mime -> Text,
         variant_blob_id -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    observer_locations (user_id, id) {
+        user_id -> Text,
+        id -> Text,
+        data -> Text,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
     }
 }
 
@@ -294,9 +314,11 @@ diesel::joinable!(astronomy_todos -> users (user_id));
 diesel::joinable!(collection_images -> collections (collection_id));
 diesel::joinable!(collection_images -> images (image_id));
 diesel::joinable!(collections -> users (user_id));
+diesel::joinable!(equipment_sets -> users (user_id));
 diesel::joinable!(images -> collections (collection_id));
 diesel::joinable!(images -> users (user_id));
 diesel::joinable!(magic_tokens -> users (user_id));
+diesel::joinable!(observer_locations -> users (user_id));
 diesel::joinable!(observation_schedules -> users (user_id));
 diesel::joinable!(published_collections -> collections (collection_id));
 diesel::joinable!(published_collections -> users (user_id));
@@ -310,12 +332,14 @@ diesel::allow_tables_to_appear_in_same_query!(
     blob_digests,
     collection_images,
     collections,
+    equipment_sets,
     images,
     kith_edges,
     kith_notifications,
     kith_subscriptions,
     magic_tokens,
     observation_schedules,
+    observer_locations,
     published_collections,
     published_records,
     record_seq,
