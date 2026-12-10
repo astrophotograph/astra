@@ -132,6 +132,18 @@ push-to-temp + rename (overwriting a running binary in place fails with
 (default `deploy/`), so real, environment-specific units can live outside
 the repo — set it in a gitignored `.env`.
 
+After the builds succeed and before anything on the VM changes, `just
+deploy` runs `just backup-prod predeploy`: `deploy/backup-dbs.py`, run in the
+VM, takes SQLite online backups of `astra.db` and HoardFS's
+`hoardfs/.hoardfs/metadata.db` into
+`/var/lib/astra/backups/<UTC stamp>-predeploy/`, checks each copy with
+`PRAGMA integrity_check`, and keeps the newest 10 snapshots. A failed backup
+stops the deploy. Both databases run in WAL mode, so a plain `cp` of the
+main file is not a complete backup. Restore by stopping `astra-daemon` and
+copying a snapshot's files back to `astra.db` and `metadata.db` (removing the
+stale `-wal`/`-shm` files first). `just backup-prod [LABEL]` takes one on
+demand.
+
 ```bash
 just deploy   # build → push binary/web/units → restart → healthz
 just daemon-status    # unit status inside the VM

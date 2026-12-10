@@ -96,12 +96,14 @@ test-cli:
 # astra.gallery. Rebuilds the release daemon + web bundle
 # and deploy them plus lexicons/ (as /var/lib/astra/data/lexicons, for signed
 # publishing) into the `astra` Incus VM. Build happens here (glibc-compatible
-# Debian 13 on both ends); the VM never needs a toolchain. Back up the VM's
-# astra.db first.
+# Debian 13 on both ends); the VM never needs a toolchain. Takes a
+# consistent backup of astra.db + HoardFS metadata (backup-prod) after the
+# builds succeed and before anything on the VM changes.
 # PRODUCTION: build daemon + web bundle and deploy to the astra VM
 deploy:
     cd src-tauri && cargo build --release --bin astra_daemon
     pnpm build:web
+    just backup-prod predeploy
     incus file push src-tauri/target/release/astra_daemon astra/opt/astra/bin/astra_daemon.new --mode 0755
     incus exec astra -- mv /opt/astra/bin/astra_daemon.new /opt/astra/bin/astra_daemon
     incus exec astra -- rm -rf /var/lib/astra/data/dist-web
@@ -113,6 +115,13 @@ deploy:
     incus file push {{deploy_dir}}/astra-daemon.service {{deploy_dir}}/astra-tunnel.service astra/etc/systemd/system/ --mode 0644
     incus exec astra -- sh -c 'systemctl daemon-reload && systemctl enable astra-daemon astra-tunnel >/dev/null 2>&1; systemctl restart astra-daemon astra-tunnel'
     sleep 3 && curl -sf https://astra.gallery/healthz && echo
+
+# Consistent online backup of the prod astra.db and HoardFS metadata.db
+# into /var/lib/astra/backups/<UTC stamp>[-LABEL]/ on the VM (keeps 10).
+# Back up the prod databases (WAL-safe) on the astra VM
+backup-prod LABEL="":
+    incus file push deploy/backup-dbs.py astra/root/backup-dbs.py --mode 0700
+    incus exec astra -- python3 -I /root/backup-dbs.py {{ if LABEL != "" { "--label " + LABEL } else { "" } }}
 
 # Status of the production daemon + tunnel units
 daemon-status:

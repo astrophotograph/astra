@@ -10,13 +10,16 @@ Use `just` for all common tasks (`just --list` shows recipes). The justfile sets
 just dev         # Full Tauri desktop app in dev mode
 just dev-web     # Vite frontend dev server only
 just build       # Build desktop binary (release)
-just deploy      # PRODUCTION: daemon + web bundle to the astra Incus VM (back up astra.db first)
+just deploy      # PRODUCTION: daemon + web bundle to the astra Incus VM (backs up DBs first)
+just backup-prod # WAL-safe backup of prod astra.db + HoardFS metadata on the VM
 just deploy-downloads  # downloads-only Cloudflare Worker (astra.gallery/downloads/*)
 just py-sync     # Sync Python deps via uv
 just check       # Frontend build + cargo check
 just test        # Rust + Python tests
 just release     # CalVer release (wraps scripts/release.sh)
 ```
+
+Prod recipes need `INCUS_PROJECT=astra`, `ASTRA_DEPLOY_DIR=$HOME/code/astrophotograph/astra-deploy`, and `PYO3_PYTHON=/usr/bin/python3.13` (the VM's libpython).
 
 ## Architecture
 
