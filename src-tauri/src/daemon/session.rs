@@ -141,6 +141,7 @@ pub async fn create_session(
     let (sub, email) = (claims.sub.clone(), claims.email.clone());
     let db = state.db.clone();
     let hoardfs = state.hoardfs.clone();
+    let claims_for_did = claims.clone();
     let resolved =
         tokio::task::spawn_blocking(move || super::oidc::resolve_user(&db, &hoardfs, &claims))
             .await;
@@ -173,6 +174,27 @@ pub async fn create_session(
             return server_error();
         }
     };
+
+    // The token's DID claim (did_binding.rs). Never blocks the login.
+    let db = state.db.clone();
+    let signer = state.signer.clone();
+    let issuer = oidc.config().issuer.clone();
+    let user_id = user.user_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        super::did_binding::apply_did_claim(
+            &db,
+            signer.as_deref(),
+            &issuer,
+            &user_id,
+            &claims_for_did,
+        )
+    })
+    .await
+    {
+        Ok(Ok(outcome)) => log::debug!("session login DID claim: {outcome:?}"),
+        Ok(Err(e)) => log::error!("applying the DID claim at login failed: {e}"),
+        Err(e) => log::error!("DID claim task panicked: {e}"),
+    }
 
     let expires_at = chrono::Utc::now().timestamp() + SESSION_TTL_SECS;
     let cookie = set_cookie(

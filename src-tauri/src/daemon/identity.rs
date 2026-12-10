@@ -22,10 +22,44 @@ pub struct DidBody {
     pub did: String,
 }
 
-enum SetDidError {
+pub(crate) enum SetDidError {
     /// Another user already holds this DID.
     Taken,
     Db(String),
+}
+
+/// Set `users.did` for `user_id`, refusing a DID another user holds.
+/// Shared by `PUT /api/me/did` and the DID claim at session login
+/// (`did_binding`).
+pub(crate) fn link_did(
+    conn: &mut diesel::SqliteConnection,
+    user_id: &str,
+    did: &str,
+) -> Result<(), SetDidError> {
+    let holder: Option<String> = users::table
+        .filter(users::did.eq(did))
+        .select(users::id)
+        .first(conn)
+        .optional()
+        .map_err(|e| SetDidError::Db(e.to_string()))?;
+    if holder.as_deref().is_some_and(|h| h != user_id) {
+        return Err(SetDidError::Taken);
+    }
+    match diesel::update(users::table.find(user_id))
+        .set((
+            users::did.eq(Some(did)),
+            users::updated_at.eq(chrono::Utc::now().naive_utc()),
+        ))
+        .execute(conn)
+    {
+        Ok(_) => Ok(()),
+        // The partial unique index closes the check-then-set race.
+        Err(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            _,
+        )) => Err(SetDidError::Taken),
+        Err(e) => Err(SetDidError::Db(e.to_string())),
+    }
 }
 
 /// `PUT /api/me/did {"did": "did:plc:..."}` → `200 {"userId", "did"}`.
@@ -55,30 +89,7 @@ pub async fn set_did(
     let did_str = did.as_str().to_string();
     let result = tokio::task::spawn_blocking(move || -> Result<(), SetDidError> {
         let mut conn = db.get().map_err(|e| SetDidError::Db(e.to_string()))?;
-        let holder: Option<String> = users::table
-            .filter(users::did.eq(&did_str))
-            .select(users::id)
-            .first(&mut conn)
-            .optional()
-            .map_err(|e| SetDidError::Db(e.to_string()))?;
-        if holder.as_deref().is_some_and(|h| h != user_id) {
-            return Err(SetDidError::Taken);
-        }
-        match diesel::update(users::table.find(&user_id))
-            .set((
-                users::did.eq(Some(&did_str)),
-                users::updated_at.eq(chrono::Utc::now().naive_utc()),
-            ))
-            .execute(&mut conn)
-        {
-            Ok(_) => Ok(()),
-            // The partial unique index closes the check-then-set race.
-            Err(diesel::result::Error::DatabaseError(
-                diesel::result::DatabaseErrorKind::UniqueViolation,
-                _,
-            )) => Err(SetDidError::Taken),
-            Err(e) => Err(SetDidError::Db(e.to_string())),
-        }
+        link_did(&mut conn, &user_id, &did_str)
     })
     .await;
 

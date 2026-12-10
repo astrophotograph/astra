@@ -122,6 +122,8 @@ impl Signer {
         // The manifest lexicon ships inside kenning, so a lexicons
         // directory deployed before it existed still signs manifests.
         RepoManifest::register(&mut lexicons).expect("kenning's embedded manifest lexicon parses");
+        kenning::binding::register_lexicons(&mut lexicons)
+            .expect("kenning's embedded OIDC binding lexicon parses");
         Self {
             key,
             method_id: method_id.into(),

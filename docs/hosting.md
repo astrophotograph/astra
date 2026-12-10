@@ -261,9 +261,9 @@ needs a DID whose document names the daemon's key under the method id:
 2. Mint the user's `did:plc` with `kenning mint`, or `kenning add-method`
    on an existing DID, adding the daemon's public key as verification
    method `astra` (the `ASTRA_SIGNING_METHOD_ID`).
-3. Link it: `PUT /api/me/did {"did": "did:plc:..."}` with the user's
-   bearer token. 400 for a malformed DID, 409 if another user already
-   holds it.
+3. Link it: either let sign-in do it (below), or
+   `PUT /api/me/did {"did": "did:plc:..."}` with the user's bearer token.
+   400 for a malformed DID, 409 if another user already holds it.
 4. Publish (or re-publish) the collection. The publish response carries
    `"signed": true` and `record.uri` / `record.cid`; without a DID it
    carries `"signed": false` and the gallery keeps the legacy manifest.
@@ -272,6 +272,37 @@ Images whose asset has not been uploaded yet are left out of the records
 (their `preview`/`thumbnail` blobs cannot exist) and join on the next
 re-sign; the asset upload path (`PUT /api/push/images/{id}/asset`)
 re-signs every published collection that contains the image.
+
+### DID from the sign-in token
+
+The IdP can carry each person's DID, so it follows them into astra (and
+every other app on the same IdP) without a manual `PUT /api/me/did`.
+Setup and the shared rules live in kenning's `docs/identity-binding.md`.
+In short: give the Zitadel user metadata key `did` (the DID as its value),
+and enable "User Info inside ID Token" on the astra application. The SPA
+requests the `urn:zitadel:iam:user:metadata` scope, as listed in
+`GET /api/session/config`'s `scope`; set `ASTRA_OIDC_DID_SCOPE=0` to stop
+requesting it.
+
+At each browser sign-in (`POST /api/session`) the daemon reads the claim
+(`daemon/did_binding.rs`):
+
+- account without a DID → the claimed DID is linked, with the same checks
+  as `PUT /api/me/did` (a DID another user holds is not linked);
+- same DID → nothing changes;
+- different DID → never relinked. The daemon logs a warning and
+  `GET /api/me` returns `didClaimMismatch: true`; relinking stays an
+  explicit `PUT /api/me/did`;
+- no or unusable claim (malformed, not `did:plc`, `did` and metadata
+  disagreeing) → nothing changes. Sign-in always proceeds.
+
+When the account's DID matches the claim and signing is enabled, the
+daemon also signs an `sh.kenning.binding.oidc` record (DID, issuer,
+subject) with its app key, once per identity, and serves it publicly at
+`GET /.well-known/kenning/binding/{did}` (`Cache-Control: public,
+max-age=3600`). The lexicon ships inside kenning, so `lexicons/` needs no
+new file. Collections are not republished on auto-link; the next publish
+signs as usual.
 
 ### Blob digests follow the bytes
 

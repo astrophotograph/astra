@@ -87,6 +87,17 @@ diesel::table! {
 }
 
 diesel::table! {
+    identity_bindings (did) {
+        did -> Text,
+        user_id -> Text,
+        issuer -> Text,
+        subject -> Text,
+        signed_json -> Text,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     images (id) {
         id -> Text,
         user_id -> Text,
@@ -194,6 +205,16 @@ diesel::table! {
         id -> Text,
         data -> Text,
         created_at -> Timestamp,
+        updated_at -> Timestamp,
+    }
+}
+
+diesel::table! {
+    oidc_identities (user_id) {
+        user_id -> Text,
+        issuer -> Text,
+        subject -> Text,
+        claimed_did -> Nullable<Text>,
         updated_at -> Timestamp,
     }
 }
@@ -315,10 +336,12 @@ diesel::joinable!(collection_images -> collections (collection_id));
 diesel::joinable!(collection_images -> images (image_id));
 diesel::joinable!(collections -> users (user_id));
 diesel::joinable!(equipment_sets -> users (user_id));
+diesel::joinable!(identity_bindings -> users (user_id));
 diesel::joinable!(images -> collections (collection_id));
 diesel::joinable!(images -> users (user_id));
 diesel::joinable!(magic_tokens -> users (user_id));
 diesel::joinable!(observer_locations -> users (user_id));
+diesel::joinable!(oidc_identities -> users (user_id));
 diesel::joinable!(observation_schedules -> users (user_id));
 diesel::joinable!(published_collections -> collections (collection_id));
 diesel::joinable!(published_collections -> users (user_id));
@@ -333,6 +356,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     collection_images,
     collections,
     equipment_sets,
+    identity_bindings,
     images,
     kith_edges,
     kith_notifications,
@@ -340,6 +364,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     magic_tokens,
     observation_schedules,
     observer_locations,
+    oidc_identities,
     published_collections,
     published_records,
     record_seq,

@@ -41,6 +41,23 @@ pub struct OidcConfig {
     pub issuer: String,
     /// The Zitadel application's client id — validated against `aud`.
     pub client_id: String,
+    /// Ask the SPA to request Zitadel's user-metadata scope so the token
+    /// carries the person's DID (`ASTRA_OIDC_DID_SCOPE`, default on).
+    pub request_did_scope: bool,
+}
+
+/// The scope Zitadel needs to put user metadata (the `did` entry) in tokens.
+pub const ZITADEL_METADATA_SCOPE: &str = "urn:zitadel:iam:user:metadata";
+
+impl OidcConfig {
+    /// The scopes the SPA requests at sign-in.
+    pub fn scopes(&self) -> String {
+        if self.request_did_scope {
+            format!("openid profile email {ZITADEL_METADATA_SCOPE}")
+        } else {
+            "openid profile email".to_string()
+        }
+    }
 }
 
 /// Claims the daemon consumes from a verified token.
@@ -49,6 +66,9 @@ pub struct VerifiedClaims {
     pub sub: String,
     pub email: Option<String>,
     pub preferred_username: Option<String>,
+    /// The DID the token asserts (plain `did` claim or Zitadel metadata),
+    /// or why it asserts none usable. Acted on only at session login.
+    pub did_claim: Result<kenning::binding::DidClaim, kenning::binding::DidClaimError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +76,9 @@ struct RawClaims {
     sub: String,
     email: Option<String>,
     preferred_username: Option<String>,
+    /// Every other claim, for the DID lookup.
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,10 +216,12 @@ impl OidcVerifier {
 
         let data = decode::<RawClaims>(token, &key, &validation)
             .map_err(|e| format!("JWT rejected: {e}"))?;
+        let did_claim = kenning::binding::DidClaim::from_token_claims(&data.claims.rest);
         Ok(VerifiedClaims {
             sub: data.claims.sub,
             email: data.claims.email,
             preferred_username: data.claims.preferred_username,
+            did_claim,
         })
     }
 }
@@ -361,6 +386,13 @@ i4Dfn7SyS3H/p6KNDaJ+Xg==
         pub(crate) email: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub(crate) preferred_username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) did: Option<String>,
+        #[serde(
+            rename = "urn:zitadel:iam:user:metadata",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub(crate) metadata: Option<serde_json::Value>,
     }
 
     pub(crate) fn verifier() -> OidcVerifier {
@@ -373,6 +405,7 @@ i4Dfn7SyS3H/p6KNDaJ+Xg==
             OidcConfig {
                 issuer: ISSUER.to_string(),
                 client_id: CLIENT_ID.to_string(),
+                request_did_scope: true,
             },
             keys,
         )
@@ -401,6 +434,8 @@ i4Dfn7SyS3H/p6KNDaJ+Xg==
             exp: chrono::Utc::now().timestamp() + 3600,
             email: email.map(str::to_string),
             preferred_username: username.map(str::to_string),
+            did: None,
+            metadata: None,
         }
     }
 }
@@ -489,6 +524,7 @@ mod tests {
             sub: "zitadel|42".to_string(),
             email: Some("friend@example.org".to_string()),
             preferred_username: Some("friend".to_string()),
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
         };
         let authed = resolve_user(&state.db, &state.hoardfs, &claims).unwrap();
         assert_eq!(authed.user_id, "u-inv");
@@ -520,6 +556,7 @@ mod tests {
             sub: "zitadel|999".to_string(),
             email: Some("stranger@example.org".to_string()),
             preferred_username: None,
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
         };
         assert!(matches!(
             resolve_user(&state.db, &state.hoardfs, &stranger),
@@ -539,6 +576,7 @@ mod tests {
             sub: "zitadel|dis".to_string(),
             email: None,
             preferred_username: None,
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
         };
         assert!(matches!(
             resolve_user(&state.db, &state.hoardfs, &disabled),
@@ -551,6 +589,7 @@ mod tests {
             sub: "zitadel|attacker".to_string(),
             email: Some("user@local".to_string()),
             preferred_username: None,
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
         };
         assert!(matches!(
             resolve_user(&state.db, &state.hoardfs, &takeover),
@@ -568,6 +607,7 @@ mod tests {
             sub: "zitadel|dup".to_string(),
             email: Some("dup@example.org".to_string()),
             preferred_username: Some("erewhon".to_string()),
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
         };
         let authed = resolve_user(&state.db, &state.hoardfs, &claims).unwrap();
         assert_eq!(authed.user_id, "u-dup");

@@ -36,6 +36,7 @@ pub mod api_write;
 pub mod auth;
 pub mod blob;
 pub mod circles;
+pub mod did_binding;
 pub mod gallery;
 pub mod handles;
 pub mod identity;
@@ -396,6 +397,12 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
 
     Router::new()
         .route("/healthz", get(healthz))
+        // Signed DID <-> OIDC binding (did_binding.rs). Public; the static
+        // segment outranks the /{user} gallery captures below.
+        .route(
+            "/.well-known/kenning/binding/{did}",
+            get(did_binding::well_known_binding),
+        )
         .nest("/api", api)
         // Magic-link sign-in for custodial viewers (magic_link.rs): public
         // by nature — the link *is* the credential. Static `/auth/...`
@@ -515,6 +522,7 @@ async fn session_config(State(state): State<Arc<DaemonState>>) -> impl IntoRespo
                 Json(serde_json::json!({
                     "issuer": config.issuer,
                     "clientId": config.client_id,
+                    "scope": config.scopes(),
                 })),
             )
         }
@@ -605,9 +613,14 @@ async fn init_backend(data_dir: &Path) -> Result<DaemonState, String> {
     ) {
         (Ok(issuer), Ok(client_id)) if !issuer.is_empty() && !client_id.is_empty() => {
             log::info!("OIDC sessions enabled (issuer: {issuer})");
+            let request_did_scope = !matches!(
+                std::env::var("ASTRA_OIDC_DID_SCOPE").as_deref(),
+                Ok("0" | "false" | "off" | "no")
+            );
             Some(Arc::new(oidc::OidcVerifier::new(oidc::OidcConfig {
                 issuer,
                 client_id,
+                request_did_scope,
             })))
         }
         _ => {
@@ -744,6 +757,9 @@ pub(crate) struct MeResponse {
     display_name: Option<String>,
     role: crate::db::tenancy::UserRole,
     status: String,
+    /// The last session login's token claimed a different DID than the
+    /// account's. Login never relinks; `PUT /api/me/did` does.
+    did_claim_mismatch: bool,
 }
 
 /// Blocking: the `/api/me` payload for an authenticated user. Shared by the
@@ -757,12 +773,14 @@ pub(crate) fn fetch_me(db: &DbPool, user: &auth::AuthedUser) -> Result<MeRespons
         .select((users::username, users::name, users::status))
         .first::<(Option<String>, Option<String>, String)>(&mut conn)
         .map_err(|e| e.to_string())?;
+    let did_claim_mismatch = did_binding::did_claim_mismatch(&mut conn, &user.user_id)?;
     Ok(MeResponse {
         user_id: user.user_id.clone(),
         username,
         display_name,
         role: user.role,
         status,
+        did_claim_mismatch,
     })
 }
 

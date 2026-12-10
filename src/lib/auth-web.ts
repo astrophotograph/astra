@@ -20,6 +20,8 @@ export interface SessionUser {
   displayName: string | null;
   role: string;
   status: string;
+  /** The last sign-in's token claimed a different DID than the account's. */
+  didClaimMismatch?: boolean;
 }
 
 interface PkceState {
@@ -39,6 +41,9 @@ export async function fetchMe(): Promise<SessionUser | null> {
 
 interface OidcEndpoints {
   clientId: string;
+  /** Scopes the daemon wants requested (includes Zitadel's user-metadata
+   *  scope so the token carries the person's DID). */
+  scope: string;
   authorization: string;
   token: string;
   endSession: string | undefined;
@@ -49,9 +54,10 @@ async function oidcEndpoints(): Promise<OidcEndpoints> {
   if (!configResp.ok) {
     throw new Error("Sign-in is unavailable: this server has no identity provider configured.");
   }
-  const { issuer, clientId } = (await configResp.json()) as {
+  const { issuer, clientId, scope } = (await configResp.json()) as {
     issuer: string;
     clientId: string;
+    scope?: string;
   };
   const discovery = (await (
     await fetch(`${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`)
@@ -62,6 +68,7 @@ async function oidcEndpoints(): Promise<OidcEndpoints> {
   };
   return {
     clientId,
+    scope: scope ?? "openid profile email",
     authorization: discovery.authorization_endpoint,
     token: discovery.token_endpoint,
     endSession: discovery.end_session_endpoint,
@@ -101,7 +108,7 @@ export async function beginLogin(): Promise<void> {
   url.searchParams.set("client_id", endpoints.clientId);
   url.searchParams.set("redirect_uri", redirectUri());
   url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", "openid profile email");
+  url.searchParams.set("scope", endpoints.scope);
   url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
