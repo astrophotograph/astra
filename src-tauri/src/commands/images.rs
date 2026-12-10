@@ -604,44 +604,83 @@ pub fn get_unique_tags_core(db: &DbPool, user_id: &str) -> Result<Vec<String>, S
     Ok(unique.into_iter().collect())
 }
 
+/// Camera name from an image's metadata JSON: the FITS `INSTRUME` header
+/// (raw fitrs debug form `Some(CharacterString("…"))` or a plain string), else
+/// the normalized `instrument` field that push/ingest writes. Mirrors
+/// `getImageCamera` in `src/lib/collection-utils.ts`, which the catalog
+/// filter matches against.
+pub fn image_camera(metadata: &str) -> Option<String> {
+    let meta: serde_json::Value = serde_json::from_str(metadata).ok()?;
+    let truthy = |k: &str| {
+        meta.get(k)
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    };
+    truthy("INSTRUME")
+        .or_else(|| truthy("instrume"))
+        .and_then(parse_fits_value)
+        .or_else(|| meta.get("instrument").and_then(parse_fits_value))
+}
+
+/// Same rules as `parseFitsVal` in `src/lib/collection-utils.ts`.
+fn parse_fits_value(v: &serde_json::Value) -> Option<String> {
+    let s = match v {
+        serde_json::Value::Null => return None,
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if let Some(rest) = s.split_once("CharacterString(\"").map(|(_, r)| r) {
+        if let Some(end) = rest.find("\")") {
+            return Some(rest[..end].trim().to_string());
+        }
+    }
+    if let Some(rest) = s.split_once("IntegerNumber(").map(|(_, r)| r) {
+        if let Some(end) = rest.find(')') {
+            let digits = &rest[..end];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(digits.to_string());
+            }
+        }
+    }
+    (s != "None" && !s.starts_with("Some(")).then_some(s)
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::image_camera;
+
+    #[test]
+    fn camera_from_each_metadata_shape() {
+        let cases = [
+            (r#"{"INSTRUME": "ZWO ASI2600MM"}"#, Some("ZWO ASI2600MM")),
+            (r#"{"instrume": "Player One"}"#, Some("Player One")),
+            (
+                r#"{"INSTRUME": "Some(CharacterString(\"Seestar S50\"))"}"#,
+                Some("Seestar S50"),
+            ),
+            (
+                r#"{"INSTRUME": "CharacterString(\"QHY 600\")"}"#,
+                Some("QHY 600"),
+            ),
+            (r#"{"INSTRUME": "IntegerNumber(42)"}"#, Some("42")),
+            (r#"{"INSTRUME": 42}"#, Some("42")),
+            (r#"{"INSTRUME": "A", "instrume": "B"}"#, Some("A")),
+            (r#"{"INSTRUME": "Some(x)"}"#, None),
+            (r#"{"instrument": "Seestar S50"}"#, Some("Seestar S50")),
+            (r#"{"OTHER": "x"}"#, None),
+            ("{broken", None),
+        ];
+        for (meta, want) in cases {
+            assert_eq!(image_camera(meta).as_deref(), want, "{meta}");
+        }
+    }
+}
+
 /// Get all unique camera/instrument names from image metadata
 pub fn get_unique_cameras_core(db: &DbPool, user_id: &str) -> Result<Vec<String>, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
     let all_meta = repository::get_all_metadata(&mut conn, user_id).map_err(|e| e.to_string())?;
-
-    let mut unique = std::collections::BTreeSet::new();
-    for meta_str in all_meta {
-        if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_str) {
-            for key in ["INSTRUME", "instrume"] {
-                if let Some(val) = meta.get(key) {
-                    let s = val.to_string();
-                    // Parse fitrs debug format
-                    if let Some(caps) = s.strip_prefix("\"Some(CharacterString(\\\"") {
-                        if let Some(name) = caps
-                            .strip_suffix("\\\"))\"}")
-                            .or_else(|| caps.strip_suffix("\\\"))\""))
-                        {
-                            let trimmed = name.trim().to_string();
-                            if !trimmed.is_empty() {
-                                unique.insert(trimmed);
-                            }
-                        }
-                    } else {
-                        // Try simpler parsing
-                        let cleaned = s.trim_matches('"').to_string();
-                        if let Some(m) = cleaned.strip_prefix("Some(CharacterString(\"") {
-                            if let Some(name) = m.strip_suffix("\"))") {
-                                let trimmed = name.trim().to_string();
-                                if !trimmed.is_empty() {
-                                    unique.insert(trimmed);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let unique: std::collections::BTreeSet<String> =
+        all_meta.iter().filter_map(|m| image_camera(m)).collect();
     Ok(unique.into_iter().collect())
 }
 

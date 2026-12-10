@@ -242,6 +242,11 @@ const WEB_ROUTES = {
     return detail?.images.length ?? 0;
   },
 
+  // ---- library filters / stats -------------------------------------------
+  get_unique_tags: () => json("GET", "/api/library/tags"),
+  get_unique_cameras: () => json("GET", "/api/library/cameras"),
+  get_image_stats: () => json("GET", "/api/library/stats"),
+
   // ---- images -----------------------------------------------------------
   get_images: async () => {
     // Desktop returns the whole library; walk the paged API to match.
@@ -489,6 +494,9 @@ type InScopeCommand =
   | "delete_collection"
   | "get_collection_image_count"
   | "get_images"
+  | "get_unique_tags"
+  | "get_unique_cameras"
+  | "get_image_stats"
   | "get_collection_images"
   | "get_image"
   | "update_image"

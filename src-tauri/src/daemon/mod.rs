@@ -253,6 +253,9 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         // hash, then PUT the bytes through /push/images/{id}/asset.
         .route("/upload/images", axum::routing::post(upload::create_upload))
         .route("/upload/images/by-hash/{hash}", get(upload::lookup_by_hash))
+        .route("/library/tags", get(api::library_tags))
+        .route("/library/cameras", get(api::library_cameras))
+        .route("/library/stats", get(api::library_stats))
         .route("/images", get(api::list_images))
         .route(
             "/images/{id}",

@@ -102,6 +102,7 @@ describe("getImageCamera", () => {
     ["INSTRUME is a plain number value", '{"INSTRUME": 42}', "42"],
     ["INSTRUME is preferred over instrume", '{"INSTRUME": "A", "instrume": "B"}', "A"],
     ["INSTRUME is an unknown value kind", '{"INSTRUME": "Some(x)"}', null],
+    ["only the normalized instrument field is set", '{"instrument": "Seestar S50"}', "Seestar S50"],
   ])("returns the camera when %s", (_label, metadata, expected) => {
     expect(getImageCamera({ metadata })).toBe(expected);
   });

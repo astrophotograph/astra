@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Emitter, State};
 use walkdir::WalkDir;
 
-use crate::db::repository;
+use crate::db::{repository, DbPool};
 use crate::state::AppState;
 
 const SCAN_EMIT_FILE_INTERVAL: usize = 100;
@@ -214,18 +214,23 @@ pub struct ImageStats {
     pub stacked_images: i64,
 }
 
-/// Get aggregate counts for the user's image library.
-#[tauri::command]
-pub async fn get_image_stats(state: State<'_, AppState>) -> Result<ImageStats, String> {
-    let mut conn = state.db.get().map_err(|e| e.to_string())?;
+/// Aggregate counts for one user's image library (desktop command + daemon).
+pub fn get_image_stats_core(db: &DbPool, user_id: &str) -> Result<ImageStats, String> {
+    let mut conn = db.get().map_err(|e| e.to_string())?;
     let total_images =
-        repository::count_images_by_user(&mut conn, &state.user_id).map_err(|e| e.to_string())?;
-    let stacked_images = repository::count_stacked_images_by_user(&mut conn, &state.user_id)
-        .map_err(|e| e.to_string())?;
+        repository::count_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
+    let stacked_images =
+        repository::count_stacked_images_by_user(&mut conn, user_id).map_err(|e| e.to_string())?;
     Ok(ImageStats {
         total_images,
         stacked_images,
     })
+}
+
+/// Get aggregate counts for the user's image library.
+#[tauri::command]
+pub async fn get_image_stats(state: State<'_, AppState>) -> Result<ImageStats, String> {
+    get_image_stats_core(&state.db, &state.user_id)
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &[

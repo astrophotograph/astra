@@ -25,7 +25,11 @@ use super::auth::AuthedUser;
 use super::DaemonState;
 use crate::commands::collections::{get_collection_core, get_collections_core};
 use crate::commands::hoardfs::resolve_hfs_path;
-use crate::commands::images::{get_collection_images_core, get_image_core, get_images_core};
+use crate::commands::images::{
+    get_collection_images_core, get_image_core, get_images_core, get_unique_cameras_core,
+    get_unique_tags_core,
+};
+use crate::commands::library_scan::get_image_stats_core;
 use crate::commands::publish::{
     get_publish_status_core, publish_collection_core, unpublish_collection_core, PublishVisibility,
 };
@@ -159,6 +163,40 @@ pub async fn get_image(
         Ok(Ok(None)) => not_found(),
         Ok(Err(e)) => internal("get_image", e),
         Err(e) => internal("get_image task", e.to_string()),
+    }
+}
+
+/// `GET /api/library/tags`: the caller's distinct image tags, sorted.
+pub async fn library_tags(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
+    let db = state.db.clone();
+    let user_id = user.user_id.clone();
+    match tokio::task::spawn_blocking(move || get_unique_tags_core(&db, &user_id)).await {
+        Ok(Ok(tags)) => Json(tags).into_response(),
+        Ok(Err(e)) => internal("library_tags", e),
+        Err(e) => internal("library_tags task", e.to_string()),
+    }
+}
+
+/// `GET /api/library/cameras`: the caller's distinct camera names, sorted.
+pub async fn library_cameras(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
+    let db = state.db.clone();
+    let user_id = user.user_id.clone();
+    match tokio::task::spawn_blocking(move || get_unique_cameras_core(&db, &user_id)).await {
+        Ok(Ok(cameras)) => Json(cameras).into_response(),
+        Ok(Err(e)) => internal("library_cameras", e),
+        Err(e) => internal("library_cameras task", e.to_string()),
+    }
+}
+
+/// `GET /api/library/stats`: `{totalImages, stackedImages}`, the desktop
+/// `get_image_stats` shape.
+pub async fn library_stats(State(state): State<Arc<DaemonState>>, user: AuthedUser) -> Response {
+    let db = state.db.clone();
+    let user_id = user.user_id.clone();
+    match tokio::task::spawn_blocking(move || get_image_stats_core(&db, &user_id)).await {
+        Ok(Ok(stats)) => Json(stats).into_response(),
+        Ok(Err(e)) => internal("library_stats", e),
+        Err(e) => internal("library_stats task", e.to_string()),
     }
 }
 
@@ -830,6 +868,61 @@ mod tests {
         let (status, _, body) = get(&router, &bob, "/api/images", &[]).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["total"], 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn library_filters_and_stats_isolate_users() {
+        let (state, _tmp, alice, bob, _img) = seeded().await;
+        let tagged = |user: &str, name: &str, tags: &str, camera: &str| {
+            let input = CreateImageInput {
+                collection_id: None,
+                filename: name.to_string(),
+                url: None,
+                summary: None,
+                description: None,
+                content_type: None,
+                tags: Some(tags.to_string()),
+                visibility: None,
+                location: None,
+                annotations: None,
+                metadata: Some(serde_json::json!({ "INSTRUME": camera }).to_string()),
+                thumbnail: None,
+            };
+            create_image_core(&state.db, user, input).unwrap();
+        };
+        tagged("alice", "a1.fit", "nebula, ha", "ZWO ASI2600MM");
+        tagged("alice", "a2.fit", "ha,galaxy", "ZWO ASI2600MM");
+        tagged("bob", "b1.fit", "bob-secret", "Bob Cam");
+        let router = crate::daemon::router(state.clone());
+
+        let (status, _, body) = get(&router, &alice, "/api/library/tags", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body), serde_json::json!(["galaxy", "ha", "nebula"]));
+
+        let (status, _, body) = get(&router, &alice, "/api/library/cameras", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body), serde_json::json!(["ZWO ASI2600MM"]));
+
+        let (_, _, body) = get(&router, &bob, "/api/library/tags", &[]).await;
+        assert_eq!(json(&body), serde_json::json!(["bob-secret"]));
+        let (_, _, body) = get(&router, &bob, "/api/library/cameras", &[]).await;
+        assert_eq!(json(&body), serde_json::json!(["Bob Cam"]));
+
+        // seeded() gave alice one image already: 3 total.
+        let (status, _, body) = get(&router, &alice, "/api/library/stats", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let stats = json(&body);
+        assert_eq!(stats["totalImages"], 3);
+        assert!(stats.get("stackedImages").is_some());
+        let (_, _, body) = get(&router, &bob, "/api/library/stats", &[]).await;
+        assert_eq!(json(&body)["totalImages"], 1);
+
+        let req = axum::http::Request::builder()
+            .uri("/api/library/tags")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test(flavor = "multi_thread")]

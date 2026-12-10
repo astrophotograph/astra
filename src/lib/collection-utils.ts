@@ -96,7 +96,7 @@ export function getImageCamera(image: { metadata: string | null }): string | nul
   if (!image.metadata) return null;
   try {
     const meta = JSON.parse(image.metadata);
-    return parseFitsVal(meta.INSTRUME || meta.instrume);
+    return parseFitsVal(meta.INSTRUME || meta.instrume) ?? parseFitsVal(meta.instrument);
   } catch { return null; }
 }
 
