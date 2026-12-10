@@ -93,7 +93,8 @@ cli *ARGS:
 test-cli:
     cd cli && cargo test
 
-# astra.gallery. Rebuilds the release daemon + web bundle
+# astra.gallery. Rebuilds the daemon (`daemon` profile: thin LTO, links only
+# libc/libm/libgcc_s; checked with ldd) + web bundle
 # and deploy them plus lexicons/ (as /var/lib/astra/data/lexicons, for signed
 # publishing) into the `astra` Incus VM. Build happens here (glibc-compatible
 # Debian 13 on both ends); the VM never needs a toolchain. Takes a
@@ -101,10 +102,11 @@ test-cli:
 # builds succeed and before anything on the VM changes.
 # PRODUCTION: build daemon + web bundle and deploy to the astra VM
 deploy:
-    cd src-tauri && cargo build --release --bin astra_daemon
+    cd src-tauri && cargo build --profile daemon --bin astra_daemon
+    @if ldd src-tauri/target/daemon/astra_daemon | grep -E 'gtk|webkit|gst|python'; then echo "astra_daemon links desktop/Python libraries; refusing to deploy" >&2; exit 1; fi
     pnpm build:web
     just backup-prod predeploy
-    incus file push src-tauri/target/release/astra_daemon astra/opt/astra/bin/astra_daemon.new --mode 0755
+    incus file push src-tauri/target/daemon/astra_daemon astra/opt/astra/bin/astra_daemon.new --mode 0755
     incus exec astra -- mv /opt/astra/bin/astra_daemon.new /opt/astra/bin/astra_daemon
     incus exec astra -- rm -rf /var/lib/astra/data/dist-web
     incus file push -r --quiet dist-web astra/var/lib/astra/data/

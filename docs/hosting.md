@@ -31,13 +31,15 @@ dedicated VM with egress filtering so a compromise can't move laterally.
 
 ## Daemon requirements
 
-- The daemon binary is built from the same crate as the desktop app and
-  links the desktop GTK/WebKit stack plus `libpython3.13` (the Python
-  bridge is used for plate solving and processing). Build on a glibc host
-  with the same Python minor version and install the runtime on the VM:
-  `apt install --no-install-recommends libwebkit2gtk-4.1-0 libgtk-3-0
-  libpython3.13` (done on the astra VM 2026-10-30). Splitting the daemon
-  into its own crate so it links only libc is tracked in Forge.
+- The daemon binary is built from the same crate as the desktop app, but
+  with the `daemon` Cargo profile (thin LTO) and `--as-needed` linking
+  (set for the `astra_daemon` bin in `build.rs`). That drops the desktop
+  GTK/WebKit stack and libpython, which the daemon never calls, so `ldd`
+  shows only libc, libm and libgcc_s; `just deploy` refuses a binary that
+  links any of them. Build on a glibc host no newer than the VM's
+  (both Debian 13 here). The server needs no GTK, WebKit or Python
+  runtime. Building still needs a Python interpreter for PyO3's build
+  script (`PYO3_PYTHON`).
 - `ASTRA_DATA_DIR` must be writable by the `astra` user; the web bundle
   is served from `$ASTRA_DATA_DIR/web` and must exist **at startup** for
   the `/` and `/app` routes to mount.

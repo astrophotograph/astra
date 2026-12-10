@@ -127,3 +127,12 @@ opt-level = 2
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 fuse = ["hoardfs-fuse"]
+
+# Release build of astra_daemon for the server. Thin LTO drops the desktop
+# code paths (`run()`, tauri::generate_context!) that the daemon never calls,
+# and build.rs links the daemon with --as-needed, so the GTK/WebKit/gstreamer
+# stack and libpython fall out of its DT_NEEDED list: `ldd` shows only libc,
+# libm and libgcc_s. `just deploy` builds with this profile and checks that.
+[profile.daemon]
+inherits = "release"
+lto = "thin"
