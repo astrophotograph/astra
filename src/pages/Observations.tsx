@@ -41,7 +41,7 @@ import { useImages } from "@/hooks/use-images";
 import SkyMapSheet from "@/components/SkyMapSheet";
 import { useSkyMapImages } from "@/hooks/use-sky-map-images";
 import type { Collection, BulkScanPreview, Image } from "@/lib/tauri/commands";
-import { parseTags, scanApi } from "@/lib/tauri/commands";
+import { isTauri, parseTags, scanApi } from "@/lib/tauri/commands";
 
 /**
  * Format seconds as human-readable duration
@@ -485,7 +485,8 @@ export default function ObservationsPage() {
               {showArchived ? "Show Active" : `Archived (${archivedCount})`}
             </Button>
           )}
-          {/* Bulk Scan Dialog */}
+          {/* Bulk Scan Dialog: reads the local filesystem, desktop only */}
+          {isTauri() && (
           <Dialog
             open={isScanDialogOpen}
             onOpenChange={(open) => {
@@ -697,6 +698,7 @@ export default function ObservationsPage() {
               </DialogFooter>
             </DialogContent>
           </Dialog>
+          )}
 
           {/* New Collection Dialog */}
           <Dialog open={isDialogOpen} onOpenChange={setIsDialogOpen}>
@@ -891,7 +893,9 @@ export default function ObservationsPage() {
           <FolderOpen className="w-12 h-12 mx-auto mb-4 text-slate-500" />
           <p className="text-slate-400 mb-2">No observation logs yet</p>
           <p className="text-sm text-slate-500">
-            Create a new observation or scan a directory to import images.
+            {isTauri()
+              ? "Create a new observation or scan a directory to import images."
+              : "Create a new observation, or push images from the Astra desktop app."}
           </p>
         </div>
       ) : (
