@@ -314,7 +314,7 @@ export const UserSchema = z.object({
   bio: z.string().optional(),
   description: z.string().optional(),
   email: z.string().optional(),
-  metadata_: z.record(z.any()).default({}),
+  metadata_: z.record(z.string(), z.any()).default({}),
 }).transform(values => ({
   ...values,
   // Trick to add computed properties
@@ -365,7 +365,7 @@ export const CollectionSchema = z.object({
   favorite: z.boolean().default(false),
   tags: z.string().nullish(),
   visibility: z.string().default('private'),
-  metadata_: z.record(z.any()).default({}),
+  metadata_: z.record(z.string(), z.any()).default({}),
   created_at: z.date().default(utcNow),
   updated_at: z.date().nullable(),
   // Computed after the fact
@@ -417,8 +417,8 @@ export const ImageSchema = z.object({
   tags: z.string().nullable(),
   visibility: z.string().default('private'),
   location: z.string().nullable(),
-  annotations: z.record(z.any()).array().default([]), // ??
-  metadata_: z.record(z.any()).default({}),
+  annotations: z.record(z.string(), z.any()).array().default([]), // ??
+  metadata_: z.record(z.string(), z.any()).default({}),
   created_at: z.date().default(() => new Date()),
   updated_at: z.date().nullable(),
   // Computed fields
@@ -466,7 +466,7 @@ export const AstroObjectSchema = z.object({
   seq: z.number().nullable(), // If there's a natural ordering for the object
   aliases: z.string().nullable(),
   notes: z.string().nullable().default(null), // New field for markdown notes
-  metadata_: z.record(z.any()).default({}),
+  metadata_: z.record(z.string(), z.any()).default({}),
 })
 
 export type AstroObject = z.infer<typeof AstroObjectSchema>;

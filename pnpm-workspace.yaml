@@ -2,3 +2,6 @@ allowBuilds:
   esbuild: true
   sharp: true
   workerd: true
+overrides:
+  # @tailwindcss/typography 0.5.20 pins 6.0.10 (GHSA-rj75-hqrm-r3gf, fixed in 6.1.5).
+  "@tailwindcss/typography>postcss-selector-parser": ^6.1.5

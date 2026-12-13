@@ -1,0 +1,4 @@
+overrides:
+  # Reached only through @preact/preset-vite's prerender plugin (unused here);
+  # css-select 5 pins css-what 6 (GHSA for raw CSS delimiters, fixed in 8.1.0).
+  "css-select>css-what": ^8.1.0
