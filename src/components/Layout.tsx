@@ -21,6 +21,7 @@ const NAV_LINKS: Array<{ to: string; label: string; also?: string[] }> = [
   { to: "/targets", label: "Targets" },
   { to: "/todo", label: "Todo" },
   { to: "/plan", label: "Planning" },
+  { to: "/widgets", label: "Widgets" },
   { to: "/settings", label: "Settings" },
 ];
 

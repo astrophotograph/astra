@@ -1,0 +1,152 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <style>
+      :root { color-scheme: light dark; }
+      body {
+        margin: 0;
+        padding: 10px 12px;
+        font: var(--font-text-sm-size, 13px) var(--font-sans, system-ui, sans-serif);
+        color: var(--color-text-primary, light-dark(#1f1d24, #ecebf0));
+        background: var(--color-background-primary, light-dark(#fff, #1b1a1f));
+      }
+      #astra-error { margin-top: 6px; color: var(--color-text-danger, #b42318); }
+      #astra-error:empty { display: none; }
+    </style>
+  </head>
+  <body>
+    <script>
+      // What Astra puts around a widget written as a fragment: the MCP Apps
+      // conversation (SEP-1865), done once here so a widget is only its own
+      // markup, style and drawing. The fragment's scripts see `astra`.
+      // From Nous's widget_shell.html; see src/vendor/mcp-apps/README.md.
+      const astra = (() => {
+        let nextId = 1;
+        const waiting = new Map();
+        const post = (m) => window.parent.postMessage({ jsonrpc: "2.0", ...m }, "*");
+        const request = (method, params) =>
+          new Promise((resolve, reject) => {
+            const id = nextId++;
+            waiting.set(id, { resolve, reject });
+            post({ id, method, params });
+          });
+        const notify = (method, params) => post({ method, params });
+
+        // A tool result's text, parsed; an error result is thrown.
+        function read(result) {
+          const text = ((result && result.content) || [])
+            .filter((p) => p && p.type === "text").map((p) => p.text).join("");
+          if (result && result.isError) throw new Error(text || "The tool failed.");
+          return JSON.parse(text);
+        }
+
+        let onData = null;
+        let latest; // the last result, for a handler that registers late
+        function fail(error) {
+          let line = document.getElementById("astra-error");
+          if (!line) {
+            line = document.createElement("div");
+            line.id = "astra-error";
+            line.setAttribute("role", "alert");
+            document.body.appendChild(line);
+          }
+          line.textContent = error ? String((error && error.message) || error) : "";
+        }
+        // `fresh`: a result that just arrived, not one a late handler missed.
+        async function deliver(fresh) {
+          if (latest === undefined) return;
+          let data;
+          try {
+            data = read(latest);
+          } catch (error) {
+            return fail(error); // the tool failed: the host has logged it
+          }
+          // The same data as an event, for whatever listens without a
+          // handler: document.addEventListener("astra:data", (e) => e.detail).
+          if (fresh) document.dispatchEvent(new CustomEvent("astra:data", { detail: data }));
+          if (!onData) return fail(null);
+          try {
+            fail(null);
+            await onData(data);
+          } catch (error) {
+            fail(error);
+            // Caught here, so the host's error reporter never sees it: say
+            // it to the log, with its line, for whoever wrote the widget.
+            const at = /srcdoc:(\d+):\d+/.exec((error && error.stack) || "");
+            const text = String((error && error.message) || error) + (at ? " (line " + at[1] + ")" : "");
+            notify("notifications/message", {
+              level: "error", logger: "nous-host", data: { kind: "error", text },
+            });
+          }
+        }
+
+        const api = {
+          version: 1,
+          // Light or dark and the rest of what the host said of itself.
+          context: {},
+          // astra.onData((data) => ...): given the result of the widget's tool
+          // call, at the start and again whenever the data behind it changed.
+          onData(handler) { onData = handler; deliver(); },
+          // astra.call("list_images", {target: "M 31"}) -> its result.
+          call: async (name, args) =>
+            read(await request("tools/call", { name, arguments: args || {} })),
+          // On a click: astra.openImage(id).catch(astra.fail), and likewise
+          // a collection by id or the images of a target by name.
+          openImage: (id) => request("ui/open-link", { url: "astra:image/" + encodeURIComponent(id) }),
+          openCollection: (id) => request("ui/open-link", { url: "astra:collection/" + encodeURIComponent(id) }),
+          openTarget: (name) => request("ui/open-link", { url: "astra:target/" + encodeURIComponent(name) }),
+          // Show a problem under the widget; astra.fail(null) clears it.
+          fail,
+        };
+
+        function applyContext(context) {
+          if (!context) return;
+          api.context = context;
+          const root = document.documentElement;
+          if (context.theme) root.style.colorScheme = context.theme;
+          const vars = (context.styles && context.styles.variables) || {};
+          for (const [k, v] of Object.entries(vars)) if (k.startsWith("--")) root.style.setProperty(k, v);
+        }
+        const notifications = {
+          "ui/notifications/tool-result": (result) => { latest = result || {}; deliver(true); },
+          "ui/notifications/host-context-changed": applyContext,
+        };
+        window.addEventListener("message", (event) => {
+          if (event.source !== window.parent) return;
+          const m = event.data;
+          if (!m || m.jsonrpc !== "2.0") return;
+          if (m.method === undefined) {
+            const pending = waiting.get(m.id);
+            waiting.delete(m.id);
+            if (pending) m.error ? pending.reject(new Error(m.error.message)) : pending.resolve(m.result);
+          } else if (m.id !== undefined) post({ id: m.id, result: {} }); // ping, teardown
+          else if (notifications[m.method]) notifications[m.method](m.params);
+        });
+
+        // Run after the fragment, so its handler is there for the first result.
+        api.start = async () => {
+          api.start = () => {};
+          const host = await request("ui/initialize", {
+            appInfo: { name: "widget", version: "1" },
+            appCapabilities: {},
+            protocolVersion: "2026-01-26",
+          });
+          applyContext(host && host.hostContext);
+          notify("ui/notifications/initialized", {});
+          new ResizeObserver(() =>
+            notify("ui/notifications/size-changed", {
+              height: Math.ceil(document.body.getBoundingClientRect().height),
+            })
+          ).observe(document.body);
+        };
+        return api;
+      })();
+      // Also a property of the window, for scripts that look names up there.
+      window.astra = astra;
+    </script>
+<!--astra:fragment-->
+    <script>astra.start();</script>
+  </body>
+</html>

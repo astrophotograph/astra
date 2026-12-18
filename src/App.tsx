@@ -16,6 +16,7 @@ import ImageViewer from "./pages/ImageViewer";
 import Images from "./pages/Images";
 import Slideshow from "./pages/Slideshow";
 import Admin from "./pages/Admin";
+import Widgets from "./pages/Widgets";
 
 function App() {
   // Auto-start auto-import if it was enabled in settings
@@ -58,6 +59,7 @@ function App() {
               <Route path="/observations" element={<Observations />} />
               <Route path="/images" element={<Images />} />
               <Route path="/targets" element={<Targets />} />
+              <Route path="/widgets" element={<Widgets />} />
               <Route path="/settings" element={<Admin />} />
               <Route path="/i/:id" element={<ImageViewer />} />
               <Route path="/collections/:id" element={<CollectionDetail />} />
