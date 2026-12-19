@@ -50,6 +50,9 @@ export interface StretchApply {
   greenRemoval?: number;
   saturation?: number;
   view?: View;
+  /** The editor's gradient switch; absent means on. The payload the editor
+   *  drew was built with the same switch. */
+  gradient?: boolean;
 }
 
 /** The smallest distance kept between a channel's black and white points. */

@@ -125,6 +125,7 @@ describe("stretchStart", () => {
         sigma: 2.5,
         greenRemoval: 0.3,
         saturation: 1.4,
+        gradient: true,
       },
       complete: true,
       processedAt: "2026-12-18T20:00:00Z",
@@ -139,6 +140,7 @@ describe("stretchStart", () => {
       sigma: 2.5,
       greenRemoval: 0,
       saturation: 1,
+      gradient: true,
     });
     expect(stretchStart(stored(r))?.complete).toBe(true);
   });
@@ -171,6 +173,27 @@ describe("stretchStart", () => {
 
     const noGradient = { ...liveStretch, steps: liveStretch.steps.slice(1) };
     expect(stretchStart(stored(noGradient))?.complete).toBe(false);
+    expect(stretchStart(stored(noGradient))?.values.gradient).toBe(false);
+
+    // The editor's gradient switch, off: the step is kept, switched off.
+    // That is something the editor shows, so the start is still complete
+    const gradientOff = {
+      ...liveStretch,
+      steps: [
+        { ...liveStretch.steps[0], enabled: false },
+        ...liveStretch.steps.slice(1),
+      ],
+    };
+    expect(stretchStart(stored(gradientOff))?.values.gradient).toBe(false);
+    expect(stretchStart(stored(gradientOff))?.complete).toBe(true);
+    // Any other step switched off is not
+    const stretchOff = {
+      ...liveStretch,
+      steps: liveStretch.steps.map((step, i) =>
+        i === 2 ? { ...step, enabled: false } : step,
+      ),
+    };
+    expect(stretchStart(stored(stretchOff))?.complete).toBe(false);
 
     const noisiest = {
       ...liveStretch,
@@ -238,6 +261,7 @@ describe("stretchStart", () => {
       greenRemoval: 0.3,
       saturation: 1.4,
       view,
+      gradient: true,
     });
     expect(start?.complete).toBe(true);
 
@@ -278,7 +302,13 @@ describe("stretchStart", () => {
       },
     });
     expect(stretchStart(legacy)).toEqual({
-      values: { bgPercent: 0.25, sigma: 2, greenRemoval: 0, saturation: 2 },
+      values: {
+        bgPercent: 0.25,
+        sigma: 2,
+        greenRemoval: 0,
+        saturation: 2,
+        gradient: true,
+      },
       complete: true,
       processedAt: "2026-11-01T00:00:00Z",
     });

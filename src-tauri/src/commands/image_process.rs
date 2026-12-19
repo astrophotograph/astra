@@ -450,7 +450,11 @@ pub async fn regenerate_preview(
     // The live stretch editor's view (stretchinator's document), sent when
     // it holds curves or a stretch per channel; see `processing::view_recipe`
     view: Option<serde_json::Value>,
+    // The editor's gradient switch; on when absent. Must match what
+    // `get_stretch_data` was asked for
+    background_removal: Option<bool>,
 ) -> Result<RegenerateResult, String> {
+    let gradient = background_removal.unwrap_or(true);
     let view = view
         .map(serde_json::from_value::<processinator::View>)
         .transpose()
@@ -501,14 +505,20 @@ pub async fn regenerate_preview(
                 sigma: sigma.unwrap_or(3.0),
                 green_removal: green_removal.unwrap_or(defaults.green_removal),
                 saturation: saturation.unwrap_or(defaults.saturation),
+                gradient_removal: gradient,
                 ..defaults
             };
             let result = match view {
                 Some(view) => crate::stretch::generate_preview_from_recipe(
                     std::path::Path::new(&fits),
                     std::path::Path::new(&out),
-                    &crate::processing::view_recipe(params.bg_percent, params.sigma, view)
-                        .map_err(|e| e.to_string())?,
+                    &crate::processing::view_recipe(
+                        params.bg_percent,
+                        params.sigma,
+                        view,
+                        gradient,
+                    )
+                    .map_err(|e| e.to_string())?,
                 )?,
                 None => crate::stretch::generate_preview(
                     std::path::Path::new(&fits),
@@ -569,6 +579,8 @@ pub async fn get_stretch_data(
     state: State<'_, AppState>,
     id: String,
     max_dim: Option<u32>,
+    // The editor's gradient switch; on when absent
+    gradient: Option<bool>,
 ) -> Result<tauri::ipc::Response, String> {
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
     let image = repository::get_image_by_id(&mut conn, &id)
@@ -593,10 +605,14 @@ pub async fn get_stretch_data(
 
     let payload = tokio::task::spawn_blocking(move || {
         // Same pipeline stages as the Apply path (regenerate_preview):
-        // gradient removal + autocrop on, so the preview matches the JPEG
+        // autocrop on and the same gradient switch, so the preview matches
+        // the JPEG
         crate::stretch::display::build_stretch_payload(
             Path::new(&fits_path),
-            &crate::stretch::StretchParams::default(),
+            &crate::stretch::StretchParams {
+                gradient_removal: gradient.unwrap_or(true),
+                ..Default::default()
+            },
             max_dim.unwrap_or(4096).clamp(512, 8192),
         )
     })

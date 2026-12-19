@@ -168,6 +168,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   let metadata = {};
   const posted = [];
+  const payloadQueries = [];
   await context.route("**/*", (route) => {
     const url = new URL(route.request().url());
     if (url.hostname !== "127.0.0.1") return route.abort();
@@ -177,6 +178,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
     if (p === "/healthz") return send({ version: "test" });
     if (p === "/api/images/img-1") return send(image(metadata));
     if (p === "/api/images/img-1/stretch-data") {
+      payloadQueries.push(url.search);
       return route.fulfill({ status: 200, contentType: "application/octet-stream", body: built.bytes });
     }
     if (p === "/api/images/img-1/process") {
@@ -275,6 +277,37 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
     body = await apply();
     check("and Apply sends that view back unchanged", !!body && JSON.stringify(body.view) === JSON.stringify(withCurve), JSON.stringify(body && body.view).slice(0, 200));
   }
+
+  // --- the gradient switch
+  metadata = {};
+  await open();
+  payloadQueries.length = 0;
+  const gradientSwitch = page.getByRole("switch", { name: "Remove background gradient" });
+  check("the gradient switch opens on", (await gradientSwitch.getAttribute("aria-checked")) === "true");
+  await gradientSwitch.click();
+  await page.waitForSelector("canvas");
+  await page.waitForTimeout(400);
+  check("switching it off fetches the payload again, without the gradient step",
+    payloadQueries.length === 1 && payloadQueries[0].includes("gradient=0"), JSON.stringify(payloadQueries));
+  body = await apply();
+  check("and Apply then says backgroundRemoval: false", !!body && body.backgroundRemoval === false, JSON.stringify(body));
+  // Stored that way, it opens that way
+  metadata = { processing: { engine: "processinator-native", processed_at: "2026-12-19T20:00:00Z", recipe: {
+    version: 1, autocrop: true, linkedNormalization: false,
+    steps: [
+      { op: "gradient", order: 2, sigma: 2.5, enabled: false },
+      { op: "stretch", algorithm: { method: "mtf", bgPercent: 0.15, sigma: 3, linked: true }, shadowRule: "quietest" },
+    ],
+  } } };
+  payloadQueries.length = 0;
+  await open();
+  check("a run stored with the gradient step off opens with the switch off and asks for that payload",
+    // (the dev server's StrictMode mounts twice, so the payload is fetched twice)
+    (await gradientSwitch.getAttribute("aria-checked")) === "false" && payloadQueries.length >= 1 && payloadQueries.every((q) => q.includes("gradient=0")),
+    JSON.stringify(payloadQueries));
+  const reopenedText = await page.locator("body").innerText();
+  check("and the editor says it shows that run in full", !reopenedText.includes("doesn't show"));
+  await shot("5-gradient-off");
 
   check("no page errors at the end", pageErrors.length === 0, pageErrors.join(" | "));
   await browser.close();

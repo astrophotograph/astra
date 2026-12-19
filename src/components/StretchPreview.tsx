@@ -28,6 +28,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { imageApi } from "@/lib/tauri/commands";
 import {
   applyRequest,
@@ -62,6 +63,8 @@ interface StretchPreviewProps {
     saturation: number;
     complete: boolean;
     view?: unknown;
+    /** Whether that run removed the background gradient; absent means yes. */
+    gradient?: boolean;
   };
   /** What "Use defaults" goes back to when the editor opened on `lastUsed`. */
   defaults?: { bgPercent: number; sigma: number };
@@ -100,6 +103,15 @@ export function StretchPreview({
   const [selected, setSelected] = useState<Selected>("master");
   // Whether the editor still shows the last run (until "Use defaults")
   const [fromLast, setFromLast] = useState(!!lastUsed);
+  // Background gradient removal. It happens before the stretch, in the
+  // payload's own pixels, so changing it fetches another payload
+  const [gradient, setGradient] = useState(lastUsed?.gradient ?? true);
+  // The editor as it stands, for carrying over a payload change
+  // The image whose payload the editor has shown: a later fetch for the
+  // same image is the gradient switch, not a fresh start
+  const loadedRef = useRef<string | null>(null);
+  const stateRef = useRef<LiveState | null>(null);
+  stateRef.current = state ?? stateRef.current;
 
   // Read once, when the payload arrives; later changes of these props must
   // not refetch or reset the editor
@@ -124,23 +136,40 @@ export function StretchPreview({
     setPayload(null);
     setState(null);
     imageApi
-      .getStretchData(imageId)
+      .getStretchData(imageId, undefined, gradient)
       .then((buf) => {
         if (cancelled) return;
         const parsed = parseDisplayPayload(buf);
         const start = startRef.current;
-        // The colour sliders open on the last run when there was one, and
-        // on the header's pipeline defaults otherwise
-        const colour = start.lastUsed ?? parsed;
-        setState(
-          startState(solverFor(parsed), {
-            bgPercent: start.initialBgPercent,
-            sigma: start.initialSigma,
-            greenRemoval: colour.greenRemoval,
-            saturation: colour.saturation,
-            view: start.lastUsed?.view,
-          }),
-        );
+        const current = stateRef.current;
+        if (current && loadedRef.current === imageId) {
+          // The gradient switch changed: same sliders and curves over the
+          // new pixels. A linked stretch is solved again, because the
+          // channels' statistics moved
+          setState(
+            startState(solverFor(parsed), {
+              bgPercent: current.bgPercent,
+              sigma: current.sigma,
+              greenRemoval: current.view.greenRemoval,
+              saturation: current.view.saturation,
+              view: current.view,
+            }),
+          );
+        } else {
+          // The colour sliders open on the last run when there was one, and
+          // on the header's pipeline defaults otherwise
+          const colour = start.lastUsed ?? parsed;
+          setState(
+            startState(solverFor(parsed), {
+              bgPercent: start.initialBgPercent,
+              sigma: start.initialSigma,
+              greenRemoval: colour.greenRemoval,
+              saturation: colour.saturation,
+              view: start.lastUsed?.view,
+            }),
+          );
+        }
+        loadedRef.current = imageId;
         setPayload(parsed);
       })
       .catch((err) => {
@@ -149,7 +178,7 @@ export function StretchPreview({
     return () => {
       cancelled = true;
     };
-  }, [imageId]);
+  }, [imageId, gradient]);
 
   const channel =
     selected === "master"
@@ -182,6 +211,7 @@ export function StretchPreview({
     );
     setSelected("master");
     setFromLast(false);
+    setGradient(true);
   };
 
   const view = state?.view;
@@ -455,6 +485,20 @@ export function StretchPreview({
             </>
           )}
 
+          <Row label="Remove gradient">
+            <Switch
+              checked={gradient}
+              onCheckedChange={setGradient}
+              disabled={disabled}
+              aria-label="Remove background gradient"
+            />
+            <span className="text-xs text-muted-foreground">
+              {gradient
+                ? "Background gradient is subtracted before the stretch."
+                : "Off: the picture keeps its background gradient."}
+            </span>
+          </Row>
+
           <div className="flex items-center gap-2 ml-auto mt-auto">
             <Button
               variant="ghost"
@@ -467,7 +511,9 @@ export function StretchPreview({
             </Button>
             <Button
               size="sm"
-              onClick={() => state && onApply(applyRequest(state, isColor))}
+              onClick={() =>
+                state && onApply({ ...applyRequest(state, isColor), gradient })
+              }
               disabled={disabled}
             >
               {isApplying ? (

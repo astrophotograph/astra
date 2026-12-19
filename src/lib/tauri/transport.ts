@@ -355,7 +355,13 @@ const WEB_ROUTES = {
 
   // ---- live stretch (WebGL preview fed by the daemon) --------------------
   get_stretch_data: (a: Args) => {
-    const q = a.maxDim ? `?maxDim=${encodeURIComponent(String(a.maxDim))}` : "";
+    // gradient=0 is another payload (and another ETag): the steps before
+    // the stretch without gradient removal
+    const params = [
+      a.maxDim ? `maxDim=${encodeURIComponent(String(a.maxDim))}` : "",
+      a.gradient === false ? "gradient=0" : "",
+    ].filter(Boolean);
+    const q = params.length ? `?${params.join("&")}` : "";
     return bytes(`/api/images/${a.id}/stretch-data${q}`);
   },
   regenerate_preview: async (a: Args) => {
@@ -371,6 +377,8 @@ const WEB_ROUTES = {
       // Curves or a stretch per channel: the daemon then runs the usual
       // steps before the stretch and this view after them
       view: a.view,
+      // The editor's gradient switch; left out when on, the default
+      backgroundRemoval: a.backgroundRemoval === false ? false : undefined,
     });
     // Desktop returns local output paths; the web equivalents are the
     // image's own freshly re-variant-ed endpoints

@@ -198,6 +198,10 @@ export interface StretchStart {
   saturation: number;
   /** The stretchinator view of a `view` step, as stored. */
   view?: z.infer<typeof viewSchema>;
+  /** Whether that run removed the background gradient: the editor's
+   *  gradient switch. A gradient step that is there but switched off is how
+   *  the editor stores "off"; a recipe without the step is off too. */
+  gradient: boolean;
 }
 
 /** The processing dialog's form. */
@@ -284,6 +288,10 @@ export function stretchStart(
   const recipe = parseRecipe(processing.recipe);
   if (recipe) {
     const on = recipe.steps.filter((s) => s.enabled);
+    const gradient = on.some((s) => s.op === "gradient");
+    // The editor stores "no gradient removal" as the gradient step switched
+    // off, and can show that; any other switched-off step it cannot
+    const shown = recipe.steps.filter((s) => s.enabled || s.op !== "gradient");
     const viewStep = on.find((s) => s.op === "view");
     if (viewStep?.op === "view") {
       const v = viewStep.view;
@@ -294,9 +302,10 @@ export function stretchStart(
           greenRemoval: v.greenRemoval,
           saturation: v.saturation,
           view: v,
+          gradient,
         },
         complete:
-          onlyOps(recipe.steps, ["gradient", "view"]) &&
+          onlyOps(shown, ["gradient", "view"]) &&
           recipe.steps.some((s) => s.op === "gradient") &&
           viewStep.shadowRule === "quietest" &&
           recipe.autocrop &&
@@ -317,14 +326,10 @@ export function stretchStart(
         // No step means the step's no-op value, which is what the slider shows
         greenRemoval: green?.op === "greenRemoval" ? green.amount : 0,
         saturation: sat?.op === "saturation" ? sat.amount : 1,
+        gradient,
       },
       complete:
-        onlyOps(recipe.steps, [
-          "gradient",
-          "stretch",
-          "greenRemoval",
-          "saturation",
-        ]) &&
+        onlyOps(shown, ["gradient", "stretch", "greenRemoval", "saturation"]) &&
         recipe.steps.some((s) => s.op === "gradient") &&
         tone.shadowRule === "quietest" &&
         recipe.autocrop &&
@@ -345,6 +350,8 @@ export function stretchStart(
       sigma,
       greenRemoval: num(p.greenRemoval) ?? 0.5,
       saturation: num(p.saturation) ?? 1.25,
+      // That path always removed the gradient
+      gradient: true,
     },
     complete: true,
     processedAt,

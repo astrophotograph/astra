@@ -129,6 +129,9 @@ struct MtfApply {
     sigma: f64,
     green_removal: Option<f64>,
     saturation: Option<f64>,
+    /// The editor's gradient switch: the body's `backgroundRemoval`, on
+    /// when absent (what this path always did)
+    gradient: bool,
 }
 
 impl ProcessBody {
@@ -219,6 +222,7 @@ pub async fn process_image(
         sigma: body.sigma.unwrap_or(3.0),
         green_removal: body.green_removal,
         saturation: body.saturation,
+        gradient: body.background_removal.unwrap_or(true),
     });
     // A recipe, when sent, is the whole instruction. Check it before taking
     // the processing slot or touching storage
@@ -246,7 +250,8 @@ pub async fn process_image(
             let made = serde_json::from_value::<processinator::View>(value)
                 .map_err(|e| format!("view: {e}"))
                 .and_then(|view| {
-                    processing::view_recipe(m.bg_percent, m.sigma, view).map_err(|e| e.message)
+                    processing::view_recipe(m.bg_percent, m.sigma, view, m.gradient)
+                        .map_err(|e| e.message)
                 });
             match made {
                 Ok(recipe) => Some(recipe),
@@ -346,6 +351,7 @@ pub async fn process_image(
                 m.sigma,
                 m.green_removal,
                 m.saturation,
+                m.gradient,
             )?,
             (None, None) => {
                 processing::process_fits_bytes(bytes, &params_for_task, object_name.as_deref())?
@@ -484,6 +490,10 @@ pub async fn process_image(
 #[serde(rename_all = "camelCase")]
 pub struct StretchDataQuery {
     max_dim: Option<u32>,
+    /// `gradient=0` (or `false`): build the payload without the gradient
+    /// step, for the editor's gradient switch. Anything else, or absent,
+    /// keeps it. A string, so `0`/`1` work as well as `false`/`true`.
+    gradient: Option<String>,
 }
 
 /// Web default texture cap — half the desktop command's 4096: this payload
@@ -508,6 +518,7 @@ pub async fn stretch_data(
         .max_dim
         .unwrap_or(STRETCH_MAX_DIM_DEFAULT)
         .clamp(STRETCH_MAX_DIM_MIN, STRETCH_MAX_DIM_MAX);
+    let gradient = !matches!(q.gradient.as_deref(), Some("0") | Some("false"));
 
     // Owner-scoped lookup, same as /process: someone else's image id is
     // indistinguishable from a missing one
@@ -534,15 +545,17 @@ pub async fn stretch_data(
 
     // The payload is a pure function of the FITS blob, the fixed prepare
     // config, the payload version (a browser must never parse a cached
-    // body of one version as another), and max_dim — deliberately NOT keyed on the row's updated_at,
+    // body of one version as another), max_dim and the gradient switch —
+    // deliberately NOT keyed on the row's updated_at,
     // so an Apply (which bumps the row) can't invalidate a cached payload.
     // A conditional hit exits before any HoardFS or pipeline work; paired
     // with `no-cache` the browser revalidates each open and reuses its
     // cached copy on the 304.
     let etag = image.blob_id.as_deref().map(|blob| {
         format!(
-            "\"sd{}-{blob}-{max_dim}\"",
-            crate::stretch::display::PAYLOAD_VERSION
+            "\"sd{}-{blob}-{max_dim}{}\"",
+            crate::stretch::display::PAYLOAD_VERSION,
+            if gradient { "" } else { "-g0" }
         )
     });
     if let Some(etag) = &etag {
@@ -591,12 +604,16 @@ pub async fn stretch_data(
         }
 
         // Same pipeline stages as Apply: StretchParams::default() has
-        // gradient removal + autocrop on; its bg/sigma are irrelevant
+        // gradient removal + autocrop on, and the gradient switch is the
+        // one Apply gets as `backgroundRemoval`; bg/sigma are irrelevant
         // here since the stretch itself happens in the shader
         let payload = processing::with_temp_fits(bytes, |tmp| {
             crate::stretch::display::build_stretch_payload(
                 tmp,
-                &crate::stretch::StretchParams::default(),
+                &crate::stretch::StretchParams {
+                    gradient_removal: gradient,
+                    ..Default::default()
+                },
                 max_dim,
             )
         })?;
@@ -1139,6 +1156,76 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
         assert_eq!(headers.get(header::ETAG).unwrap().to_str().unwrap(), etag);
+    }
+
+    /// The editor's gradient switch: `gradient=0` is another payload under
+    /// another ETag, and Apply with `backgroundRemoval: false` runs, stores
+    /// and returns a recipe whose gradient step is switched off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_gradient_switch_reaches_payload_and_apply() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let uri = format!("/api/images/{}/stretch-data", img.id);
+        let etag_of = |headers: &HeaderMap| {
+            headers
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (_, with_headers, with) = request(&router, "GET", &alice, &uri, None).await;
+        let (status, without_headers, without) =
+            request(&router, "GET", &alice, &format!("{uri}?gradient=0"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(etag_of(&with_headers), etag_of(&without_headers));
+        assert!(etag_of(&without_headers).ends_with("-g0\""));
+        assert_ne!(with, without, "the gradient step changes the pixels");
+        // `false` is the same switch; anything else leaves the step on
+        let (_, h, _) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("{uri}?gradient=false"),
+            None,
+        )
+        .await;
+        assert_eq!(etag_of(&h), etag_of(&without_headers));
+        let (_, h, _) = request(&router, "GET", &alice, &format!("{uri}?gradient=1"), None).await;
+        assert_eq!(etag_of(&h), etag_of(&with_headers));
+
+        let process_uri = format!("/api/images/{}/process", img.id);
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({ "stretchMethod": "mtf", "bgPercent": 0.25, "sigma": 2.0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(json(&body)["recipe"]["steps"][0].get("enabled").is_none());
+        let (_, _, on) = request(&router, "GET", &alice, &preview_uri, None).await;
+
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({
+                "stretchMethod": "mtf", "bgPercent": 0.25, "sigma": 2.0,
+                "backgroundRemoval": false,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let recipe = json(&body)["recipe"].clone();
+        assert_eq!(recipe["steps"][0]["op"], "gradient");
+        assert_eq!(recipe["steps"][0]["enabled"], false);
+        let (_, _, off) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(on, off);
     }
 
     #[tokio::test(flavor = "multi_thread")]

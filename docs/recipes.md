@@ -154,9 +154,19 @@ changes.
   stretches (as a `view` step); a `curve` step, a reordered or disabled
   step, `denoise` after a view and the like can be run through the route
   but not made in the UI.
-- The live stretch's steps before the stretch are fixed (gradient removal
-  on). There is no gradient toggle, no contrast and no arcsinh or log
-  stretch in the live editor.
+- The live stretch has one switch over the steps before the stretch:
+  "Remove gradient" (since 2026-12-19). Off, the `gradient` step stays in
+  the recipe with `"enabled": false`, and the editor opens that way again.
+  The preview's payload is the output of those steps, so the switch fetches
+  another payload (`stretch-data?gradient=0`, its own ETag; desktop:
+  `get_stretch_data { gradient: false }`), and Apply carries the same
+  switch as `backgroundRemoval: false`. Both go through
+  `processing::stretch_recipe` / `view_recipe` and
+  `stretch::display::build_stretch_payload` with one boolean, which is what
+  keeps preview and Apply from disagreeing. An earlier revision of this
+  list said there was no gradient toggle.
+- There is still no contrast and no arcsinh or log stretch in the live
+  editor.
 - The per-target defaults table (`processing::target_defaults`) is still
   code, not built-in recipes.
 - The live preview does not run a recipe; it draws the view (stretch,

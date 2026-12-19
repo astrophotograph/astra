@@ -306,11 +306,18 @@ pub fn process_fits_bytes(
 /// what the WebGL preview showed. `green_removal`/`saturation` fall back to
 /// the pipeline defaults (the same values the payload header seeds the
 /// sliders with).
+///
+/// `gradient` is the editor's "remove background gradient" switch. Off, the
+/// gradient step stays in the recipe, switched off (`"enabled": false`), so
+/// the stored recipe says what the editor showed and opens the same way. It
+/// must be the same switch the preview's payload was built with
+/// (`stretch::display::build_stretch_payload`), or preview and Apply differ.
 pub fn stretch_recipe(
     bg_percent: f64,
     sigma: f64,
     green_removal: Option<f64>,
     saturation: Option<f64>,
+    gradient: bool,
 ) -> Recipe {
     let defaults = crate::stretch::StretchParams::default();
     let stretch = crate::stretch::StretchParams {
@@ -320,10 +327,18 @@ pub fn stretch_recipe(
         saturation: saturation.unwrap_or(defaults.saturation),
         ..defaults
     };
-    Recipe {
+    let mut recipe = Recipe {
         name: Some("Live stretch".to_string()),
         ..Recipe::from_config(&stretch.to_pipeline_config())
+    };
+    if !gradient {
+        for step in &mut recipe.steps {
+            if matches!(step.op, StepOp::Gradient { .. }) {
+                step.enabled = false;
+            }
+        }
     }
+    recipe
 }
 
 /// The recipe for the live stretch editor when it has done more than its
@@ -336,11 +351,16 @@ pub fn stretch_recipe(
 /// (processinator pins the two against shared fixtures). A linked view is
 /// solved again here at full resolution from `bg_percent` and `sigma`, as
 /// the plain live stretch is; a per-channel view carries its own numbers.
-pub fn view_recipe(bg_percent: f64, sigma: f64, mut view: View) -> Result<Recipe, RecipeError> {
+pub fn view_recipe(
+    bg_percent: f64,
+    sigma: f64,
+    mut view: View,
+    gradient: bool,
+) -> Result<Recipe, RecipeError> {
     // The view records that the stretch is linked and where the background
     // goes; the editor's slider is the authority on the second
     view.background = bg_percent;
-    let base = stretch_recipe(bg_percent, sigma, None, None);
+    let base = stretch_recipe(bg_percent, sigma, None, None, gradient);
     let mut steps: Vec<Step> = base
         .steps
         .iter()
@@ -368,8 +388,9 @@ pub fn stretch_fits_bytes(
     sigma: f64,
     green_removal: Option<f64>,
     saturation: Option<f64>,
+    gradient: bool,
 ) -> Result<ProcessedImage, String> {
-    let recipe = stretch_recipe(bg_percent, sigma, green_removal, saturation);
+    let recipe = stretch_recipe(bg_percent, sigma, green_removal, saturation, gradient);
     let mut out = recipe_fits_bytes(fits_bytes, recipe)?;
     // The summary has always carried both numbers for this path, including
     // a 0 green removal or a saturation of 1, which the recipe expresses by
@@ -719,19 +740,21 @@ mod tests {
         assert_eq!(first.preview_jpeg, again.preview_jpeg);
         assert_eq!(first.thumbnail_jpeg, again.thumbnail_jpeg);
 
-        let first = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4)).unwrap();
+        let first =
+            stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4), true).unwrap();
         let stored = serde_json::to_string(&first.recipe).unwrap();
         let again =
             recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
         assert_eq!(first.preview_jpeg, again.preview_jpeg);
         // and a different recipe gives a different picture
-        let other = stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4)).unwrap();
+        let other =
+            stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4), true).unwrap();
         assert_ne!(first.preview_jpeg, other.preview_jpeg);
     }
 
     #[test]
     fn live_stretch_summary_is_what_it_always_was() {
-        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None).unwrap();
+        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None, true).unwrap();
         let lib = PipelineConfig::default();
         let a = &out.applied;
         assert_eq!(a.target_type, "manual");

@@ -335,6 +335,9 @@ export const imageApi = {
      *  channel (stretchinator's document). The run is then the usual steps
      *  before the stretch followed by this view. */
     view?: unknown,
+    /** The live stretch's gradient switch; absent means on. Must be what
+     *  `getStretchData` was asked for, or Apply differs from the preview. */
+    backgroundRemoval?: boolean,
   ) =>
     invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
       id,
@@ -344,6 +347,7 @@ export const imageApi = {
       saturation,
       force,
       view,
+      backgroundRemoval,
     }),
 
   /**
@@ -363,8 +367,8 @@ export const imageApi = {
 
   /** Binary payload for the WebGL live-stretch preview. Desktop reads the
    *  local FITS; web fetches the daemon's `/stretch-data` endpoint. */
-  getStretchData: (id: string, maxDim?: number) =>
-    invoke<ArrayBuffer>("get_stretch_data", { id, maxDim }),
+  getStretchData: (id: string, maxDim?: number, gradient?: boolean) =>
+    invoke<ArrayBuffer>("get_stretch_data", { id, maxDim, gradient }),
 
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),
