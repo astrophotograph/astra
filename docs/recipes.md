@@ -162,7 +162,3 @@ changes.
 - The live preview does not run a recipe; it draws the view (stretch,
   curves, green removal, saturation) on the payload, which is the output of
   the fixed steps before the stretch.
-- `src/lib/stretch/renderer.ts` and `src/lib/stretch/mtf-solution.ts` (with
-  its test) are the editor's old renderer and payload-v1 parser. Nothing
-  imports them since the editor moved to stretchinator (2026-12-18); they
-  are still in the tree.
