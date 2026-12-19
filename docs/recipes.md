@@ -114,8 +114,18 @@ An invalid recipe is a 422 and nothing is touched:
 ```
 
 `step` is the index of the step at fault, or null when the recipe as a whole
-is wrong (no stretch step, an unknown operation). The message is written to
-be shown to whoever, or whatever, wrote the recipe.
+is wrong (no stretch step, an unknown operation, more than 32 steps). The
+message is written to be shown to whoever, or whatever, wrote the recipe.
+
+A recipe holds at most 32 steps, switched-off ones included (processinator's
+`MAX_RECIPE_STEPS`, mirrored as `MAX_RECIPE_STEPS` in `recipe.ts`; since
+2026-12-19). Before that nothing bounded the number, and steps after the
+stretch may repeat, so one request could hold a core for a long time.
+
+The live stretch's own numbers are checked the same way and before anything
+runs: an out-of-range `contrast` or `saturation` is a 422 `invalid_view` when
+a view was sent and a 422 `invalid_params` when not. Until 2026-12-19 the
+second case was a 500 after the FITS had been fetched.
 
 Sending a stored recipe back unchanged reproduces the preview byte for byte
 (`the_stored_recipe_can_be_sent_back` in `daemon/process.rs`).

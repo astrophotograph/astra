@@ -36,8 +36,14 @@ describe("the recipe format (processinator's examples)", () => {
   );
 
   it("has both kinds of example", () => {
-    expect(examples.valid.length).toBeGreaterThanOrEqual(6);
-    expect(examples.invalid.length).toBeGreaterThanOrEqual(18);
+    expect(examples.valid.length).toBeGreaterThanOrEqual(7);
+    expect(examples.invalid.length).toBeGreaterThanOrEqual(21);
+    // The step limit is there, from both sides
+    const lengths = [...examples.valid, ...examples.invalid].map(
+      (c) => c.recipe.steps?.length ?? 0,
+    );
+    expect(lengths).toContain(32);
+    expect(lengths).toContain(33);
   });
 
   it("fills in processinator's defaults", () => {

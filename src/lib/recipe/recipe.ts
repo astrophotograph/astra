@@ -165,13 +165,16 @@ function orderProblem(steps: RecipeStep[]): string | null {
   return tone === null ? "recipe has no enabled stretch or view step" : null;
 }
 
+/** processinator's `MAX_RECIPE_STEPS`: switched-off steps count. */
+export const MAX_RECIPE_STEPS = 32;
+
 export const recipeSchema = z
   .strictObject({
     version: z.literal(1),
     name: z.string().optional(),
     autocrop: z.boolean().default(true),
     linkedNormalization: z.boolean().default(false),
-    steps: z.array(stepSchema),
+    steps: z.array(stepSchema).max(MAX_RECIPE_STEPS),
   })
   .superRefine((recipe, ctx) => {
     const problem = orderProblem(recipe.steps);
