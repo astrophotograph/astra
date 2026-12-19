@@ -81,8 +81,9 @@ const image = (metadata) => ({
   updated_at: "2026-12-01 22:00:00", thumbnail: null, fits_url: null, hidden: false, processable: true,
 });
 
-// The mean colour of a PNG screenshot's pixels that are not the black letterbox
-function meanColour(png) {
+// The mean colour of a PNG screenshot's pixels that are not the black letterbox;
+// `from`..`to` picks a band of columns, as fractions of the width
+function meanColour(png, from = 0, to = 1) {
   // Minimal PNG reader: 8-bit RGB or RGBA, no interlace (what Chromium writes)
   let at = 8;
   let width = 0, height = 0, type = 0;
@@ -119,8 +120,11 @@ function meanColour(png) {
     }
   }
   const sum = [0, 0, 0];
-  for (let i = 0; i < width * height; i++) for (let c = 0; c < 3; c++) sum[c] += rows[i * bpp + c];
-  return sum.map((s) => s / (width * height));
+  const x0 = Math.round(from * width), x1 = Math.round(to * width);
+  for (let y = 0; y < height; y++) {
+    for (let x = x0; x < x1; x++) for (let c = 0; c < 3; c++) sum[c] += rows[(y * width + x) * bpp + c];
+  }
+  return sum.map((s) => s / ((x1 - x0) * height));
 }
 
 const results = [];
@@ -308,6 +312,80 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   const reopenedText = await page.locator("body").innerText();
   check("and the editor says it shows that run in full", !reopenedText.includes("doesn't show"));
   await shot("5-gradient-off");
+
+  // --- contrast
+  // What contrast should do to the picture: the reference renderer again,
+  // around the mean of the picture it drew without contrast
+  // (The mean colour of the whole picture hardly moves under contrast, which
+  // works around the mean; the left and right thirds do, because the frame
+  // has a gradient across it.)
+  const referenceWithContrast = (view, amount, from, to) => {
+    const pixel = (i, contrast) => renderPixel({
+      channels: view.channels.map((ch, c) => ({ x: planes[c][i], color: ch.color, stretch: ch, curve: ch.curve })),
+      master: view.master, saturation: view.saturation, greenRemoval: view.greenRemoval, contrast,
+    });
+    let total = 0;
+    for (let i = 0; i < W * H; i++) { const px = pixel(i); total += px[0] + px[1] + px[2]; }
+    const mean = total / (W * H * 3);
+    const sum = [0, 0, 0];
+    const x0 = Math.round(from * W), x1 = Math.round(to * W);
+    for (let y = 0; y < H; y++) {
+      for (let x = x0; x < x1; x++) {
+        const px = pixel(y * W + x, amount > 1 ? { amount, mean } : undefined);
+        for (let c = 0; c < 3; c++) sum[c] += px[c] * 255;
+      }
+    }
+    return sum.map((v) => v / ((x1 - x0) * H));
+  };
+  const thirds = async () => {
+    const png = await page.locator("canvas").screenshot();
+    return [meanColour(png, 0, 1 / 3), meanColour(png, 2 / 3, 1)];
+  };
+  const wantedThirds = (amount) => [referenceWithContrast(defaults, amount, 0, 1 / 3), referenceWithContrast(defaults, amount, 2 / 3, 1)];
+  const sameThirds = (got, want) => close(got[0], want[0], 1.5) && close(got[1], want[1], 1.5);
+  const fmtThirds = (t) => `left ${fmt(t[0])} right ${fmt(t[1])}`;
+  const gap = (t) => (t[1][0] + t[1][1] + t[1][2] - t[0][0] - t[0][1] - t[0][2]) / 3;
+  metadata = {};
+  await open();
+  const beforeContrast = await thirds();
+  check("without contrast the two thirds are the reference renderer's", sameThirds(beforeContrast, wantedThirds(1)), `${fmtThirds(beforeContrast)} vs ${fmtThirds(wantedThirds(1))}`);
+  const bodyText = async () => page.locator("body").innerText();
+  check("contrast opens off", (await bodyText()).includes("Contrast off"));
+  const contrastThumb = page.locator('[aria-label="Contrast"] [role="slider"]');
+  await contrastThumb.focus();
+  for (let i = 0; i < 12; i++) await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(300);
+  check("the slider reads 1.60", (await bodyText()).includes("Contrast 1.60"));
+  const contrasted = await thirds();
+  const expectedContrast = wantedThirds(1.6);
+  check("contrast widens the difference between the dark and the bright side", gap(contrasted) > gap(beforeContrast) * 1.3, `${gap(contrasted).toFixed(1)} vs ${gap(beforeContrast).toFixed(1)}`);
+  check("and the picture is the reference renderer's with contrast around its mean", sameThirds(contrasted, expectedContrast), `${fmtThirds(contrasted)} vs ${fmtThirds(expectedContrast)}`);
+  await shot("6-contrast");
+  body = await apply();
+  check("Apply sends the contrast, and still no view", !!body && Math.abs(body.contrast - 1.6) < 1e-9 && !body.view, JSON.stringify(body));
+  // Stored as the last step, it opens there
+  metadata = { processing: { engine: "processinator-native", processed_at: "2026-12-19T21:00:00Z", recipe: {
+    version: 1, autocrop: true, linkedNormalization: false,
+    steps: [
+      { op: "gradient", order: 2, sigma: 2.5 },
+      { op: "stretch", algorithm: { method: "mtf", bgPercent: 0.15, sigma: 3, linked: true }, shadowRule: "quietest" },
+      { op: "greenRemoval", amount: 0.5 },
+      { op: "saturation", amount: 1.25 },
+      { op: "contrast", amount: 1.6 },
+    ],
+  } } };
+  await open();
+  const reopenedContrast = await bodyText();
+  check("a run stored with a contrast step opens with the slider there", reopenedContrast.includes("Contrast 1.60"));
+  check("and the editor says it shows that run in full", !reopenedContrast.includes("doesn't show"));
+  const reopenedPicture = await thirds();
+  check("and draws it", sameThirds(reopenedPicture, expectedContrast), `${fmtThirds(reopenedPicture)} vs ${fmtThirds(expectedContrast)}`);
+  // "Use defaults" turns it off again
+  await page.getByRole("button", { name: /defaults/i }).click();
+  await page.waitForTimeout(300);
+  check("Use defaults turns contrast off", (await bodyText()).includes("Contrast off"));
+  body = await apply();
+  check("and Apply then sends no contrast", !!body && !("contrast" in body), JSON.stringify(body));
 
   check("no page errors at the end", pageErrors.length === 0, pageErrors.join(" | "));
   await browser.close();

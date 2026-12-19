@@ -727,19 +727,20 @@ export default function ImageViewerPage() {
     force = false,
     view?: unknown,
     gradient?: boolean,
+    contrast?: number,
   ) => {
     if (!image) return;
     setIsRegenerating(true);
     toast.info("Regenerating preview...");
     try {
-      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient);
+      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast);
       toast.success("Preview regenerated");
       await reloadServedPreview();
     } catch (e) {
       if (e instanceof HttpError && e.status === 409 && !force) {
         // An externally attached rendition is in the way: ask first
         setReplaceExternalPrompt(
-          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view, gradient),
+          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view, gradient, contrast),
         );
         return;
       }
@@ -1042,13 +1043,14 @@ export default function ImageViewerPage() {
                       complete: lastStretch.complete,
                       view: lastStretch.values.view,
                       gradient: lastStretch.values.gradient,
+                      contrast: lastStretch.values.contrast,
                     }
                   : undefined
               }
               defaults={defaultStretch}
               isApplying={isRegenerating}
-              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient }) => {
-                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient);
+              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast }) => {
+                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast);
                 setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}

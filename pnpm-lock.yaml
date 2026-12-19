@@ -129,8 +129,8 @@ importers:
         specifier: ^2.0.8
         version: 2.0.8(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       stretchinator:
-        specifier: git+https://code.middlefork.org/astrophotograph/stretchinator#d4fa17738e7d4da957438a3d838461a2d4bc5fb2
-        version: git+https://code.middlefork.org/astrophotograph/stretchinator#d4fa17738e7d4da957438a3d838461a2d4bc5fb2(react@19.3.1)
+        specifier: git+https://code.middlefork.org/astrophotograph/stretchinator#a403e95e6573e9bf372eec3eeb9455f4ca97c994
+        version: git+https://code.middlefork.org/astrophotograph/stretchinator#a403e95e6573e9bf372eec3eeb9455f4ca97c994(react@19.3.1)
       suncalc:
         specifier: ^1.9.0
         version: 1.9.0
@@ -2294,8 +2294,8 @@ packages:
   std-env@4.3.0:
     resolution: {integrity: sha512-OtU/EgQ1kIm5KwqQpBC6ZEMXrZRui11w8zgfTWp8cdO9B8OaPsbA8bTHO2P+HNo1VlUTGMVBwPhydu6poeXiag==}
 
-  stretchinator@git+https://code.middlefork.org/astrophotograph/stretchinator#d4fa17738e7d4da957438a3d838461a2d4bc5fb2:
-    resolution: {commit: d4fa17738e7d4da957438a3d838461a2d4bc5fb2, repo: https://code.middlefork.org/astrophotograph/stretchinator, type: git}
+  stretchinator@git+https://code.middlefork.org/astrophotograph/stretchinator#a403e95e6573e9bf372eec3eeb9455f4ca97c994:
+    resolution: {commit: a403e95e6573e9bf372eec3eeb9455f4ca97c994, repo: https://code.middlefork.org/astrophotograph/stretchinator, type: git}
     version: 0.1.0
     peerDependencies:
       react: '>=18'
@@ -4395,7 +4395,7 @@ snapshots:
 
   std-env@4.3.0: {}
 
-  stretchinator@git+https://code.middlefork.org/astrophotograph/stretchinator#d4fa17738e7d4da957438a3d838461a2d4bc5fb2(react@19.3.1):
+  stretchinator@git+https://code.middlefork.org/astrophotograph/stretchinator#a403e95e6573e9bf372eec3eeb9455f4ca97c994(react@19.3.1):
     dependencies:
       zod: 4.6.7
     optionalDependencies:

@@ -126,6 +126,7 @@ describe("stretchStart", () => {
         greenRemoval: 0.3,
         saturation: 1.4,
         gradient: true,
+        contrast: 1,
       },
       complete: true,
       processedAt: "2026-12-18T20:00:00Z",
@@ -141,6 +142,7 @@ describe("stretchStart", () => {
       greenRemoval: 0,
       saturation: 1,
       gradient: true,
+      contrast: 1,
     });
     expect(stretchStart(stored(r))?.complete).toBe(true);
   });
@@ -194,6 +196,26 @@ describe("stretchStart", () => {
       ),
     };
     expect(stretchStart(stored(stretchOff))?.complete).toBe(false);
+
+    // The editor's contrast: a contrast step at the very end
+    const withContrast = {
+      ...liveStretch,
+      steps: [...liveStretch.steps, { op: "contrast", amount: 1.6 }],
+    };
+    expect(stretchStart(stored(withContrast))?.values.contrast).toBe(1.6);
+    expect(stretchStart(stored(withContrast))?.complete).toBe(true);
+    // Anywhere else (the batch pipeline puts it right after the stretch) it
+    // is read, but it is not the order the editor draws
+    const contrastEarly = {
+      ...liveStretch,
+      steps: [
+        ...liveStretch.steps.slice(0, 2),
+        { op: "contrast", amount: 1.6 },
+        ...liveStretch.steps.slice(2),
+      ],
+    };
+    expect(stretchStart(stored(contrastEarly))?.values.contrast).toBe(1.6);
+    expect(stretchStart(stored(contrastEarly))?.complete).toBe(false);
 
     const noisiest = {
       ...liveStretch,
@@ -262,6 +284,7 @@ describe("stretchStart", () => {
       saturation: 1.4,
       view,
       gradient: true,
+      contrast: 1,
     });
     expect(start?.complete).toBe(true);
 
@@ -272,6 +295,14 @@ describe("stretchStart", () => {
     };
     expect(stretchStart(stored(more))?.complete).toBe(false);
     expect(stretchStart(stored(more))?.values.view).toEqual(view);
+
+    // Except contrast, which the editor has a slider for
+    const contrasted = {
+      ...recipe,
+      steps: [...recipe.steps, { op: "contrast", amount: 1.35 }],
+    };
+    expect(stretchStart(stored(contrasted))?.values.contrast).toBe(1.35);
+    expect(stretchStart(stored(contrasted))?.complete).toBe(true);
   });
 
   it("has nothing to offer when the last run was another kind of stretch", () => {
@@ -308,6 +339,7 @@ describe("stretchStart", () => {
         greenRemoval: 0,
         saturation: 2,
         gradient: true,
+        contrast: 1,
       },
       complete: true,
       processedAt: "2026-11-01T00:00:00Z",

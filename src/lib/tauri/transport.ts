@@ -379,6 +379,11 @@ const WEB_ROUTES = {
       view: a.view,
       // The editor's gradient switch; left out when on, the default
       backgroundRemoval: a.backgroundRemoval === false ? false : undefined,
+      // The editor's contrast slider; left out when off
+      contrast:
+        typeof a.contrast === "number" && a.contrast > 1
+          ? a.contrast
+          : undefined,
     });
     // Desktop returns local output paths; the web equivalents are the
     // image's own freshly re-variant-ed endpoints

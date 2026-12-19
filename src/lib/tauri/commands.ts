@@ -338,6 +338,8 @@ export const imageApi = {
     /** The live stretch's gradient switch; absent means on. Must be what
      *  `getStretchData` was asked for, or Apply differs from the preview. */
     backgroundRemoval?: boolean,
+    /** The live stretch's contrast slider; absent or at most 1 means off. */
+    contrast?: number,
   ) =>
     invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
       id,
@@ -348,6 +350,7 @@ export const imageApi = {
       force,
       view,
       backgroundRemoval,
+      contrast,
     }),
 
   /**

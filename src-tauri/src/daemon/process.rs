@@ -132,6 +132,9 @@ struct MtfApply {
     /// The editor's gradient switch: the body's `backgroundRemoval`, on
     /// when absent (what this path always did)
     gradient: bool,
+    /// The editor's contrast slider: the body's `contrast`. Absent or at
+    /// most 1 is off (this path ignored the field before 2026-12-19)
+    contrast: Option<f64>,
 }
 
 impl ProcessBody {
@@ -223,6 +226,7 @@ pub async fn process_image(
         green_removal: body.green_removal,
         saturation: body.saturation,
         gradient: body.background_removal.unwrap_or(true),
+        contrast: body.contrast,
     });
     // A recipe, when sent, is the whole instruction. Check it before taking
     // the processing slot or touching storage
@@ -250,7 +254,7 @@ pub async fn process_image(
             let made = serde_json::from_value::<processinator::View>(value)
                 .map_err(|e| format!("view: {e}"))
                 .and_then(|view| {
-                    processing::view_recipe(m.bg_percent, m.sigma, view, m.gradient)
+                    processing::view_recipe(m.bg_percent, m.sigma, view, m.gradient, m.contrast)
                         .map_err(|e| e.message)
                 });
             match made {
@@ -352,6 +356,7 @@ pub async fn process_image(
                 m.green_removal,
                 m.saturation,
                 m.gradient,
+                m.contrast,
             )?,
             (None, None) => {
                 processing::process_fits_bytes(bytes, &params_for_task, object_name.as_deref())?
@@ -1226,6 +1231,107 @@ pub(crate) mod tests {
         assert_eq!(recipe["steps"][0]["enabled"], false);
         let (_, _, off) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_ne!(on, off);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_contrast_slider_becomes_the_last_step() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let process_uri = format!("/api/images/{}/process", img.id);
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let ops = |recipe: &serde_json::Value| -> Vec<String> {
+            recipe["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["op"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let base = serde_json::json!({
+            "stretchMethod": "mtf", "bgPercent": 0.25, "sigma": 2.0,
+            "greenRemoval": 0.5, "saturation": 1.25,
+        });
+        let with = |extra: serde_json::Value| {
+            let mut body = base.clone();
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            Some(body)
+        };
+
+        // No contrast, and a contrast of 1: no step, and the same picture
+        let (status, _, body) =
+            request(&router, "POST", &alice, &process_uri, Some(base.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let plain_ops = ops(&json(&body)["recipe"]);
+        assert!(!plain_ops.contains(&"contrast".to_string()));
+        let (_, _, plain) = request(&router, "GET", &alice, &preview_uri, None).await;
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            with(serde_json::json!({ "contrast": 1.0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ops(&json(&body)["recipe"]), plain_ops);
+
+        // Above 1: the last step, after green removal and saturation
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            with(serde_json::json!({ "contrast": 1.6 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let recipe = json(&body)["recipe"].clone();
+        let got = ops(&recipe);
+        assert_eq!(got.last().map(String::as_str), Some("contrast"));
+        assert_eq!(got[..got.len() - 1], plain_ops[..]);
+        assert_eq!(recipe["steps"][got.len() - 1]["amount"], 1.6);
+        assert_eq!(json(&body)["processingParams"]["contrast"], 1.6);
+        let (_, _, boosted) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(plain, boosted);
+
+        // With a view (curves or per-channel): after the view step
+        let view = serde_json::json!({
+            "channels": [
+                { "id": "R", "enabled": true, "color": [1, 0, 0], "auto": true, "black": 0, "white": 1, "mid": 0.5, "curve": [[0, 0], [1, 1]] },
+                { "id": "G", "enabled": true, "color": [0, 1, 0], "auto": true, "black": 0, "white": 1, "mid": 0.5, "curve": [[0, 0], [1, 1]] },
+                { "id": "B", "enabled": true, "color": [0, 0, 1], "auto": true, "black": 0, "white": 1, "mid": 0.5, "curve": [[0, 0], [1, 1]] },
+            ],
+            "linked": true,
+            "master": [[0, 0], [0.5, 0.6], [1, 1]],
+            "saturation": 1.25, "greenRemoval": 0.5, "background": 0.25,
+        });
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            with(serde_json::json!({ "contrast": 1.4, "view": view })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let got = ops(&json(&body)["recipe"]);
+        assert_eq!(
+            got[got.len() - 2..],
+            ["view".to_string(), "contrast".to_string()]
+        );
+
+        // Out of the step's range is refused, not clamped
+        let (status, _, _) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            with(serde_json::json!({ "contrast": 9.0, "view": view })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test(flavor = "multi_thread")]

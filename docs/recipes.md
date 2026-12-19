@@ -165,8 +165,23 @@ changes.
   `stretch::display::build_stretch_payload` with one boolean, which is what
   keeps preview and Apply from disagreeing. An earlier revision of this
   list said there was no gradient toggle.
-- There is still no contrast and no arcsinh or log stretch in the live
-  editor.
+- The live stretch has a contrast slider (since 2026-12-19). It is not in
+  the view: Apply sends it as the body's `contrast` (desktop:
+  `regenerate_preview { contrast }`), and above 1 it becomes a `contrast`
+  step at the very end of the recipe, after the view, or after green removal
+  and saturation when there is no view (`processing::with_contrast`). Last is
+  where the preview draws it: stretchinator's renderer applies contrast after
+  the master curve, around the mean of the picture, which `viewMean`
+  estimates from the preview's own pixels. `Recipe::from_config` puts
+  contrast right after the stretch, the batch pipeline's order; a recipe
+  stored that way opens with the slider set and the note that the editor does
+  not show that run in full. The saved image takes the mean of the
+  full-resolution picture and the preview that of its downsampled payload, so
+  with contrast on the two agree closely, not to the last level.
+  processinator's `contrast` step is pinned to stretchinator's arithmetic by
+  `contrast-vectors.json`. An earlier revision of this list said there was no
+  contrast.
+- There is still no arcsinh or log stretch in the live editor.
 - The per-target defaults table (`processing::target_defaults`) is still
   code, not built-in recipes.
 - The live preview does not run a recipe; it draws the view (stretch,

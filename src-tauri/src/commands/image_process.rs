@@ -453,8 +453,10 @@ pub async fn regenerate_preview(
     // The editor's gradient switch; on when absent. Must match what
     // `get_stretch_data` was asked for
     background_removal: Option<bool>,
+    contrast: Option<f64>,
 ) -> Result<RegenerateResult, String> {
     let gradient = background_removal.unwrap_or(true);
+    let contrast = contrast.filter(|c| *c > 1.0);
     let view = view
         .map(serde_json::from_value::<processinator::View>)
         .transpose()
@@ -517,8 +519,23 @@ pub async fn regenerate_preview(
                         params.sigma,
                         view,
                         gradient,
+                        contrast,
                     )
                     .map_err(|e| e.to_string())?,
+                )?,
+                // Contrast is a step the flat parameters cannot say, so
+                // with it on the plain stretch goes through its recipe too
+                None if contrast.is_some() => crate::stretch::generate_preview_from_recipe(
+                    std::path::Path::new(&fits),
+                    std::path::Path::new(&out),
+                    &crate::processing::stretch_recipe(
+                        params.bg_percent,
+                        params.sigma,
+                        Some(params.green_removal),
+                        Some(params.saturation),
+                        gradient,
+                        contrast,
+                    ),
                 )?,
                 None => crate::stretch::generate_preview(
                     std::path::Path::new(&fits),

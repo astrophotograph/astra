@@ -312,12 +312,16 @@ pub fn process_fits_bytes(
 /// the stored recipe says what the editor showed and opens the same way. It
 /// must be the same switch the preview's payload was built with
 /// (`stretch::display::build_stretch_payload`), or preview and Apply differ.
+///
+/// `contrast` is the editor's contrast slider: above 1 it becomes a
+/// `contrast` step at the very end ([`with_contrast`]).
 pub fn stretch_recipe(
     bg_percent: f64,
     sigma: f64,
     green_removal: Option<f64>,
     saturation: Option<f64>,
     gradient: bool,
+    contrast: Option<f64>,
 ) -> Recipe {
     let defaults = crate::stretch::StretchParams::default();
     let stretch = crate::stretch::StretchParams {
@@ -338,6 +342,21 @@ pub fn stretch_recipe(
             }
         }
     }
+    with_contrast(recipe, contrast)
+}
+
+/// The live editor's contrast, as the last step of its recipe.
+///
+/// Last, because that is where the editor's preview draws it: after green
+/// removal, saturation and the master curve (stretchinator's `contrast`
+/// stage). `Recipe::from_config` would put a contrast step before green
+/// removal and saturation, which is the batch pipeline's order and not what
+/// the editor showed. At or below 1, or absent, there is no step, as the
+/// library skips contrast there.
+fn with_contrast(mut recipe: Recipe, contrast: Option<f64>) -> Recipe {
+    if let Some(amount) = contrast.filter(|c| *c > 1.0) {
+        recipe.steps.push(StepOp::Contrast { amount }.into());
+    }
     recipe
 }
 
@@ -356,11 +375,12 @@ pub fn view_recipe(
     sigma: f64,
     mut view: View,
     gradient: bool,
+    contrast: Option<f64>,
 ) -> Result<Recipe, RecipeError> {
     // The view records that the stretch is linked and where the background
     // goes; the editor's slider is the authority on the second
     view.background = bg_percent;
-    let base = stretch_recipe(bg_percent, sigma, None, None, gradient);
+    let base = stretch_recipe(bg_percent, sigma, None, None, gradient, None);
     let mut steps: Vec<Step> = base
         .steps
         .iter()
@@ -375,7 +395,7 @@ pub fn view_recipe(
         }
         .into(),
     );
-    let recipe = Recipe { steps, ..base };
+    let recipe = with_contrast(Recipe { steps, ..base }, contrast);
     recipe.validate()?;
     Ok(recipe)
 }
@@ -389,8 +409,16 @@ pub fn stretch_fits_bytes(
     green_removal: Option<f64>,
     saturation: Option<f64>,
     gradient: bool,
+    contrast: Option<f64>,
 ) -> Result<ProcessedImage, String> {
-    let recipe = stretch_recipe(bg_percent, sigma, green_removal, saturation, gradient);
+    let recipe = stretch_recipe(
+        bg_percent,
+        sigma,
+        green_removal,
+        saturation,
+        gradient,
+        contrast,
+    );
     let mut out = recipe_fits_bytes(fits_bytes, recipe)?;
     // The summary has always carried both numbers for this path, including
     // a 0 green removal or a saturation of 1, which the recipe expresses by
@@ -741,20 +769,22 @@ mod tests {
         assert_eq!(first.thumbnail_jpeg, again.thumbnail_jpeg);
 
         let first =
-            stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4), true).unwrap();
+            stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4), true, None)
+                .unwrap();
         let stored = serde_json::to_string(&first.recipe).unwrap();
         let again =
             recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
         assert_eq!(first.preview_jpeg, again.preview_jpeg);
         // and a different recipe gives a different picture
         let other =
-            stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4), true).unwrap();
+            stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4), true, None)
+                .unwrap();
         assert_ne!(first.preview_jpeg, other.preview_jpeg);
     }
 
     #[test]
     fn live_stretch_summary_is_what_it_always_was() {
-        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None, true).unwrap();
+        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None, true, None).unwrap();
         let lib = PipelineConfig::default();
         let a = &out.applied;
         assert_eq!(a.target_type, "manual");

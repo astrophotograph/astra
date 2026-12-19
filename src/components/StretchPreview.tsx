@@ -65,6 +65,8 @@ interface StretchPreviewProps {
     view?: unknown;
     /** Whether that run removed the background gradient; absent means yes. */
     gradient?: boolean;
+    /** That run's contrast; absent or 1 means none. */
+    contrast?: number;
   };
   /** What "Use defaults" goes back to when the editor opened on `lastUsed`. */
   defaults?: { bgPercent: number; sigma: number };
@@ -106,6 +108,9 @@ export function StretchPreview({
   // Background gradient removal. It happens before the stretch, in the
   // payload's own pixels, so changing it fetches another payload
   const [gradient, setGradient] = useState(lastUsed?.gradient ?? true);
+  // Contrast is not in the view: the canvas draws it last, around the
+  // picture's mean, and Apply sends it as a step after everything else
+  const [contrast, setContrast] = useState(lastUsed?.contrast ?? 1);
   // The editor as it stands, for carrying over a payload change
   // The image whose payload the editor has shown: a later fetch for the
   // same image is the gradient switch, not a fresh start
@@ -212,6 +217,7 @@ export function StretchPreview({
     setSelected("master");
     setFromLast(false);
     setGradient(true);
+    setContrast(1);
   };
 
   const view = state?.view;
@@ -248,6 +254,7 @@ export function StretchPreview({
           <StretchCanvas
             view={state.view}
             planes={planes}
+            contrast={contrast}
             onError={(message) => onUnavailableRef.current(message)}
             className="w-full max-h-[70vh]"
             style={{ aspectRatio: `${payload.width} / ${payload.height}` }}
@@ -485,6 +492,22 @@ export function StretchPreview({
             </>
           )}
 
+          <Row
+            label={
+              contrast > 1 ? `Contrast ${contrast.toFixed(2)}` : "Contrast off"
+            }
+          >
+            <Slider
+              value={[contrast]}
+              min={1}
+              max={2.5}
+              step={0.05}
+              disabled={disabled}
+              aria-label="Contrast"
+              onValueChange={([v]) => setContrast(v)}
+            />
+          </Row>
+
           <Row label="Remove gradient">
             <Switch
               checked={gradient}
@@ -512,7 +535,8 @@ export function StretchPreview({
             <Button
               size="sm"
               onClick={() =>
-                state && onApply({ ...applyRequest(state, isColor), gradient })
+                state &&
+                onApply({ ...applyRequest(state, isColor), gradient, contrast })
               }
               disabled={disabled}
             >

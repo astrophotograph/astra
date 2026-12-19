@@ -53,6 +53,9 @@ export interface StretchApply {
   /** The editor's gradient switch; absent means on. The payload the editor
    *  drew was built with the same switch. */
   gradient?: boolean;
+  /** The editor's contrast slider; absent or at most 1 means off. It is
+   *  not in the view: it becomes a `contrast` step after everything else. */
+  contrast?: number;
 }
 
 /** The smallest distance kept between a channel's black and white points. */

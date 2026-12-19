@@ -202,6 +202,9 @@ export interface StretchStart {
    *  gradient switch. A gradient step that is there but switched off is how
    *  the editor stores "off"; a recipe without the step is off too. */
   gradient: boolean;
+  /** The editor's contrast slider: the amount of that run's `contrast`
+   *  step, 1 (off) when it had none. The editor puts the step last. */
+  contrast: number;
 }
 
 /** The processing dialog's form. */
@@ -292,6 +295,8 @@ export function stretchStart(
     // The editor stores "no gradient removal" as the gradient step switched
     // off, and can show that; any other switched-off step it cannot
     const shown = recipe.steps.filter((s) => s.enabled || s.op !== "gradient");
+    const contrastStep = on.find((s) => s.op === "contrast");
+    const contrast = contrastStep?.op === "contrast" ? contrastStep.amount : 1;
     const viewStep = on.find((s) => s.op === "view");
     if (viewStep?.op === "view") {
       const v = viewStep.view;
@@ -303,9 +308,10 @@ export function stretchStart(
           saturation: v.saturation,
           view: v,
           gradient,
+          contrast,
         },
         complete:
-          onlyOps(shown, ["gradient", "view"]) &&
+          onlyOps(shown, ["gradient", "view", "contrast"]) &&
           recipe.steps.some((s) => s.op === "gradient") &&
           viewStep.shadowRule === "quietest" &&
           recipe.autocrop &&
@@ -327,9 +333,16 @@ export function stretchStart(
         greenRemoval: green?.op === "greenRemoval" ? green.amount : 0,
         saturation: sat?.op === "saturation" ? sat.amount : 1,
         gradient,
+        contrast,
       },
       complete:
-        onlyOps(shown, ["gradient", "stretch", "greenRemoval", "saturation"]) &&
+        onlyOps(shown, [
+          "gradient",
+          "stretch",
+          "greenRemoval",
+          "saturation",
+          "contrast",
+        ]) &&
         recipe.steps.some((s) => s.op === "gradient") &&
         tone.shadowRule === "quietest" &&
         recipe.autocrop &&
@@ -350,8 +363,9 @@ export function stretchStart(
       sigma,
       greenRemoval: num(p.greenRemoval) ?? 0.5,
       saturation: num(p.saturation) ?? 1.25,
-      // That path always removed the gradient
+      // That path always removed the gradient, and had no contrast
       gradient: true,
+      contrast: 1,
     },
     complete: true,
     processedAt,
