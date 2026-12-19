@@ -271,6 +271,32 @@ pub async fn process_image(
                 }
             }
         }
+        // The plain live stretch runs a recipe as well. Check its numbers
+        // here: left to the pipeline, a slider value out of a step's range
+        // was a 500, and only after the slot was taken and the FITS fetched
+        (None, Some(m), None) => {
+            if let Err(e) = processing::stretch_recipe(
+                m.bg_percent,
+                m.sigma,
+                m.green_removal,
+                m.saturation,
+                m.gradient,
+                m.contrast,
+            )
+            .validate()
+            {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": "invalid_params",
+                        "message": e.message,
+                        "step": e.step,
+                    })),
+                )
+                    .into_response();
+            }
+            None
+        }
         (recipe, _, _) => recipe,
     };
     let params = body.into_params();
@@ -1332,6 +1358,25 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // And without a view: the same refusal, not a failed run
+        for extra in [
+            serde_json::json!({ "contrast": 9.0 }),
+            serde_json::json!({ "saturation": 40.0 }),
+        ] {
+            let (status, _, body) =
+                request(&router, "POST", &alice, &process_uri, with(extra)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            assert_eq!(json(&body)["error"], "invalid_params");
+        }
+        // Nothing ran: the image still has the last good recipe
+        let (_, _, after) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert!(!after.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
