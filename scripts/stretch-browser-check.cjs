@@ -1,0 +1,287 @@
+// A real-browser check of the live stretch editor: headless Chromium against
+// the Vite dev server in web mode, with the daemon's API answered here. It
+// serves a synthetic display payload (version 2, built below), opens the
+// editor, and checks the picture against stretchinator's reference renderer,
+// then curves, the per-channel mode, what Apply sends, and reopening on a
+// stored view.
+//
+//   pnpm exec vite --mode web --port 47199 --host 127.0.0.1     (in another shell)
+//   PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core \
+//     node scripts/stretch-browser-check.cjs http://127.0.0.1:47199
+//
+// playwright-core is not a dependency of this repo: point PLAYWRIGHT_CORE at
+// an installed copy whose Chromium is downloaded (`npx playwright install
+// chromium` leaves one under ~/.npm/_npx). Exit status 0 when every check
+// passed. STRETCH_SHOT=/some/dir saves pictures of the page there.
+const path = require("node:path");
+const zlib = require("node:zlib");
+const { chromium } = require(process.env.PLAYWRIGHT_CORE || "playwright-core");
+
+const BASE = process.argv[2] || "http://127.0.0.1:47199";
+const SHOTS = process.env.STRETCH_SHOT;
+const W = 300;
+const H = 200;
+const BINS = 1 << 16;
+
+// --- a synthetic colour frame: sky with a gradient and noise, a few stars,
+// each channel at its own level so a linked stretch has something to keep
+function frame() {
+  let seed = 12345;
+  const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  const levels = [0.1, 0.12, 0.08];
+  const stars = Array.from({ length: 40 }, () => [rand() * W, rand() * H, 0.2 + rand() * 0.8]);
+  return levels.map((level) => {
+    const plane = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        let v = level + 0.02 * (x / W) + (rand() - 0.5) * 0.02;
+        for (const [sx, sy, amp] of stars) {
+          const d2 = (x - sx) ** 2 + (y - sy) ** 2;
+          if (d2 < 60) v += amp * Math.exp(-d2 / 6);
+        }
+        plane[y * W + x] = Math.min(Math.max(v, 0.0005), 1);
+      }
+    }
+    return plane;
+  });
+}
+
+function stats(plane, keep) {
+  const values = Array.from(plane).filter(keep).sort((a, b) => a - b);
+  const at = (q) => values[Math.min(values.length - 1, Math.floor(q * values.length))];
+  const median = at(0.5);
+  const deviations = values.map((v) => Math.abs(v - median)).sort((a, b) => a - b);
+  return { median, p25: at(0.25), mad: deviations[Math.floor(deviations.length / 2)], count: values.length };
+}
+
+function payload(planes) {
+  const header = {
+    version: 2, width: W, height: H, channels: planes.length, fullWidth: W, fullHeight: H,
+    histBins: BINS, pixelFormat: "f32",
+    stats: planes.map((p) => stats(p, (v) => v > 0 && v < 1)),
+    linkedStats: planes.length > 1 ? planes.map((p) => stats(p, (v) => v > 0)) : [],
+    refChannel: Math.min(1, planes.length - 1), greenRemoval: 0.5, saturation: 1.25,
+  };
+  let json = JSON.stringify(header);
+  while (Buffer.byteLength(json) % 4) json += " ";
+  const head = Buffer.alloc(4);
+  head.writeUInt32LE(Buffer.byteLength(json));
+  const hists = planes.map((p) => {
+    const hist = new Uint32Array(BINS);
+    for (const v of p) if (v > 0) hist[Math.min(BINS - 1, Math.floor(v * BINS))]++;
+    return Buffer.from(hist.buffer);
+  });
+  return { header, bytes: Buffer.concat([head, Buffer.from(json), ...hists, ...planes.map((p) => Buffer.from(p.buffer))]) };
+}
+
+const image = (metadata) => ({
+  id: "img-1", user_id: "u1", collection_id: null, filename: "m31.fit", url: null, summary: "M 31",
+  description: null, content_type: "image/fits", favorite: false, tags: null, visibility: null,
+  location: null, annotations: null, metadata: JSON.stringify(metadata), created_at: "2026-12-01 22:00:00",
+  updated_at: "2026-12-01 22:00:00", thumbnail: null, fits_url: null, hidden: false, processable: true,
+});
+
+// The mean colour of a PNG screenshot's pixels that are not the black letterbox
+function meanColour(png) {
+  // Minimal PNG reader: 8-bit RGB or RGBA, no interlace (what Chromium writes)
+  let at = 8;
+  let width = 0, height = 0, type = 0;
+  const idat = [];
+  while (at < png.length) {
+    const length = png.readUInt32BE(at);
+    const kind = png.toString("ascii", at + 4, at + 8);
+    const data = png.subarray(at + 8, at + 8 + length);
+    if (kind === "IHDR") { width = data.readUInt32BE(0); height = data.readUInt32BE(4); type = data[9]; }
+    if (kind === "IDAT") idat.push(data);
+    at += 12 + length;
+  }
+  const bpp = type === 6 ? 4 : 3;
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * bpp;
+  const rows = Buffer.alloc(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    for (let x = 0; x < stride; x++) {
+      const v = raw[y * (stride + 1) + 1 + x];
+      const a = x >= bpp ? rows[y * stride + x - bpp] : 0;
+      const b = y > 0 ? rows[(y - 1) * stride + x] : 0;
+      const c = x >= bpp && y > 0 ? rows[(y - 1) * stride + x - bpp] : 0;
+      let predicted = 0;
+      if (filter === 1) predicted = a;
+      else if (filter === 2) predicted = b;
+      else if (filter === 3) predicted = (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        predicted = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      rows[y * stride + x] = (v + predicted) & 255;
+    }
+  }
+  const sum = [0, 0, 0];
+  for (let i = 0; i < width * height; i++) for (let c = 0; c < 3; c++) sum[c] += rows[i * bpp + c];
+  return sum.map((s) => s / (width * height));
+}
+
+const results = [];
+const check = (name, ok, detail = "") => {
+  results.push({ name, ok });
+  console.log(`${ok ? "ok  " : "FAIL"} ${name}${detail ? "  — " + detail : ""}`);
+};
+const close = (a, b, tolerance) => a.every((v, i) => Math.abs(v - b[i]) <= tolerance);
+const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
+
+(async () => {
+  const lib = path.join(__dirname, "../node_modules/stretchinator/dist");
+  const { computeMtfSolution, solutionToStretches, solverInput, parseDisplayPayload } = await import(path.join(lib, "index.js"));
+  const { renderPixel } = await import(path.join(lib, "gl/index.js"));
+
+  const planes = frame();
+  const built = payload(planes);
+  const parsed = parseDisplayPayload(built.bytes.buffer.slice(built.bytes.byteOffset, built.bytes.byteOffset + built.bytes.byteLength));
+
+  // What the picture's mean colour should be, from the reference renderer
+  const reference = (view) => {
+    const sum = [0, 0, 0];
+    for (let i = 0; i < W * H; i++) {
+      const px = renderPixel({
+        channels: view.channels.map((ch, c) => ({ x: planes[c][i], color: ch.color, stretch: ch, curve: ch.curve })),
+        master: view.master, saturation: view.saturation, greenRemoval: view.greenRemoval,
+      });
+      for (let c = 0; c < 3; c++) sum[c] += px[c] * 255;
+    }
+    return sum.map((s) => s / (W * H));
+  };
+  const identity = [[0, 0], [1, 1]];
+  const linkedView = (bg, sigma) => {
+    const stretches = solutionToStretches(computeMtfSolution(solverInput(parsed), bg, sigma), 3);
+    return {
+      channels: ["R", "G", "B"].map((id, c) => ({ id, color: [0, 1, 2].map((k) => (k === c ? 1 : 0)), ...stretches[c], curve: identity })),
+      master: identity, saturation: 1.25, greenRemoval: 0.5,
+    };
+  };
+
+  const browser = await chromium.launch();
+  const context = await browser.newContext({ viewport: { width: 1400, height: 1300 } });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
+  let metadata = {};
+  const posted = [];
+  await context.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname !== "127.0.0.1") return route.abort();
+    const p = url.pathname;
+    const send = (body, status = 200) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
+    if (p === "/api/me") return send({ id: "u1", email: "t@example.org", role: "owner" });
+    if (p === "/healthz") return send({ version: "test" });
+    if (p === "/api/images/img-1") return send(image(metadata));
+    if (p === "/api/images/img-1/stretch-data") {
+      return route.fulfill({ status: 200, contentType: "application/octet-stream", body: built.bytes });
+    }
+    if (p === "/api/images/img-1/process") {
+      posted.push(route.request().postDataJSON());
+      return send({ success: true, recipe: {} });
+    }
+    if (p.startsWith("/api/")) return send(route.request().method() === "GET" ? [] : {});
+    return route.continue();
+  });
+
+  const open = async () => {
+    await page.goto(`${BASE}/app/i/img-1`);
+    await page.getByRole("button", { name: "Stretch" }).click();
+    await page.waitForSelector("canvas");
+    await page.waitForTimeout(400);
+  };
+  const colour = async () => meanColour(await page.locator("canvas").screenshot());
+  const apply = async () => {
+    const before = posted.length;
+    await page.getByRole("button", { name: "Apply" }).click();
+    await page.waitForFunction(() => !document.querySelector("canvas"));
+    return posted.length > before ? posted[posted.length - 1] : null;
+  };
+  const shot = async (name) => SHOTS && page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
+
+  // --- the plain linked stretch
+  await open();
+  const defaults = linkedView(0.15, 3);
+  const drawn = await colour();
+  check("the picture is the reference renderer's for the default linked stretch", close(drawn, reference(defaults), 1.5), `${fmt(drawn)} vs ${fmt(reference(defaults))}`);
+  check("no page errors", pageErrors.length === 0, pageErrors.join(" | "));
+  await shot("1-linked");
+  let body = await apply();
+  check("Apply of a linked stretch without curves sends the four sliders and no view",
+    !!body && body.stretchMethod === "mtf" && body.bgPercent === 0.15 && body.sigma === 3 && body.greenRemoval === 0.5 && body.saturation === 1.25 && !("view" in body && body.view),
+    JSON.stringify(body));
+
+  // --- a master curve
+  await open();
+  const box = await page.locator("svg:has(circle)").last().boundingBox();
+  // Click above the diagonal at the middle: a new point that brightens midtones
+  await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.25);
+  await page.waitForTimeout(300);
+  const curved = await colour();
+  check("a master curve changes the picture", !close(curved, drawn, 3), `${fmt(curved)} vs ${fmt(drawn)}`);
+  await shot("2-master-curve");
+  body = await apply();
+  const sentMaster = body && body.view && body.view.master;
+  check("Apply then sends the view: linked, with the curve",
+    !!sentMaster && body.view.linked === true && sentMaster.length === 3 && body.view.background === 0.15 && body.view.channels.length === 3 && body.view.channels.every((c) => c.auto === false),
+    JSON.stringify(body && body.view && { linked: body.view.linked, master: body.view.master }));
+  if (sentMaster) {
+    const expected = reference({ ...defaults, master: sentMaster });
+    check("and the picture was the reference renderer's for that view", close(curved, expected, 1.5), `${fmt(curved)} vs ${fmt(expected)}`);
+  }
+
+  // --- per channel
+  await open();
+  await page.getByRole("button", { name: "Per channel" }).click();
+  await page.waitForTimeout(300);
+  const unlinked = await colour();
+  check("switching to per channel does not move the picture", close(unlinked, drawn, 0.5), `${fmt(unlinked)} vs ${fmt(drawn)}`);
+  const thumb = page.getByRole("slider").first();
+  await thumb.focus();
+  for (let i = 0; i < 30; i++) await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(300);
+  const redCut = await colour();
+  check("raising the red black point darkens red and leaves green and blue", redCut[0] < unlinked[0] - 3 && Math.abs(redCut[2] - unlinked[2]) < 6, `${fmt(redCut)} vs ${fmt(unlinked)}`);
+  await shot("3-per-channel");
+  body = await apply();
+  const sent = body && body.view;
+  check("Apply sends a per-channel view with red's own black point",
+    !!sent && sent.linked === false && sent.channels[0].black > sent.channels[1].black && sent.channels[1].black === defaults.channels[1].black,
+    JSON.stringify(sent && sent.channels.map((c) => [c.id, c.black])));
+  if (sent) {
+    const expected = reference({ ...sent });
+    check("and the picture was the reference renderer's for that view", close(redCut, expected, 1.5), `${fmt(redCut)} vs ${fmt(expected)}`);
+  }
+
+  // --- reopening on a stored view
+  if (sent) {
+    const withCurve = { ...sent, channels: sent.channels.map((c) => (c.id === "G" ? { ...c, curve: [[0, 0], [0.5, 0.3], [1, 1]] } : c)) };
+    metadata = { processing: { engine: "processinator-native", processed_at: "2026-12-18T20:00:00Z", recipe: {
+      version: 1, autocrop: true, linkedNormalization: false,
+      steps: [{ op: "gradient", order: 2, sigma: 2.5 }, { op: "view", view: withCurve, sigma: 3, shadowRule: "quietest" }],
+    } } };
+    await open();
+    const reopened = await colour();
+    const expected = reference(withCurve);
+    check("the editor reopens on the stored view", close(reopened, expected, 1.5), `${fmt(reopened)} vs ${fmt(expected)}`);
+    const text = await page.locator("body").innerText();
+    check("and says so", text.includes("Opened on this image's last stretch") && !text.includes("doesn't show"));
+    const perChannel = await page.getByRole("button", { name: "Per channel" }).getAttribute("aria-pressed");
+    check("in per-channel mode", perChannel === "true");
+    await shot("4-reopened");
+    body = await apply();
+    check("and Apply sends that view back unchanged", !!body && JSON.stringify(body.view) === JSON.stringify(withCurve), JSON.stringify(body && body.view).slice(0, 200));
+  }
+
+  check("no page errors at the end", pageErrors.length === 0, pageErrors.join(" | "));
+  await browser.close();
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${results.length - failed.length}/${results.length} passed`);
+  process.exit(failed.length ? 1 : 0);
+})().catch((error) => {
+  console.error(error);
+  process.exit(2);
+});

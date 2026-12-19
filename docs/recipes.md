@@ -57,6 +57,7 @@ sent, the response carries `recipe`, the recipe that ran.
 | --- | --- |
 | `{ "recipe": { ... } }` | Run this recipe. Every other field is ignored. |
 | `{ "stretchMethod": "mtf", "bgPercent", "sigma", "greenRemoval", "saturation" }` | The live stretch's sliders. |
+| the same with `"view": { ... }` | The live stretch with curves or a stretch per channel. |
 | the processing dialog's fields (`targetType`, `stretchMethod`, ...) | The dialog. |
 
 The two parameter forms are turned into recipes by
@@ -64,6 +65,46 @@ The two parameter forms are turned into recipes by
 `Recipe::from_config`, which processinator guarantees gives the same picture
 as the fixed pipeline those forms used to run. Nothing about their output
 changed.
+
+### The live stretch's view
+
+The live stretch editor draws with a stretchinator view: per channel a
+black point, white point, midtone and curve, then green removal, saturation
+and a curve for the whole picture. When the view is a linked stretch with no
+curves, the four sliders say all of it, the editor sends no view, and the
+recipe is the one above (`gradient`, `stretch`, `greenRemoval`,
+`saturation`), unchanged since before views existed.
+
+Otherwise the editor sends the view, and `processing::view_recipe` makes
+
+```json
+{ "steps": [
+    { "op": "gradient", "order": 2, "sigma": 2.5 },
+    { "op": "view", "sigma": 3.0, "shadowRule": "quietest", "view": { "...": "..." } }
+] }
+```
+
+The steps before the stretch are the same as without a view, because the
+editor's pixels came from them. The `view` step is processinator's
+`apply_view`, the same arithmetic as the browser's shader (processinator
+and stretchinator are pinned to shared fixtures). Two cases:
+
+- `view.linked: true` (curves on a linked stretch): the channels' stretch
+  numbers in the view are ignored and solved again at full resolution from
+  `bgPercent` (written into `view.background`) and `sigma`, as the plain
+  live stretch does.
+- `view.linked: false` (a stretch per channel): the view's numbers are used
+  as they are. The editor never sends `auto: true`; it writes out the
+  numbers it drew with.
+
+A `view` step always gives a three-channel picture, also for a mono image
+(grey in all three). A view that is not one is a 422 with
+`"error": "invalid_view"` and nothing is touched.
+
+The desktop command `regenerate_preview` takes the same `view` and runs the
+same recipe, but, like the rest of the desktop path, records nothing.
+
+### Errors
 
 An invalid recipe is a 422 and nothing is touched:
 
@@ -84,7 +125,10 @@ Sending a stored recipe back unchanged reproduces the preview byte for byte
 `src/lib/recipe/recipe.ts` reads the stored processing:
 
 - `stretchStart(metadata)`: the live stretch's four sliders, when the last
-  run was a linked MTF stretch.
+  run was a linked MTF stretch; and also the view, when the last run was a
+  `view` step. The editor then opens in the same mode with the same curves
+  and numbers (`startState` in `src/lib/stretch/view-state.ts`; a linked
+  view's channel numbers are solved again from this image's payload).
 - `dialogStart(metadata)`: the processing dialog's form, when the last run
   used a stretch the dialog offers.
 
@@ -106,9 +150,19 @@ changes.
 
 - The desktop app's local commands do not record a recipe.
 - No editor shows or edits a recipe's steps directly; the two editors each
-  produce one fixed shape. A recipe with curves or per-channel stretches can
-  be run through the route but not made in the UI.
+  produce fixed shapes. The live stretch makes curves and per-channel
+  stretches (as a `view` step); a `curve` step, a reordered or disabled
+  step, `denoise` after a view and the like can be run through the route
+  but not made in the UI.
+- The live stretch's steps before the stretch are fixed (gradient removal
+  on). There is no gradient toggle, no contrast and no arcsinh or log
+  stretch in the live editor.
 - The per-target defaults table (`processing::target_defaults`) is still
   code, not built-in recipes.
-- The live preview does not run a recipe; it previews the stretch only, as
-  before.
+- The live preview does not run a recipe; it draws the view (stretch,
+  curves, green removal, saturation) on the payload, which is the output of
+  the fixed steps before the stretch.
+- `src/lib/stretch/renderer.ts` and `src/lib/stretch/mtf-solution.ts` (with
+  its test) are the editor's old renderer and payload-v1 parser. Nothing
+  imports them since the editor moved to stretchinator (2026-12-18); they
+  are still in the tree.

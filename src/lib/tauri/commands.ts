@@ -331,6 +331,10 @@ export const imageApi = {
     saturation?: number,
     /** Web: replace an externally attached rendition (otherwise 409). */
     force?: boolean,
+    /** The live stretch's view, when it has curves or a stretch per
+     *  channel (stretchinator's document). The run is then the usual steps
+     *  before the stretch followed by this view. */
+    view?: unknown,
   ) =>
     invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
       id,
@@ -339,6 +343,7 @@ export const imageApi = {
       greenRemoval,
       saturation,
       force,
+      view,
     }),
 
   /**

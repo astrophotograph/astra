@@ -193,6 +193,63 @@ describe("stretchStart", () => {
     });
   });
 
+  it("opens on the view when the last run had curves or a stretch per channel", () => {
+    const channel = (id: string, color: number[]) => ({
+      id,
+      enabled: true,
+      color,
+      auto: false,
+      black: 0.02,
+      white: 0.9,
+      mid: 0.1,
+      curve: [
+        [0, 0],
+        [0.5, 0.6],
+        [1, 1],
+      ],
+    });
+    const view = {
+      channels: [
+        channel("R", [1, 0, 0]),
+        channel("G", [0, 1, 0]),
+        channel("B", [0, 0, 1]),
+      ],
+      linked: false,
+      master: [
+        [0, 0],
+        [1, 1],
+      ],
+      saturation: 1.4,
+      greenRemoval: 0.3,
+      background: 0.25,
+    };
+    const recipe = {
+      version: 1,
+      autocrop: true,
+      steps: [
+        { op: "gradient", order: 2, sigma: 2.5 },
+        { op: "view", view, sigma: 2, shadowRule: "quietest" },
+      ],
+    };
+    const start = stretchStart(stored(recipe));
+    expect(start?.values).toEqual({
+      bgPercent: 0.25,
+      sigma: 2,
+      greenRemoval: 0.3,
+      saturation: 1.4,
+      view,
+    });
+    expect(start?.complete).toBe(true);
+
+    // A step after the view is something the editor does not show
+    const more = {
+      ...recipe,
+      steps: [...recipe.steps, { op: "denoise" }],
+    };
+    expect(stretchStart(stored(more))?.complete).toBe(false);
+    expect(stretchStart(stored(more))?.values.view).toEqual(view);
+  });
+
   it("has nothing to offer when the last run was another kind of stretch", () => {
     const dialog = {
       version: 1,

@@ -11,7 +11,10 @@ pub mod display;
 
 use std::path::Path;
 
-use processinator::{fits_to_image, PipelineConfig, StretchAlgorithm};
+use processinator::{
+    fits_to_image, read_fits, run_recipe, to_dynamic_image, PipelineConfig, Recipe,
+    StretchAlgorithm,
+};
 
 /// Parameters for the stretch pipeline.
 pub struct StretchParams {
@@ -89,5 +92,30 @@ pub fn generate_preview(
         file_size
     );
 
+    Ok(output_path.to_string_lossy().to_string())
+}
+
+/// Generate a JPEG preview from a FITS file by running a recipe: the path
+/// the live stretch takes when it sends a view (`processing::view_recipe`).
+/// Same output format as [`generate_preview`].
+///
+/// Returns the output path on success.
+pub fn generate_preview_from_recipe(
+    fits_path: &Path,
+    output_path: &Path,
+    recipe: &Recipe,
+) -> Result<String, String> {
+    let start = std::time::Instant::now();
+    let data = read_fits(fits_path).map_err(|e| e.to_string())?;
+    let processed = run_recipe(data, recipe).map_err(|e| e.to_string())?;
+    let rgb = to_dynamic_image(&processed).to_rgb8();
+    drop(processed);
+    let file = std::fs::File::create(output_path).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    // Quality 95, as processinator's own JPEG writer uses for `generate_preview`
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 95)
+        .encode_image(&rgb)
+        .map_err(|e| e.to_string())?;
+    log::info!("stretch: recipe preview in {:?}", start.elapsed());
     Ok(output_path.to_string_lossy().to_string())
 }

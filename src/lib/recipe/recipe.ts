@@ -189,12 +189,15 @@ export function parseRecipe(value: unknown): Recipe | null {
 
 // ── what the editors start from ─────────────────────────────────────────
 
-/** The live stretch's four sliders. */
+/** The live stretch's four sliders and, when the last run had curves or a
+ *  stretch per channel, the view it was drawn with. */
 export interface StretchStart {
   bgPercent: number;
   sigma: number;
   greenRemoval: number;
   saturation: number;
+  /** The stretchinator view of a `view` step, as stored. */
+  view?: z.infer<typeof viewSchema>;
 }
 
 /** The processing dialog's form. */
@@ -268,7 +271,9 @@ function onlyOps(steps: RecipeStep[], allowed: StepOp[]): boolean {
   return true;
 }
 
-/** The live stretch's start: the last run, if it was a linked MTF stretch. */
+/** The live stretch's start: the last run, if it was a linked MTF stretch
+ *  or a view (what the live stretch sends when it has curves or a stretch
+ *  per channel). */
 export function stretchStart(
   metadata: string | null | undefined,
 ): Start<StretchStart> | null {
@@ -279,6 +284,26 @@ export function stretchStart(
   const recipe = parseRecipe(processing.recipe);
   if (recipe) {
     const on = recipe.steps.filter((s) => s.enabled);
+    const viewStep = on.find((s) => s.op === "view");
+    if (viewStep?.op === "view") {
+      const v = viewStep.view;
+      return {
+        values: {
+          bgPercent: v.background,
+          sigma: viewStep.sigma,
+          greenRemoval: v.greenRemoval,
+          saturation: v.saturation,
+          view: v,
+        },
+        complete:
+          onlyOps(recipe.steps, ["gradient", "view"]) &&
+          recipe.steps.some((s) => s.op === "gradient") &&
+          viewStep.shadowRule === "quietest" &&
+          recipe.autocrop &&
+          !recipe.linkedNormalization,
+        processedAt,
+      };
+    }
     const tone = on.find((s) => s.op === "stretch");
     if (!tone || tone.op !== "stretch") return null;
     const a = tone.algorithm;

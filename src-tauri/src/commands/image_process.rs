@@ -447,7 +447,14 @@ pub async fn regenerate_preview(
     sigma: Option<f64>,
     green_removal: Option<f64>,
     saturation: Option<f64>,
+    // The live stretch editor's view (stretchinator's document), sent when
+    // it holds curves or a stretch per channel; see `processing::view_recipe`
+    view: Option<serde_json::Value>,
 ) -> Result<RegenerateResult, String> {
+    let view = view
+        .map(serde_json::from_value::<processinator::View>)
+        .transpose()
+        .map_err(|e| format!("Invalid view: {e}"))?;
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
     let image = repository::get_image_by_id(&mut conn, &id)
         .map_err(|e| e.to_string())?
@@ -496,11 +503,19 @@ pub async fn regenerate_preview(
                 saturation: saturation.unwrap_or(defaults.saturation),
                 ..defaults
             };
-            let result = crate::stretch::generate_preview(
-                std::path::Path::new(&fits),
-                std::path::Path::new(&out),
-                &params,
-            )?;
+            let result = match view {
+                Some(view) => crate::stretch::generate_preview_from_recipe(
+                    std::path::Path::new(&fits),
+                    std::path::Path::new(&out),
+                    &crate::processing::view_recipe(params.bg_percent, params.sigma, view)
+                        .map_err(|e| e.to_string())?,
+                )?,
+                None => crate::stretch::generate_preview(
+                    std::path::Path::new(&fits),
+                    std::path::Path::new(&out),
+                    &params,
+                )?,
+            };
 
             // Emit event immediately so frontend can show the preview
             let _ = app_handle.emit(

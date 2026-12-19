@@ -22,7 +22,8 @@ use std::path::Path;
 
 use image::imageops::FilterType;
 use processinator::{
-    read_fits, run_recipe, to_dynamic_image, PipelineConfig, Recipe, StepOp, StretchAlgorithm,
+    read_fits, run_recipe, to_dynamic_image, PipelineConfig, Recipe, RecipeError, Step, StepOp,
+    StretchAlgorithm, View,
 };
 use serde::Serialize;
 
@@ -325,6 +326,40 @@ pub fn stretch_recipe(
     }
 }
 
+/// The recipe for the live stretch editor when it has done more than its
+/// four sliders can say: curves, or a stretch per channel. `view` is the
+/// stretchinator view document the editor drew with.
+///
+/// The steps before the stretch are [`stretch_recipe`]'s, because the
+/// preview's pixels came from them. The stretch and everything after it is
+/// one `view` step, which is the same arithmetic as the browser's shader
+/// (processinator pins the two against shared fixtures). A linked view is
+/// solved again here at full resolution from `bg_percent` and `sigma`, as
+/// the plain live stretch is; a per-channel view carries its own numbers.
+pub fn view_recipe(bg_percent: f64, sigma: f64, mut view: View) -> Result<Recipe, RecipeError> {
+    // The view records that the stretch is linked and where the background
+    // goes; the editor's slider is the authority on the second
+    view.background = bg_percent;
+    let base = stretch_recipe(bg_percent, sigma, None, None);
+    let mut steps: Vec<Step> = base
+        .steps
+        .iter()
+        .take_while(|s| !matches!(s.op, StepOp::Stretch { .. }))
+        .cloned()
+        .collect();
+    steps.push(
+        StepOp::View {
+            view,
+            sigma,
+            shadow_rule: Default::default(),
+        }
+        .into(),
+    );
+    let recipe = Recipe { steps, ..base };
+    recipe.validate()?;
+    Ok(recipe)
+}
+
 /// Apply the live-stretch parameters over FITS bytes ([`stretch_recipe`]).
 /// The web Apply path of the live stretch.
 pub fn stretch_fits_bytes(
@@ -407,8 +442,13 @@ pub fn applied_from_recipe(recipe: &Recipe, target_type: &str) -> AppliedParams 
                 }
                 StretchAlgorithm::Linear { .. } => applied.stretch_method = "linear".to_string(),
             },
-            StepOp::View { view, .. } => {
+            StepOp::View { view, sigma, .. } => {
                 applied.stretch_method = "view".to_string();
+                // A linked view is solved from these two, as "mtf" is
+                if view.linked {
+                    applied.bg_percent = Some(view.background);
+                    applied.sigma = Some(*sigma);
+                }
                 applied.green_removal = Some(view.green_removal);
                 applied.saturation = Some(view.saturation);
             }

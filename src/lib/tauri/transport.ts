@@ -368,6 +368,9 @@ const WEB_ROUTES = {
       sigma: a.sigma,
       greenRemoval: a.greenRemoval,
       saturation: a.saturation,
+      // Curves or a stretch per channel: the daemon then runs the usual
+      // steps before the stretch and this view after them
+      view: a.view,
     });
     // Desktop returns local output paths; the web equivalents are the
     // image's own freshly re-variant-ed endpoints

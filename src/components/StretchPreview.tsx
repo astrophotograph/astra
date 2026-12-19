@@ -1,47 +1,88 @@
 /**
- * Live GPU stretch preview: WebGL2 canvas + parameter sliders.
+ * Live GPU stretch editor: a WebGL2 canvas, the stretch sliders and curves.
  *
- * Fetches the pre-stretch float payload once (`get_stretch_data`), then
- * every slider move recomputes the MTF solution and redraws on the GPU —
- * no Rust round-trip until Apply, which hands the chosen parameters to the
- * existing `regenerate_preview` pipeline.
+ * Fetches the pre-stretch float payload once (`get_stretch_data`); after
+ * that every slider move or curve drag redraws on the GPU, with no Rust
+ * round-trip until Apply. The drawing, the linked solver and the curve
+ * editor are the stretchinator library's; the state and its transitions
+ * are `@/lib/stretch/view-state`.
+ *
+ * Two modes: **linked** (background and sigma solve one stretch for all
+ * channels) and **per channel** (each channel has its own black, white and
+ * midtone). Curves, per channel and for the whole picture, work in both.
+ *
+ * Apply hands the caller a `StretchApply`. With a linked stretch and no
+ * curves that is the four slider values, as it always was; otherwise it
+ * also carries the view, and the pipeline applies that view at full
+ * resolution with the same arithmetic the shader used here.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, History, Loader2, X, Zap } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Check, History, Link2, Loader2, Unlink2, X, Zap } from "lucide-react";
+import { parseDisplayPayload, type DisplayPayload } from "stretchinator";
+import {
+  CurveEditor,
+  planesFromPayload,
+  StretchCanvas,
+} from "stretchinator/react";
 
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { imageApi } from "@/lib/tauri/commands";
-import { parseStretchPayload } from "@/lib/stretch/mtf-solution";
-import { StretchRenderer } from "@/lib/stretch/renderer";
+import {
+  applyRequest,
+  autoChannel,
+  hasCurves,
+  isIdentity,
+  resetCurves,
+  setChannel,
+  setColour,
+  setLinked,
+  setLinkedParams,
+  setMaster,
+  solverFor,
+  startState,
+  stretchedHistogram32,
+  type LiveState,
+  type StretchApply,
+} from "@/lib/stretch/view-state";
 
 interface StretchPreviewProps {
   imageId: string;
   initialBgPercent: number;
   initialSigma: number;
   /** The image's last live stretch, when it has one (`stretchStart`). The
-   *  sliders then open on it: `initialBgPercent`/`initialSigma` carry its
+   *  editor then opens on it: `initialBgPercent`/`initialSigma` carry its
    *  first two numbers and this carries the colour ones, which otherwise
-   *  come from the payload header's pipeline defaults. `complete: false`
-   *  means that run had steps these sliders do not show. */
-  lastUsed?: { greenRemoval: number; saturation: number; complete: boolean };
-  /** What "Defaults" goes back to when the sliders opened on `lastUsed`. */
+   *  come from the payload header's pipeline defaults, and the view when
+   *  that run had curves or a stretch per channel. `complete: false` means
+   *  that run had steps this editor does not show. */
+  lastUsed?: {
+    greenRemoval: number;
+    saturation: number;
+    complete: boolean;
+    view?: unknown;
+  };
+  /** What "Use defaults" goes back to when the editor opened on `lastUsed`. */
   defaults?: { bgPercent: number; sigma: number };
   /** Apply is running (disables controls, shows spinner). */
   isApplying: boolean;
-  /** greenRemoval/saturation are undefined for mono images (both are
-   *  color-only no-ops in the pipeline). */
-  onApply: (
-    bgPercent: number,
-    sigma: number,
-    greenRemoval?: number,
-    saturation?: number,
-  ) => void;
+  onApply: (request: StretchApply) => void;
   onCancel: () => void;
   /** Payload fetch or WebGL2 setup failed — caller falls back to presets. */
   onUnavailable: (reason: string) => void;
 }
+
+/** Which curve the curve editor shows: the whole picture's or a channel's. */
+type Selected = "master" | string;
+
+const STROKES: Record<string, string> = {
+  master: "#e5e7eb",
+  L: "#e5e7eb",
+  R: "#f87171",
+  G: "#4ade80",
+  B: "#60a5fa",
+};
 
 export function StretchPreview({
   imageId,
@@ -54,115 +95,109 @@ export function StretchPreview({
   onCancel,
   onUnavailable,
 }: StretchPreviewProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const rendererRef = useRef<StretchRenderer | null>(null);
-  const rafRef = useRef(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [bgPercent, setBgPercent] = useState(initialBgPercent);
-  const [sigma, setSigma] = useState(initialSigma);
-  // Color-only cosmetic params; seeded from the payload header's pipeline
-  // defaults once it arrives (isColor stays false for mono, hiding them)
-  const [isColor, setIsColor] = useState(false);
-  const [greenRemoval, setGreenRemoval] = useState(lastUsed?.greenRemoval ?? 0.5);
-  const [saturation, setSaturation] = useState(lastUsed?.saturation ?? 1.25);
-  // Whether the sliders still show the last run (until "Defaults" is pressed)
+  const [payload, setPayload] = useState<DisplayPayload | null>(null);
+  const [state, setState] = useState<LiveState | null>(null);
+  const [selected, setSelected] = useState<Selected>("master");
+  // Whether the editor still shows the last run (until "Use defaults")
   const [fromLast, setFromLast] = useState(!!lastUsed);
-  // The payload header's pipeline defaults, for "Defaults"
-  const headerDefaults = useRef({ greenRemoval: 0.5, saturation: 1.25 });
-  const lastUsedRef = useRef(lastUsed);
 
-  // Latest values for the load effect to render once ready, without
-  // re-triggering the payload fetch when sliders move
-  const paramsRef = useRef({ bgPercent, sigma });
-  paramsRef.current = { bgPercent, sigma };
+  // Read once, when the payload arrives; later changes of these props must
+  // not refetch or reset the editor
+  const startRef = useRef({ initialBgPercent, initialSigma, lastUsed });
+  const onUnavailableRef = useRef(onUnavailable);
+  onUnavailableRef.current = onUnavailable;
+
+  const solver = useMemo(
+    () => (payload ? solverFor(payload) : null),
+    [payload],
+  );
+  const planes = useMemo(
+    () => (payload ? planesFromPayload(payload, imageId) : {}),
+    [payload, imageId],
+  );
+  const isColor = (payload?.channels ?? 1) > 1;
+  const isLoading = !payload || !state || !solver;
+  const disabled = isLoading || isApplying;
 
   useEffect(() => {
     let cancelled = false;
-
-    setIsLoading(true);
+    setPayload(null);
+    setState(null);
     imageApi
       .getStretchData(imageId)
       .then((buf) => {
-        if (cancelled || !canvasRef.current) return;
-        const payload = parseStretchPayload(buf);
-        const renderer = new StretchRenderer(canvasRef.current, payload);
-        rendererRef.current = renderer;
-        setIsColor(renderer.isColor);
-        headerDefaults.current = {
-          greenRemoval: payload.greenRemoval,
-          saturation: payload.saturation,
-        };
+        if (cancelled) return;
+        const parsed = parseDisplayPayload(buf);
+        const start = startRef.current;
         // The colour sliders open on the last run when there was one, and
         // on the header's pipeline defaults otherwise
-        const colour = lastUsedRef.current ?? headerDefaults.current;
-        if (renderer.isColor) {
-          setGreenRemoval(colour.greenRemoval);
-          setSaturation(colour.saturation);
-        }
-        renderer.setParams(
-          paramsRef.current.bgPercent,
-          paramsRef.current.sigma,
-          colour.greenRemoval,
-          colour.saturation,
+        const colour = start.lastUsed ?? parsed;
+        setState(
+          startState(solverFor(parsed), {
+            bgPercent: start.initialBgPercent,
+            sigma: start.initialSigma,
+            greenRemoval: colour.greenRemoval,
+            saturation: colour.saturation,
+            view: start.lastUsed?.view,
+          }),
         );
-        setIsLoading(false);
+        setPayload(parsed);
       })
       .catch((err) => {
-        if (!cancelled) onUnavailable(String(err));
+        if (!cancelled) onUnavailableRef.current(String(err));
       });
-
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafRef.current);
-      rendererRef.current?.dispose();
-      rendererRef.current = null;
     };
-    // onUnavailable intentionally omitted: identity changes must not refetch
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imageId]);
 
-  // Coalesce slider updates to one redraw per frame
-  const scheduleRender = useCallback(
-    (bg: number, sig: number, green: number, sat: number) => {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = requestAnimationFrame(() => {
-        rendererRef.current?.setParams(bg, sig, green, sat);
-      });
-    },
-    [],
-  );
+  const channel =
+    selected === "master"
+      ? null
+      : (state?.view.channels.find((ch) => ch.id === selected) ?? null);
+
+  // The selected channel's histogram after its stretch, behind its curve
+  const histogram = useMemo(() => {
+    if (!payload || !channel) return null;
+    const index = state!.view.channels.findIndex((ch) => ch.id === channel.id);
+    const plane = payload.planes[index];
+    if (!(plane instanceof Float32Array)) return null;
+    return stretchedHistogram32(plane, channel);
+    // Only the numbers that shape the histogram, not the curve being dragged
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payload, channel?.id, channel?.black, channel?.white, channel?.mid]);
+
+  const update = (change: (s: LiveState) => LiveState) =>
+    setState((s) => (s ? change(s) : s));
 
   const handleDefaults = () => {
-    const bg = defaults?.bgPercent ?? initialBgPercent;
-    const sig = defaults?.sigma ?? initialSigma;
-    const { greenRemoval: green, saturation: sat } = headerDefaults.current;
-    setBgPercent(bg);
-    setSigma(sig);
-    setGreenRemoval(green);
-    setSaturation(sat);
+    if (!payload || !solver) return;
+    setState(
+      startState(solver, {
+        bgPercent: defaults?.bgPercent ?? initialBgPercent,
+        sigma: defaults?.sigma ?? initialSigma,
+        greenRemoval: payload.greenRemoval,
+        saturation: payload.saturation,
+      }),
+    );
+    setSelected("master");
     setFromLast(false);
-    scheduleRender(bg, sig, green, sat);
   };
 
-  const handleBgChange = (value: number) => {
-    setBgPercent(value);
-    scheduleRender(value, sigma, greenRemoval, saturation);
-  };
-
-  const handleSigmaChange = (value: number) => {
-    setSigma(value);
-    scheduleRender(bgPercent, value, greenRemoval, saturation);
-  };
-
-  const handleGreenChange = (value: number) => {
-    setGreenRemoval(value);
-    scheduleRender(bgPercent, sigma, value, saturation);
-  };
-
-  const handleSaturationChange = (value: number) => {
-    setSaturation(value);
-    scheduleRender(bgPercent, sigma, greenRemoval, value);
-  };
+  const view = state?.view;
+  const linked = view?.linked ?? true;
+  const curve = channel ? channel.curve : (view?.master ?? null);
+  const tabs: { id: Selected; label: string }[] = isColor
+    ? [
+        { id: "master", label: "RGB" },
+        ...(view?.channels ?? []).map((ch) => ({ id: ch.id, label: ch.id })),
+      ]
+    : [];
+  const marked = (id: Selected) =>
+    !!view &&
+    (id === "master"
+      ? !isIdentity(view.master)
+      : !isIdentity(view.channels.find((ch) => ch.id === id)?.curve ?? []));
 
   return (
     <div className="space-y-2">
@@ -171,18 +206,23 @@ export function StretchPreview({
           <Zap className="w-3.5 h-3.5 text-amber-400" />
           Live stretch
         </div>
-        {isLoading && (
-          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 aspect-video">
+        {isLoading ? (
+          <div className="flex flex-col items-center justify-center gap-3 aspect-video">
             <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
             <p className="text-sm text-muted-foreground">Loading FITS data…</p>
           </div>
+        ) : (
+          // The box has the image's shape, capped at 70vh so a portrait
+          // frame can't push the controls below the fold; the canvas
+          // letterboxes inside it instead of distorting
+          <StretchCanvas
+            view={state.view}
+            planes={planes}
+            onError={(message) => onUnavailableRef.current(message)}
+            className="w-full max-h-[70vh]"
+            style={{ aspectRatio: `${payload.width} / ${payload.height}` }}
+          />
         )}
-        {/* Cap at 70vh so portrait frames can't push the sliders below the
-            fold; object-contain letterboxes instead of distorting */}
-        <canvas
-          ref={canvasRef}
-          className={`w-full h-auto max-h-[70vh] object-contain block ${isLoading ? "invisible" : ""}`}
-        />
       </div>
 
       {fromLast && lastUsed && (
@@ -191,108 +231,272 @@ export function StretchPreview({
           <span>
             Opened on this image's last stretch.
             {!lastUsed.complete &&
-              " That run also had steps these sliders don't show; Apply replaces them."}
+              " That run also had steps this editor doesn't show; Apply replaces them."}
           </span>
           <Button
             variant="link"
             size="sm"
             className="h-auto p-0 text-xs"
             onClick={handleDefaults}
-            disabled={isLoading || isApplying}
+            disabled={disabled}
           >
             Use defaults
           </Button>
         </div>
       )}
 
-      <div className="rounded-lg border border-border bg-card px-4 py-3 flex flex-wrap items-center gap-x-6 gap-y-3">
-        <div className="flex items-center gap-3 min-w-[220px] flex-1">
-          <span className="text-xs text-muted-foreground whitespace-nowrap w-24">
-            Background {(bgPercent * 100).toFixed(0)}%
-          </span>
-          <Slider
-            value={[bgPercent]}
-            min={0.02}
-            max={0.5}
-            step={0.005}
-            disabled={isLoading || isApplying}
-            onValueChange={([v]) => handleBgChange(v)}
-          />
-        </div>
-        <div className="flex items-center gap-3 min-w-[220px] flex-1">
-          <span className="text-xs text-muted-foreground whitespace-nowrap w-24">
-            Shadows σ {sigma.toFixed(1)}
-          </span>
-          <Slider
-            value={[sigma]}
-            min={0}
-            max={5}
-            step={0.1}
-            disabled={isLoading || isApplying}
-            onValueChange={([v]) => handleSigmaChange(v)}
-          />
-        </div>
-        {isColor && (
-          <>
-            <div className="flex items-center gap-3 min-w-[220px] flex-1">
-              <span className="text-xs text-muted-foreground whitespace-nowrap w-24">
-                SCNR {(greenRemoval * 100).toFixed(0)}%
-              </span>
-              <Slider
-                value={[greenRemoval]}
-                min={0}
-                max={1}
-                step={0.05}
-                disabled={isLoading || isApplying}
-                onValueChange={([v]) => handleGreenChange(v)}
-              />
-            </div>
-            <div className="flex items-center gap-3 min-w-[220px] flex-1">
-              <span className="text-xs text-muted-foreground whitespace-nowrap w-24">
-                Saturation {saturation.toFixed(2)}
-              </span>
-              <Slider
-                value={[saturation]}
-                min={0}
-                max={2}
-                step={0.05}
-                disabled={isLoading || isApplying}
-                onValueChange={([v]) => handleSaturationChange(v)}
-              />
-            </div>
-          </>
-        )}
-        <div className="flex items-center gap-2 ml-auto">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onCancel}
-            disabled={isApplying}
-          >
-            <X className="w-4 h-4 mr-1" />
-            Cancel
-          </Button>
-          <Button
-            size="sm"
-            onClick={() =>
-              onApply(
-                bgPercent,
-                sigma,
-                isColor ? greenRemoval : undefined,
-                isColor ? saturation : undefined,
-              )
-            }
-            disabled={isLoading || isApplying}
-          >
-            {isApplying ? (
-              <Loader2 className="w-4 h-4 mr-1 animate-spin" />
-            ) : (
-              <Check className="w-4 h-4 mr-1" />
+      <div className="rounded-lg border border-border bg-card px-4 py-3 flex flex-wrap gap-x-6 gap-y-4">
+        {/* Curves */}
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-1 h-7">
+            {tabs.map((tab) => (
+              <Button
+                key={tab.id}
+                variant={selected === tab.id ? "secondary" : "ghost"}
+                size="sm"
+                className="h-7 px-2 text-xs"
+                style={{
+                  color: tab.id === "master" ? undefined : STROKES[tab.id],
+                }}
+                onClick={() => setSelected(tab.id)}
+                disabled={disabled}
+                aria-pressed={selected === tab.id}
+              >
+                {tab.label}
+                {marked(tab.id) && <span aria-label="has a curve">•</span>}
+              </Button>
+            ))}
+            {!isColor && (
+              <span className="text-xs text-muted-foreground">Curve</span>
             )}
-            Apply
+          </div>
+          {curve && (
+            <div className={disabled ? "pointer-events-none opacity-60" : ""}>
+              <CurveEditor
+                points={curve}
+                onChange={(points) =>
+                  update((s) =>
+                    channel
+                      ? setChannel(s, channel.id, { curve: points })
+                      : setMaster(s, points),
+                  )
+                }
+                histogram={histogram}
+                stroke={STROKES[selected] ?? STROKES.master}
+                label={channel ? `${channel.id} channel` : "Whole picture"}
+                size={180}
+              />
+            </div>
+          )}
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto p-0 text-xs self-start"
+            onClick={() => update(resetCurves)}
+            disabled={disabled || !view || !hasCurves(view)}
+          >
+            Reset curves
           </Button>
+        </div>
+
+        {/* Stretch and colour */}
+        <div className="flex-1 min-w-[260px] flex flex-col gap-3">
+          {isColor && (
+            <div className="flex items-center gap-2 h-7">
+              <Button
+                variant={linked ? "secondary" : "ghost"}
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() =>
+                  solver && update((s) => setLinked(s, solver, true))
+                }
+                disabled={disabled}
+                aria-pressed={linked}
+              >
+                <Link2 className="w-3.5 h-3.5 mr-1" />
+                Linked
+              </Button>
+              <Button
+                variant={linked ? "ghost" : "secondary"}
+                size="sm"
+                className="h-7 px-2 text-xs"
+                onClick={() => {
+                  if (!solver) return;
+                  update((s) => setLinked(s, solver, false));
+                  if (selected === "master") setSelected("R");
+                }}
+                disabled={disabled}
+                aria-pressed={!linked}
+              >
+                <Unlink2 className="w-3.5 h-3.5 mr-1" />
+                Per channel
+              </Button>
+            </div>
+          )}
+
+          {linked ? (
+            <>
+              <Row
+                label={`Background ${((state?.bgPercent ?? 0) * 100).toFixed(0)}%`}
+              >
+                <Slider
+                  value={[state?.bgPercent ?? initialBgPercent]}
+                  min={0.02}
+                  max={0.5}
+                  step={0.005}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    solver &&
+                    update((s) => setLinkedParams(s, solver, { bgPercent: v }))
+                  }
+                />
+              </Row>
+              <Row label={`Shadows σ ${(state?.sigma ?? 0).toFixed(1)}`}>
+                <Slider
+                  value={[state?.sigma ?? initialSigma]}
+                  min={0}
+                  max={5}
+                  step={0.1}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    solver &&
+                    update((s) => setLinkedParams(s, solver, { sigma: v }))
+                  }
+                />
+              </Row>
+            </>
+          ) : channel ? (
+            <>
+              <Row label={`${channel.id} black ${channel.black.toFixed(3)}`}>
+                <Slider
+                  value={[channel.black]}
+                  min={0}
+                  max={1}
+                  step={0.001}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    update((s) => setChannel(s, channel.id, { black: v }))
+                  }
+                />
+              </Row>
+              <Row label={`${channel.id} white ${channel.white.toFixed(3)}`}>
+                <Slider
+                  value={[channel.white]}
+                  min={0}
+                  max={1}
+                  step={0.001}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    update((s) => setChannel(s, channel.id, { white: v }))
+                  }
+                />
+              </Row>
+              <Row label={`${channel.id} midtone ${channel.mid.toFixed(3)}`}>
+                <Slider
+                  value={[channel.mid]}
+                  min={0.001}
+                  max={0.999}
+                  step={0.001}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    update((s) => setChannel(s, channel.id, { mid: v }))
+                  }
+                />
+              </Row>
+              <Button
+                variant="link"
+                size="sm"
+                className="h-auto p-0 text-xs self-start"
+                disabled={disabled}
+                onClick={() => {
+                  const index = view!.channels.findIndex(
+                    (ch) => ch.id === channel.id,
+                  );
+                  const stats = payload?.stats[index];
+                  if (stats) update((s) => autoChannel(s, channel.id, stats));
+                }}
+              >
+                Auto-stretch {channel.id} from its own statistics
+              </Button>
+            </>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Pick R, G or B to set that channel's black point, white point and
+              midtone.
+            </p>
+          )}
+
+          {isColor && view && (
+            <>
+              <Row label={`SCNR ${(view.greenRemoval * 100).toFixed(0)}%`}>
+                <Slider
+                  value={[view.greenRemoval]}
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    update((s) => setColour(s, { greenRemoval: v }))
+                  }
+                />
+              </Row>
+              <Row label={`Saturation ${view.saturation.toFixed(2)}`}>
+                <Slider
+                  value={[view.saturation]}
+                  min={0}
+                  max={2}
+                  step={0.05}
+                  disabled={disabled}
+                  onValueChange={([v]) =>
+                    update((s) => setColour(s, { saturation: v }))
+                  }
+                />
+              </Row>
+            </>
+          )}
+
+          <div className="flex items-center gap-2 ml-auto mt-auto">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onCancel}
+              disabled={isApplying}
+            >
+              <X className="w-4 h-4 mr-1" />
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => state && onApply(applyRequest(state, isColor))}
+              disabled={disabled}
+            >
+              {isApplying ? (
+                <Loader2 className="w-4 h-4 mr-1 animate-spin" />
+              ) : (
+                <Check className="w-4 h-4 mr-1" />
+              )}
+              Apply
+            </Button>
+          </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function Row({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="text-xs text-muted-foreground whitespace-nowrap w-32">
+        {label}
+      </span>
+      {children}
     </div>
   );
 }

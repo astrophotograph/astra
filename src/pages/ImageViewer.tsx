@@ -725,19 +725,20 @@ export default function ImageViewerPage() {
     greenRemoval?: number,
     saturation?: number,
     force = false,
+    view?: unknown,
   ) => {
     if (!image) return;
     setIsRegenerating(true);
     toast.info("Regenerating preview...");
     try {
-      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force);
+      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view);
       toast.success("Preview regenerated");
       await reloadServedPreview();
     } catch (e) {
       if (e instanceof HttpError && e.status === 409 && !force) {
         // An externally attached rendition is in the way: ask first
         setReplaceExternalPrompt(
-          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true),
+          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view),
         );
         return;
       }
@@ -1038,13 +1039,14 @@ export default function ImageViewerPage() {
                       greenRemoval: lastStretch.values.greenRemoval,
                       saturation: lastStretch.values.saturation,
                       complete: lastStretch.complete,
+                      view: lastStretch.values.view,
                     }
                   : undefined
               }
               defaults={defaultStretch}
               isApplying={isRegenerating}
-              onApply={async (bg, sigma, greenRemoval, saturation) => {
-                await handleRegeneratePreview(bg, sigma, greenRemoval, saturation);
+              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view }) => {
+                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view);
                 setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}

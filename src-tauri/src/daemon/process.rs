@@ -115,6 +115,11 @@ pub struct ProcessBody {
     /// ignored. It is kept as a value here and checked in the handler, so an
     /// invalid one gets a 422 that names the step, not a body-parse error.
     recipe: Option<serde_json::Value>,
+    /// With `stretchMethod: "mtf"`: the stretchinator view the live stretch
+    /// editor drew with, sent when it holds curves or a stretch per channel.
+    /// The run is then [`processing::view_recipe`]: the usual steps before
+    /// the stretch, then the view. Checked in the handler like `recipe`.
+    view: Option<serde_json::Value>,
 }
 
 /// The live-stretch Apply parameters carved out of a `ProcessBody` when
@@ -233,6 +238,31 @@ pub async fn process_image(
             }
         },
         None => None,
+    };
+    // The live stretch with a view is a recipe too, made here so that it is
+    // refused, if it must be, before anything is touched
+    let recipe = match (recipe, &mtf, body.view.take()) {
+        (None, Some(m), Some(value)) => {
+            let made = serde_json::from_value::<processinator::View>(value)
+                .map_err(|e| format!("view: {e}"))
+                .and_then(|view| {
+                    processing::view_recipe(m.bg_percent, m.sigma, view).map_err(|e| e.message)
+                });
+            match made {
+                Ok(recipe) => Some(recipe),
+                Err(message) => {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({
+                            "error": "invalid_view",
+                            "message": message,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        (recipe, _, _) => recipe,
     };
     let params = body.into_params();
 
@@ -503,15 +533,18 @@ pub async fn stretch_data(
     let hfs_path = resolve_hfs_path(&image).expect("processable implies hfs path");
 
     // The payload is a pure function of the FITS blob, the fixed prepare
-    // config, and max_dim — deliberately NOT keyed on the row's updated_at,
+    // config, the payload version (a browser must never parse a cached
+    // body of one version as another), and max_dim — deliberately NOT keyed on the row's updated_at,
     // so an Apply (which bumps the row) can't invalidate a cached payload.
     // A conditional hit exits before any HoardFS or pipeline work; paired
     // with `no-cache` the browser revalidates each open and reuses its
     // cached copy on the 304.
-    let etag = image
-        .blob_id
-        .as_deref()
-        .map(|blob| format!("\"sd1-{blob}-{max_dim}\""));
+    let etag = image.blob_id.as_deref().map(|blob| {
+        format!(
+            "\"sd{}-{blob}-{max_dim}\"",
+            crate::stretch::display::PAYLOAD_VERSION
+        )
+    });
     if let Some(etag) = &etag {
         if if_none_match_hits(&headers, etag) {
             let mut response = StatusCode::NOT_MODIFIED.into_response();
@@ -1088,15 +1121,16 @@ pub(crate) mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(etag.starts_with("\"sd1-"), "{etag}");
+        assert!(etag.starts_with("\"sd2-"), "{etag}");
 
         // RGB synthetic → 3 channels, 65536-bin green histogram, and no
         // downsample (256² is under the web default cap)
         let h = payload_header(&body);
-        assert_eq!(h["version"], 1);
+        assert_eq!(h["version"], 2);
         assert_eq!(h["channels"], 3);
         assert_eq!(h["histBins"], 65536);
         assert_eq!(h["stats"].as_array().unwrap().len(), 3);
+        assert_eq!(h["linkedStats"].as_array().unwrap().len(), 3);
         assert_eq!(h["width"], h["fullWidth"]);
 
         // Conditional revalidation exits before any pipeline work
@@ -1444,6 +1478,130 @@ pub(crate) mod tests {
         assert_eq!(json(&body)["recipe"]["steps"][4]["op"], "curve");
         let (_, _, curved) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_ne!(first, curved);
+    }
+
+    fn rgb_view(linked: bool) -> serde_json::Value {
+        let channel = |id: &str, color: [f64; 3]| {
+            serde_json::json!({
+                "id": id, "enabled": true, "color": color, "auto": false,
+                "black": 0.02, "white": 0.9, "mid": 0.1, "curve": [[0.0, 0.0], [1.0, 1.0]],
+            })
+        };
+        serde_json::json!({
+            "channels": [
+                channel("R", [1.0, 0.0, 0.0]),
+                channel("G", [0.0, 1.0, 0.0]),
+                channel("B", [0.0, 0.0, 1.0]),
+            ],
+            "linked": linked,
+            "master": [[0.0, 0.0], [1.0, 1.0]],
+            "saturation": 1.25,
+            "greenRemoval": 0.5,
+            "background": 0.25,
+        })
+    }
+
+    /// The live stretch sends its view when it holds curves or a stretch per
+    /// channel. The run is the usual linear steps and then the view; a curve
+    /// changes the picture; and the stored recipe reproduces it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_live_stretch_can_send_a_view() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let process_uri = format!("/api/images/{}/process", img.id);
+        let mtf = |view: serde_json::Value| serde_json::json!({ "stretchMethod": "mtf", "bgPercent": 0.25, "sigma": 2.0, "view": view });
+
+        // Linked, no curves
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(mtf(rgb_view(true))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let result = json(&body);
+        let ops: Vec<&str> = result["recipe"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["gradient", "view"]);
+        assert_eq!(result["recipe"]["steps"][1]["sigma"], 2.0);
+        assert_eq!(result["recipe"]["steps"][1]["view"]["background"], 0.25);
+        assert_eq!(result["processingParams"]["stretchMethod"], "view");
+        assert_eq!(result["processingParams"]["bgPercent"], 0.25);
+        let (_, _, linked) = request(&router, "GET", &alice, &preview_uri, None).await;
+
+        // The same with the red channel's curve pulled flat to zero: another picture
+        let mut curved = rgb_view(true);
+        curved["channels"][0]["curve"] = serde_json::json!([[0.0, 0.0], [1.0, 0.0]]);
+        let (status, _, body) =
+            request(&router, "POST", &alice, &process_uri, Some(mtf(curved))).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let stored = json(&body)["recipe"].clone();
+        let (_, _, with_curve) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(linked, with_curve);
+
+        // Per channel: the view's own numbers, so another picture again
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(mtf(rgb_view(false))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(json(&body)["processingParams"].get("bgPercent").is_none());
+        let (_, _, per_channel) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(per_channel, with_curve);
+        assert_ne!(per_channel, linked);
+
+        // The stored recipe of the curved run gives the curved picture back
+        let (status, _, _) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({ "recipe": stored })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, again) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_eq!(again, with_curve);
+    }
+
+    /// A view that is not one is a 422 and nothing is touched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invalid_view_is_422_and_changes_nothing() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let process_uri = format!("/api/images/{}/process", img.id);
+        let (_, _, before) = request(&router, "GET", &alice, &preview_uri, None).await;
+
+        let mut bad_curve = rgb_view(true);
+        bad_curve["master"] = serde_json::json!([[0.0, 0.0], [1.0, 2.0]]);
+        for view in [serde_json::json!({ "channels": "all of them" }), bad_curve] {
+            let (status, _, body) = request(
+                &router,
+                "POST",
+                &alice,
+                &process_uri,
+                Some(serde_json::json!({ "stretchMethod": "mtf", "view": view })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            let err = json(&body);
+            assert_eq!(err["error"], "invalid_view");
+            assert!(err["message"].as_str().unwrap().contains("view"), "{err}");
+        }
+        let (_, _, after) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_eq!(before, after);
     }
 
     #[tokio::test(flavor = "multi_thread")]
