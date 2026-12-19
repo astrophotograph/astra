@@ -1,0 +1,369 @@
+import { describe, it, expect } from "vitest";
+import examples from "./recipe-examples.json";
+import {
+  dialogStart,
+  parseRecipe,
+  recipeSchema,
+  storedRecipe,
+  stretchStart,
+} from "./recipe";
+
+const meta = (processing: unknown) =>
+  JSON.stringify({ object_name: "M 42", processing });
+const stretch = (algorithm: unknown, extra: object = {}) => ({
+  op: "stretch",
+  algorithm,
+  ...extra,
+});
+const mtf = { method: "mtf", bgPercent: 0.2, sigma: 2.5, linked: true };
+
+describe("the recipe format (processinator's examples)", () => {
+  it.each(examples.valid.map((c) => [c.name, c.recipe] as const))(
+    "accepts: %s",
+    (_name, recipe) => {
+      const parsed = recipeSchema.safeParse(recipe);
+      expect(parsed.error?.issues).toBeUndefined();
+      // what it parses to is itself a recipe, and stable
+      expect(recipeSchema.parse(parsed.data)).toEqual(parsed.data);
+    },
+  );
+
+  it.each(examples.invalid.map((c) => [c.name, c.recipe] as const))(
+    "refuses: %s",
+    (_name, recipe) => {
+      expect(parseRecipe(recipe)).toBeNull();
+    },
+  );
+
+  it("has both kinds of example", () => {
+    expect(examples.valid.length).toBeGreaterThanOrEqual(6);
+    expect(examples.invalid.length).toBeGreaterThanOrEqual(18);
+  });
+
+  it("fills in processinator's defaults", () => {
+    const r = recipeSchema.parse({
+      version: 1,
+      steps: [
+        { op: "gradient" },
+        stretch({ method: "arcsinh", factor: 0.1 }),
+        { op: "denoise" },
+      ],
+    });
+    expect(r.autocrop).toBe(true);
+    expect(r.linkedNormalization).toBe(false);
+    expect(r.steps[0]).toEqual({
+      op: "gradient",
+      order: 2,
+      sigma: 2.5,
+      enabled: true,
+    });
+    expect(r.steps[2]).toEqual({
+      op: "denoise",
+      scales: 4,
+      threshold: 3,
+      mode: "hard",
+      enabled: true,
+    });
+  });
+});
+
+describe("storedRecipe", () => {
+  const recipe = { version: 1, steps: [stretch(mtf)] };
+
+  it("reads the recipe of the last in-app processing", () => {
+    expect(
+      storedRecipe(meta({ engine: "processinator-native", recipe }))?.steps,
+    ).toHaveLength(1);
+  });
+
+  it("is null without one, for bad JSON, and for a broken recipe", () => {
+    expect(storedRecipe(null)).toBeNull();
+    expect(storedRecipe("{not json")).toBeNull();
+    expect(storedRecipe(JSON.stringify({ object_name: "M 42" }))).toBeNull();
+    expect(
+      storedRecipe(meta({ engine: "processinator-native", params: {} })),
+    ).toBeNull();
+    expect(
+      storedRecipe(
+        meta({
+          engine: "processinator-native",
+          recipe: { version: 9, steps: [] },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("ignores an externally attached rendition", () => {
+    expect(storedRecipe(meta({ engine: "external", recipe }))).toBeNull();
+  });
+});
+
+describe("stretchStart", () => {
+  const liveStretch = {
+    version: 1,
+    name: "Live stretch",
+    autocrop: true,
+    linkedNormalization: false,
+    steps: [
+      { op: "gradient", order: 2, sigma: 2.5 },
+      stretch(mtf, { shadowRule: "quietest" }),
+      { op: "greenRemoval", amount: 0.3 },
+      { op: "saturation", amount: 1.4 },
+    ],
+  };
+  const stored = (recipe: unknown) =>
+    meta({
+      engine: "processinator-native",
+      processed_at: "2026-12-18T20:00:00Z",
+      recipe,
+    });
+
+  it("opens at the last live stretch", () => {
+    expect(stretchStart(stored(liveStretch))).toEqual({
+      values: {
+        bgPercent: 0.2,
+        sigma: 2.5,
+        greenRemoval: 0.3,
+        saturation: 1.4,
+      },
+      complete: true,
+      processedAt: "2026-12-18T20:00:00Z",
+    });
+  });
+
+  it("reads a missing cosmetic step as its no-op value", () => {
+    // green removal 0 and saturation 1 are stored as no step at all
+    const r = { ...liveStretch, steps: liveStretch.steps.slice(0, 2) };
+    expect(stretchStart(stored(r))?.values).toEqual({
+      bgPercent: 0.2,
+      sigma: 2.5,
+      greenRemoval: 0,
+      saturation: 1,
+    });
+    expect(stretchStart(stored(r))?.complete).toBe(true);
+  });
+
+  it("says so when the recipe has more than the sliders show", () => {
+    const withCurve = {
+      ...liveStretch,
+      steps: [
+        ...liveStretch.steps,
+        {
+          op: "curve",
+          points: [
+            [0, 0],
+            [0.5, 0.7],
+            [1, 1],
+          ],
+        },
+      ],
+    };
+    expect(stretchStart(stored(withCurve))).toMatchObject({
+      values: { bgPercent: 0.2 },
+      complete: false,
+    });
+
+    const reordered = {
+      ...liveStretch,
+      steps: [0, 1, 3, 2].map((i) => liveStretch.steps[i]),
+    };
+    expect(stretchStart(stored(reordered))?.complete).toBe(false);
+
+    const noGradient = { ...liveStretch, steps: liveStretch.steps.slice(1) };
+    expect(stretchStart(stored(noGradient))?.complete).toBe(false);
+
+    const noisiest = {
+      ...liveStretch,
+      steps: [liveStretch.steps[0], stretch(mtf, { shadowRule: "noisiest" })],
+    };
+    expect(stretchStart(stored(noisiest))?.complete).toBe(false);
+  });
+
+  it("skips a disabled step, and reports the recipe as more than the sliders show", () => {
+    const r = {
+      ...liveStretch,
+      steps: [
+        ...liveStretch.steps.slice(0, 3),
+        { op: "saturation", amount: 1.4, enabled: false },
+      ],
+    };
+    expect(stretchStart(stored(r))).toMatchObject({
+      values: { saturation: 1 },
+      complete: false,
+    });
+  });
+
+  it("has nothing to offer when the last run was another kind of stretch", () => {
+    const dialog = {
+      version: 1,
+      steps: [stretch({ method: "arcsinh", factor: 0.1 })],
+    };
+    expect(stretchStart(stored(dialog))).toBeNull();
+    const unlinked = {
+      version: 1,
+      steps: [stretch({ ...mtf, linked: false })],
+    };
+    expect(stretchStart(stored(unlinked))).toBeNull();
+    expect(stretchStart(null)).toBeNull();
+  });
+
+  it("falls back to the flat summary of a run made before recipes were stored", () => {
+    const legacy = meta({
+      engine: "processinator-native",
+      processed_at: "2026-11-01T00:00:00Z",
+      params: {
+        targetType: "manual",
+        stretchMethod: "mtf",
+        bgPercent: 0.25,
+        sigma: 2,
+        greenRemoval: 0,
+        saturation: 2,
+      },
+    });
+    expect(stretchStart(legacy)).toEqual({
+      values: { bgPercent: 0.25, sigma: 2, greenRemoval: 0, saturation: 2 },
+      complete: true,
+      processedAt: "2026-11-01T00:00:00Z",
+    });
+    // a dialog run has no live-stretch numbers
+    expect(
+      stretchStart(
+        meta({
+          engine: "processinator-native",
+          params: { stretchMethod: "statistical" },
+        }),
+      ),
+    ).toBeNull();
+  });
+});
+
+describe("dialogStart", () => {
+  // What the daemon stores for the dialog's defaults plus noise reduction 0.5
+  const dialogRecipe = {
+    version: 1,
+    name: "Processing (emission_nebula)",
+    steps: [
+      { op: "gradient", order: 2, sigma: 2.5 },
+      { op: "colorCalibrate" },
+      stretch({
+        method: "statistical",
+        targetMedian: 0.18,
+        lowPercentile: 0.5,
+        highPercentile: 99.9,
+      }),
+      { op: "denoise", scales: 4, threshold: 3.5, mode: "hard" },
+      { op: "contrast", amount: 1.3 },
+      { op: "starReduction", threshold: 0.8 },
+      { op: "greenRemoval", amount: 0.5 },
+      { op: "saturation", amount: 1.25 },
+    ],
+  };
+  const stored = (recipe: unknown) =>
+    meta({ engine: "processinator-native", recipe });
+
+  it("opens at the last dialog run", () => {
+    expect(dialogStart(stored(dialogRecipe))).toEqual({
+      values: {
+        stretchMethod: "statistical",
+        stretchFactor: 0.18,
+        backgroundRemoval: true,
+        starReduction: true,
+        colorCalibration: true,
+        noiseReduction: 0.5,
+        contrast: 1.3,
+      },
+      complete: true,
+      processedAt: null,
+    });
+  });
+
+  it("reads absent steps as switched off", () => {
+    const bare = {
+      version: 1,
+      steps: [stretch({ method: "log", factor: 0.2 })],
+    };
+    expect(dialogStart(stored(bare))?.values).toEqual({
+      stretchMethod: "log",
+      stretchFactor: 0.2,
+      backgroundRemoval: false,
+      starReduction: false,
+      colorCalibration: false,
+      noiseReduction: 0,
+      contrast: 1,
+    });
+  });
+
+  it("says so when the recipe has more than the form shows", () => {
+    const saturated = {
+      ...dialogRecipe,
+      steps: dialogRecipe.steps.map((s) =>
+        s.op === "saturation" ? { ...s, amount: 2 } : s,
+      ),
+    };
+    expect(dialogStart(stored(saturated))?.complete).toBe(false);
+    const curved = {
+      ...dialogRecipe,
+      steps: [
+        ...dialogRecipe.steps,
+        {
+          op: "curve",
+          points: [
+            [0, 0],
+            [1, 1],
+          ],
+        },
+      ],
+    };
+    expect(dialogStart(stored(curved))?.complete).toBe(false);
+  });
+
+  it("has nothing to offer after a live stretch or a per-channel view", () => {
+    expect(
+      dialogStart(stored({ version: 1, steps: [stretch(mtf)] })),
+    ).toBeNull();
+    expect(
+      dialogStart(
+        stored({
+          version: 1,
+          steps: [
+            stretch({ method: "linear", lowPercentile: 1, highPercentile: 99 }),
+          ],
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("falls back to the flat summary of a run made before recipes were stored", () => {
+    const legacy = meta({
+      engine: "processinator-native",
+      params: {
+        targetType: "galaxy",
+        stretchMethod: "arcsinh",
+        stretchFactor: 0.12,
+        backgroundRemoval: true,
+        starReduction: false,
+        colorCalibration: true,
+        noiseReduction: 0.3,
+        contrast: 1.5,
+      },
+    });
+    expect(dialogStart(legacy)?.values).toEqual({
+      stretchMethod: "arcsinh",
+      stretchFactor: 0.12,
+      backgroundRemoval: true,
+      starReduction: false,
+      colorCalibration: true,
+      noiseReduction: 0.3,
+      contrast: 1.5,
+    });
+    // the live stretch's summary has a stretch factor of 0: not a dialog run
+    expect(
+      dialogStart(
+        meta({
+          engine: "processinator-native",
+          params: { stretchMethod: "mtf", stretchFactor: 0 },
+        }),
+      ),
+    ).toBeNull();
+  });
+});

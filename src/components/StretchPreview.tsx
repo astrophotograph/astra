@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Loader2, X, Zap } from "lucide-react";
+import { Check, History, Loader2, X, Zap } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
@@ -20,6 +20,14 @@ interface StretchPreviewProps {
   imageId: string;
   initialBgPercent: number;
   initialSigma: number;
+  /** The image's last live stretch, when it has one (`stretchStart`). The
+   *  sliders then open on it: `initialBgPercent`/`initialSigma` carry its
+   *  first two numbers and this carries the colour ones, which otherwise
+   *  come from the payload header's pipeline defaults. `complete: false`
+   *  means that run had steps these sliders do not show. */
+  lastUsed?: { greenRemoval: number; saturation: number; complete: boolean };
+  /** What "Defaults" goes back to when the sliders opened on `lastUsed`. */
+  defaults?: { bgPercent: number; sigma: number };
   /** Apply is running (disables controls, shows spinner). */
   isApplying: boolean;
   /** greenRemoval/saturation are undefined for mono images (both are
@@ -39,6 +47,8 @@ export function StretchPreview({
   imageId,
   initialBgPercent,
   initialSigma,
+  lastUsed,
+  defaults,
   isApplying,
   onApply,
   onCancel,
@@ -53,8 +63,13 @@ export function StretchPreview({
   // Color-only cosmetic params; seeded from the payload header's pipeline
   // defaults once it arrives (isColor stays false for mono, hiding them)
   const [isColor, setIsColor] = useState(false);
-  const [greenRemoval, setGreenRemoval] = useState(0.5);
-  const [saturation, setSaturation] = useState(1.25);
+  const [greenRemoval, setGreenRemoval] = useState(lastUsed?.greenRemoval ?? 0.5);
+  const [saturation, setSaturation] = useState(lastUsed?.saturation ?? 1.25);
+  // Whether the sliders still show the last run (until "Defaults" is pressed)
+  const [fromLast, setFromLast] = useState(!!lastUsed);
+  // The payload header's pipeline defaults, for "Defaults"
+  const headerDefaults = useRef({ greenRemoval: 0.5, saturation: 1.25 });
+  const lastUsedRef = useRef(lastUsed);
 
   // Latest values for the load effect to render once ready, without
   // re-triggering the payload fetch when sliders move
@@ -73,13 +88,23 @@ export function StretchPreview({
         const renderer = new StretchRenderer(canvasRef.current, payload);
         rendererRef.current = renderer;
         setIsColor(renderer.isColor);
+        headerDefaults.current = {
+          greenRemoval: payload.greenRemoval,
+          saturation: payload.saturation,
+        };
+        // The colour sliders open on the last run when there was one, and
+        // on the header's pipeline defaults otherwise
+        const colour = lastUsedRef.current ?? headerDefaults.current;
         if (renderer.isColor) {
-          setGreenRemoval(payload.greenRemoval);
-          setSaturation(payload.saturation);
+          setGreenRemoval(colour.greenRemoval);
+          setSaturation(colour.saturation);
         }
-        // Header values are what the sliders now show, so passing them
-        // explicitly and defaulting them inside setParams are equivalent
-        renderer.setParams(paramsRef.current.bgPercent, paramsRef.current.sigma);
+        renderer.setParams(
+          paramsRef.current.bgPercent,
+          paramsRef.current.sigma,
+          colour.greenRemoval,
+          colour.saturation,
+        );
         setIsLoading(false);
       })
       .catch((err) => {
@@ -106,6 +131,18 @@ export function StretchPreview({
     },
     [],
   );
+
+  const handleDefaults = () => {
+    const bg = defaults?.bgPercent ?? initialBgPercent;
+    const sig = defaults?.sigma ?? initialSigma;
+    const { greenRemoval: green, saturation: sat } = headerDefaults.current;
+    setBgPercent(bg);
+    setSigma(sig);
+    setGreenRemoval(green);
+    setSaturation(sat);
+    setFromLast(false);
+    scheduleRender(bg, sig, green, sat);
+  };
 
   const handleBgChange = (value: number) => {
     setBgPercent(value);
@@ -147,6 +184,26 @@ export function StretchPreview({
           className={`w-full h-auto max-h-[70vh] object-contain block ${isLoading ? "invisible" : ""}`}
         />
       </div>
+
+      {fromLast && lastUsed && (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground px-1">
+          <History className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            Opened on this image's last stretch.
+            {!lastUsed.complete &&
+              " That run also had steps these sliders don't show; Apply replaces them."}
+          </span>
+          <Button
+            variant="link"
+            size="sm"
+            className="h-auto p-0 text-xs"
+            onClick={handleDefaults}
+            disabled={isLoading || isApplying}
+          >
+            Use defaults
+          </Button>
+        </div>
+      )}
 
       <div className="rounded-lg border border-border bg-card px-4 py-3 flex flex-wrap items-center gap-x-6 gap-y-3">
         <div className="flex items-center gap-3 min-w-[220px] flex-1">

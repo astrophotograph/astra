@@ -9,11 +9,21 @@
 //! fallback — that's the separate "SIMBAD proxy" task) and the
 //! per-target-type defaults shared with the desktop
 //! `get_processing_defaults` command.
+//!
+//! Every run goes through a [`processinator::Recipe`]: the ordered steps
+//! with their numbers, as data. The two parameter forms the UI sends (the
+//! processing dialog's `ProcessingParams`, the live stretch's four sliders)
+//! are turned into the recipe that gives the same picture
+//! (`Recipe::from_config` is bit-identical to the fixed pipeline), and a
+//! caller may send a recipe of its own. The recipe that ran is returned and
+//! stored with the image, so the next edit can start from it.
 
 use std::path::Path;
 
 use image::imageops::FilterType;
-use processinator::{process, read_fits, to_dynamic_image, PipelineConfig, StretchAlgorithm};
+use processinator::{
+    read_fits, run_recipe, to_dynamic_image, PipelineConfig, Recipe, StepOp, StretchAlgorithm,
+};
 use serde::Serialize;
 
 use crate::python::image_process::{ProcessingParams, TargetInfo};
@@ -232,6 +242,9 @@ pub struct ProcessedImage {
     pub preview_dims: (u32, u32),
     pub thumbnail_dims: (u32, u32),
     pub applied: AppliedParams,
+    /// The steps that produced the JPEGs, in full. Stored with the image so
+    /// it can be opened and edited again.
+    pub recipe: Recipe,
 }
 
 /// Map processing parameters onto the native pipeline. `stretch_factor`
@@ -286,19 +299,18 @@ pub fn process_fits_bytes(
     })
 }
 
-/// Apply the desktop live-stretch parameters over FITS bytes: the exact
+/// The recipe for the live stretch's four sliders: the desktop
 /// `regenerate_preview` pipeline (`StretchParams::to_pipeline_config` —
 /// linked MTF, gradient removal, autocrop), so the stored variants match
-/// what the WebGL preview showed. The web Apply path of the live stretch.
-/// `green_removal`/`saturation` fall back to the pipeline defaults (the
-/// same values the payload header seeds the sliders with).
-pub fn stretch_fits_bytes(
-    fits_bytes: Vec<u8>,
+/// what the WebGL preview showed. `green_removal`/`saturation` fall back to
+/// the pipeline defaults (the same values the payload header seeds the
+/// sliders with).
+pub fn stretch_recipe(
     bg_percent: f64,
     sigma: f64,
     green_removal: Option<f64>,
     saturation: Option<f64>,
-) -> Result<ProcessedImage, String> {
+) -> Recipe {
     let defaults = crate::stretch::StretchParams::default();
     let stretch = crate::stretch::StretchParams {
         bg_percent,
@@ -307,28 +319,111 @@ pub fn stretch_fits_bytes(
         saturation: saturation.unwrap_or(defaults.saturation),
         ..defaults
     };
-    let config = stretch.to_pipeline_config();
-    let (preview, thumbnail) = with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &config))?;
+    Recipe {
+        name: Some("Live stretch".to_string()),
+        ..Recipe::from_config(&stretch.to_pipeline_config())
+    }
+}
+
+/// Apply the live-stretch parameters over FITS bytes ([`stretch_recipe`]).
+/// The web Apply path of the live stretch.
+pub fn stretch_fits_bytes(
+    fits_bytes: Vec<u8>,
+    bg_percent: f64,
+    sigma: f64,
+    green_removal: Option<f64>,
+    saturation: Option<f64>,
+) -> Result<ProcessedImage, String> {
+    let recipe = stretch_recipe(bg_percent, sigma, green_removal, saturation);
+    let mut out = recipe_fits_bytes(fits_bytes, recipe)?;
+    // The summary has always carried both numbers for this path, including
+    // a 0 green removal or a saturation of 1, which the recipe expresses by
+    // having no such step
+    let defaults = crate::stretch::StretchParams::default();
+    out.applied.green_removal = Some(green_removal.unwrap_or(defaults.green_removal));
+    out.applied.saturation = Some(saturation.unwrap_or(defaults.saturation));
+    Ok(out)
+}
+
+/// Run a recipe over FITS bytes into preview + thumbnail JPEGs. The recipe
+/// is checked first; an invalid one is an `Err` naming the step.
+pub fn recipe_fits_bytes(fits_bytes: Vec<u8>, recipe: Recipe) -> Result<ProcessedImage, String> {
+    recipe.validate().map_err(|e| e.to_string())?;
+    let applied = applied_from_recipe(&recipe, "manual");
+    let (preview, thumbnail) = with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &recipe))?;
     Ok(ProcessedImage {
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
         preview_dims: preview.1,
         thumbnail_dims: thumbnail.1,
-        applied: AppliedParams {
-            target_type: "manual".to_string(),
-            stretch_method: "mtf".to_string(),
-            stretch_factor: 0.0,
-            background_removal: stretch.gradient_removal,
-            star_reduction: false,
-            color_calibration: false,
-            noise_reduction: 0.0,
-            contrast: 1.0,
-            bg_percent: Some(bg_percent),
-            sigma: Some(sigma),
-            green_removal: Some(stretch.green_removal),
-            saturation: Some(stretch.saturation),
-        },
+        applied,
+        recipe,
     })
+}
+
+/// The flat summary of a recipe that `metadata.processing.params` has always
+/// held, for readers that predate recipes (the provenance line, API
+/// clients). The recipe is the record; this is a description of it, and a
+/// recipe can say things it cannot (step order, curves, per-channel
+/// stretches).
+pub fn applied_from_recipe(recipe: &Recipe, target_type: &str) -> AppliedParams {
+    let mut applied = AppliedParams {
+        target_type: target_type.to_string(),
+        stretch_method: "recipe".to_string(),
+        stretch_factor: 0.0,
+        background_removal: false,
+        star_reduction: false,
+        color_calibration: false,
+        noise_reduction: 0.0,
+        contrast: 1.0,
+        bg_percent: None,
+        sigma: None,
+        green_removal: None,
+        saturation: None,
+    };
+    for step in recipe.steps.iter().filter(|s| s.enabled) {
+        match &step.op {
+            StepOp::Gradient { .. } => applied.background_removal = true,
+            StepOp::ColorCalibrate {} => applied.color_calibration = true,
+            StepOp::Stretch { algorithm, .. } => match *algorithm {
+                StretchAlgorithm::Mtf {
+                    bg_percent, sigma, ..
+                } => {
+                    applied.stretch_method = "mtf".to_string();
+                    applied.bg_percent = Some(bg_percent);
+                    applied.sigma = Some(sigma);
+                }
+                StretchAlgorithm::Arcsinh { factor } => {
+                    applied.stretch_method = "arcsinh".to_string();
+                    applied.stretch_factor = factor;
+                }
+                StretchAlgorithm::Log { factor } => {
+                    applied.stretch_method = "log".to_string();
+                    applied.stretch_factor = factor;
+                }
+                StretchAlgorithm::Statistical { target_median, .. } => {
+                    applied.stretch_method = "statistical".to_string();
+                    applied.stretch_factor = target_median;
+                }
+                StretchAlgorithm::Linear { .. } => applied.stretch_method = "linear".to_string(),
+            },
+            StepOp::View { view, .. } => {
+                applied.stretch_method = "view".to_string();
+                applied.green_removal = Some(view.green_removal);
+                applied.saturation = Some(view.saturation);
+            }
+            // The inverse of `pipeline_config`'s strength-to-threshold map
+            StepOp::Denoise { threshold, .. } => {
+                applied.noise_reduction = ((threshold - 2.0) / 3.0).clamp(0.0, 1.0)
+            }
+            StepOp::Contrast { amount } => applied.contrast = *amount,
+            StepOp::StarReduction { .. } => applied.star_reduction = true,
+            StepOp::GreenRemoval { amount } => applied.green_removal = Some(*amount),
+            StepOp::Saturation { amount } => applied.saturation = Some(*amount),
+            StepOp::WhiteBalanceStars { .. } | StepOp::Curve { .. } => {}
+        }
+    }
+    applied
 }
 
 /// Stage FITS bytes in a temp file for the path-based reader, releasing
@@ -348,9 +443,9 @@ pub(crate) fn with_temp_fits<T>(
 /// Read → pipeline → preview + thumbnail JPEGs, releasing the f64 planes
 /// before encoding. Each entry is `(jpeg_bytes, (width, height))`.
 type Jpeg = (Vec<u8>, (u32, u32));
-fn render_jpegs(fits_path: &Path, config: &PipelineConfig) -> Result<(Jpeg, Jpeg), String> {
+fn render_jpegs(fits_path: &Path, recipe: &Recipe) -> Result<(Jpeg, Jpeg), String> {
     let data = read_fits(fits_path).map_err(|e| format!("FITS read: {e}"))?;
-    let processed = process(data, config);
+    let processed = run_recipe(data, recipe).map_err(|e| format!("recipe: {e}"))?;
     let rgb = to_dynamic_image(&processed).to_rgb8();
     // The f64 planes are ~8x the u8 copy; release them before encoding
     drop(processed);
@@ -359,11 +454,13 @@ fn render_jpegs(fits_path: &Path, config: &PipelineConfig) -> Result<(Jpeg, Jpeg
     Ok((preview, thumbnail))
 }
 
-fn process_fits_file(
-    fits_path: &Path,
+/// The recipe for the processing dialog's parameters, with the target type
+/// resolved ("auto" classifies from `object_name`) and the per-target
+/// defaults filled in, plus the flat summary of what was resolved.
+pub fn params_recipe(
     params: &ProcessingParams,
     object_name: Option<&str>,
-) -> Result<ProcessedImage, String> {
+) -> (Recipe, AppliedParams) {
     // Resolve target type: explicit wins; "auto" classifies from the name
     let target = if params.target_type == "auto" {
         match object_name {
@@ -382,27 +479,41 @@ fn process_fits_file(
     let star_reduction = params.star_reduction || default_star_reduction;
 
     let config = pipeline_config(params, stretch_factor, star_reduction);
-    let (preview, thumbnail) = render_jpegs(fits_path, &config)?;
+    let recipe = Recipe {
+        name: Some(format!("Processing ({})", target.as_str())),
+        ..Recipe::from_config(&config)
+    };
+    let applied = AppliedParams {
+        target_type: target.as_str().to_string(),
+        stretch_method: params.stretch_method.clone(),
+        stretch_factor,
+        background_removal: params.background_removal,
+        star_reduction,
+        color_calibration: params.color_calibration,
+        noise_reduction: params.noise_reduction,
+        contrast: params.contrast,
+        bg_percent: None,
+        sigma: None,
+        green_removal: None,
+        saturation: None,
+    };
+    (recipe, applied)
+}
 
+fn process_fits_file(
+    fits_path: &Path,
+    params: &ProcessingParams,
+    object_name: Option<&str>,
+) -> Result<ProcessedImage, String> {
+    let (recipe, applied) = params_recipe(params, object_name);
+    let (preview, thumbnail) = render_jpegs(fits_path, &recipe)?;
     Ok(ProcessedImage {
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
         preview_dims: preview.1,
         thumbnail_dims: thumbnail.1,
-        applied: AppliedParams {
-            target_type: target.as_str().to_string(),
-            stretch_method: params.stretch_method.clone(),
-            stretch_factor,
-            background_removal: params.background_removal,
-            star_reduction,
-            color_calibration: params.color_calibration,
-            noise_reduction: params.noise_reduction,
-            contrast: params.contrast,
-            bg_percent: None,
-            sigma: None,
-            green_removal: None,
-            saturation: None,
-        },
+        applied,
+        recipe,
     })
 }
 
@@ -517,5 +628,117 @@ mod tests {
         assert!(out.applied.star_reduction);
         // JPEG magic bytes
         assert_eq!(&out.preview_jpeg[..2], &[0xFF, 0xD8]);
+
+        // The recipe that ran comes back, complete: gradient, colour
+        // calibration, the stretch, then the display steps in pipeline order
+        let ops: Vec<&str> = out.recipe.steps.iter().map(|s| s.op.name()).collect();
+        assert_eq!(
+            ops,
+            [
+                "gradient",
+                "colorCalibrate",
+                "stretch",
+                "denoise",
+                "contrast",
+                "starReduction",
+                "greenRemoval",
+                "saturation"
+            ]
+        );
+        assert_eq!(
+            out.recipe.name.as_deref(),
+            Some("Processing (emission_nebula)")
+        );
+    }
+
+    fn synthetic_fits() -> Vec<u8> {
+        let field = processinator::make_test_image(&processinator::SyntheticParams {
+            rgb: true,
+            seed: 42,
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.fits");
+        processinator::write_fits(&field.data, &path).unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    /// The point of storing the recipe: running the stored one again gives
+    /// the same bytes, for both of the forms the UI sends.
+    #[test]
+    fn rerunning_the_stored_recipe_reproduces_the_result() {
+        let params = ProcessingParams {
+            noise_reduction: 0.3,
+            star_reduction: true,
+            ..ProcessingParams::default()
+        };
+        let first = process_fits_bytes(synthetic_fits(), &params, Some("M42")).unwrap();
+        let stored = serde_json::to_string(&first.recipe).unwrap();
+        let again =
+            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
+        assert_eq!(first.preview_jpeg, again.preview_jpeg);
+        assert_eq!(first.thumbnail_jpeg, again.thumbnail_jpeg);
+
+        let first = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4)).unwrap();
+        let stored = serde_json::to_string(&first.recipe).unwrap();
+        let again =
+            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
+        assert_eq!(first.preview_jpeg, again.preview_jpeg);
+        // and a different recipe gives a different picture
+        let other = stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4)).unwrap();
+        assert_ne!(first.preview_jpeg, other.preview_jpeg);
+    }
+
+    #[test]
+    fn live_stretch_summary_is_what_it_always_was() {
+        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None).unwrap();
+        let lib = PipelineConfig::default();
+        let a = &out.applied;
+        assert_eq!(a.target_type, "manual");
+        assert_eq!(a.stretch_method, "mtf");
+        assert_eq!(a.stretch_factor, 0.0);
+        assert!(a.background_removal);
+        assert!(!a.star_reduction && !a.color_calibration);
+        assert_eq!(a.noise_reduction, 0.0);
+        assert_eq!(a.contrast, 1.0);
+        assert_eq!(a.bg_percent, Some(0.2));
+        assert_eq!(a.sigma, Some(2.5));
+        assert_eq!(a.green_removal, Some(lib.green_removal));
+        assert_eq!(a.saturation, Some(lib.saturation));
+    }
+
+    #[test]
+    fn an_invalid_recipe_is_refused_with_the_step_named() {
+        let recipe: Recipe = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "steps": [
+                { "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } },
+                { "op": "gradient" }
+            ]
+        }))
+        .unwrap();
+        let err = recipe_fits_bytes(synthetic_fits(), recipe).err().unwrap();
+        assert!(err.contains("step 1 (gradient)"), "{err}");
+    }
+
+    #[test]
+    fn a_custom_recipe_is_summarised() {
+        let recipe = Recipe::from_json(
+            r#"{ "version": 1, "steps": [
+                { "op": "gradient" },
+                { "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } },
+                { "op": "starReduction", "enabled": false },
+                { "op": "denoise", "threshold": 3.5 },
+                { "op": "curve", "points": [[0, 0], [0.5, 0.6], [1, 1]] }
+            ] }"#,
+        )
+        .unwrap();
+        let a = applied_from_recipe(&recipe, "manual");
+        assert_eq!(a.stretch_method, "arcsinh");
+        assert_eq!(a.stretch_factor, 0.1);
+        assert!(a.background_removal);
+        assert!(!a.star_reduction, "a disabled step is not applied");
+        assert!((a.noise_reduction - 0.5).abs() < 1e-12);
+        assert_eq!(a.saturation, None);
     }
 }

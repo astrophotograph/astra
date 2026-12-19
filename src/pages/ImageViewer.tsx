@@ -26,6 +26,7 @@ import {
   type CatalogObject,
   type ProcessImageResponse,
 } from "@/lib/tauri/commands";
+import { dialogStart, stretchStart } from "@/lib/recipe/recipe";
 import { isSolveWcs, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
@@ -672,6 +673,11 @@ export default function ImageViewerPage() {
     }
   };
 
+  // Where the editors open: on this image's last in-app processing when it
+  // has one (metadata.processing, written by the daemon on every run)
+  const lastStretch = useMemo(() => stretchStart(image?.metadata), [image?.metadata]);
+  const lastDialog = useMemo(() => dialogStart(image?.metadata), [image?.metadata]);
+
   // Read default stretch from auto-import config in localStorage
   const defaultStretch = useMemo(() => {
     try {
@@ -1024,8 +1030,18 @@ export default function ImageViewerPage() {
           {liveStretch ? (
             <StretchPreview
               imageId={image.id}
-              initialBgPercent={defaultStretch.bgPercent}
-              initialSigma={defaultStretch.sigma}
+              initialBgPercent={lastStretch?.values.bgPercent ?? defaultStretch.bgPercent}
+              initialSigma={lastStretch?.values.sigma ?? defaultStretch.sigma}
+              lastUsed={
+                lastStretch
+                  ? {
+                      greenRemoval: lastStretch.values.greenRemoval,
+                      saturation: lastStretch.values.saturation,
+                      complete: lastStretch.complete,
+                    }
+                  : undefined
+              }
+              defaults={defaultStretch}
               isApplying={isRegenerating}
               onApply={async (bg, sigma, greenRemoval, saturation) => {
                 await handleRegeneratePreview(bg, sigma, greenRemoval, saturation);
@@ -1802,6 +1818,7 @@ export default function ImageViewerPage() {
         onOpenChange={setProcessingDialogOpen}
         imageId={image?.id || ""}
         objectName={image?.summary || undefined}
+        lastUsed={lastDialog}
         onProcess={(_result: ProcessImageResponse) => {
           // Refresh the image data to get updated metadata
           refetch();

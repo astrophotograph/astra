@@ -3,6 +3,7 @@
  */
 
 import { useState, useEffect, useCallback, useRef } from "react";
+import type { DialogStart, Start } from "@/lib/recipe/recipe";
 import { toast } from "sonner";
 import { type UnlistenFn } from "@tauri-apps/api/event";
 import { listen } from "@/lib/tauri/commands";
@@ -27,7 +28,7 @@ import {
 } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { AlertTriangle, Loader2, Sparkles, Wand2 } from "lucide-react";
+import { AlertTriangle, Loader2, Sparkles, Wand2, History } from "lucide-react";
 import {
   HttpError,
   imageProcessApi,
@@ -66,6 +67,9 @@ interface ProcessingDialogProps {
   imageId: string;
   objectName?: string;
   currentTargetType?: string;
+  /** The image's last run of this dialog, when it has one (`dialogStart`):
+   *  the form opens on it instead of on the defaults. */
+  lastUsed?: Start<DialogStart> | null;
   onProcess?: (result: ProcessImageResponse) => void;
 }
 
@@ -75,6 +79,7 @@ export function ProcessingDialog({
   imageId,
   objectName,
   currentTargetType,
+  lastUsed,
   onProcess,
 }: ProcessingDialogProps) {
   // Form state
@@ -152,20 +157,47 @@ export function ProcessingDialog({
     }
   }, [open, objectName]);
 
-  // Reset form when dialog opens
+  // Whether the form shows the image's last run (until "Use defaults")
+  const [fromLast, setFromLast] = useState(false);
+
+  const resetToDefaults = useCallback(() => {
+    setTargetType(currentTargetType || "auto");
+    setStretchMethod("statistical");
+    setStretchFactor(0.15);
+    setBackgroundRemoval(true);
+    setStarReduction(false);
+    setColorCalibration(true);
+    setNoiseReduction(0);
+    setContrast(1.3);
+    setFromLast(false);
+  }, [currentTargetType]);
+
+  // Set the form when the dialog opens: on the image's last run when there
+  // is one, on the defaults otherwise
   useEffect(() => {
-    if (open) {
-      setTargetType(currentTargetType || "auto");
-      setStretchMethod("statistical");
-      setStretchFactor(0.15);
-      setBackgroundRemoval(true);
-      setStarReduction(false);
-      setColorCalibration(true);
-      setNoiseReduction(0);
-      setContrast(1.3);
-      setDetectedTarget(null);
+    if (!open) return;
+    setDetectedTarget(null);
+    if (!lastUsed) {
+      resetToDefaults();
+      return;
     }
-  }, [open, currentTargetType]);
+    const v = lastUsed.values;
+    // "auto", not the type that run resolved to: choosing a type loads that
+    // type's defaults over the form, which would undo this. Every number
+    // below is explicit, so the type no longer decides any of them.
+    setTargetType("auto");
+    setStretchMethod(v.stretchMethod);
+    setStretchFactor(v.stretchFactor);
+    setBackgroundRemoval(v.backgroundRemoval);
+    setStarReduction(v.starReduction);
+    setColorCalibration(v.colorCalibration);
+    setNoiseReduction(v.noiseReduction);
+    setContrast(v.contrast);
+    setFromLast(true);
+    // lastUsed is read when the dialog opens; a new object for the same
+    // image must not reset a form the user is editing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, resetToDefaults]);
 
   // Update defaults when target type changes
   useEffect(() => {
@@ -274,6 +306,30 @@ export function ProcessingDialog({
         </DialogHeader>
 
         <div className="space-y-6 py-4">
+          {fromLast && lastUsed && (
+            <div className="flex items-start gap-2 text-xs text-muted-foreground">
+              <History className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+              <span>
+                Opened on this image's last processing
+                {lastUsed.processedAt
+                  ? ` (${new Date(lastUsed.processedAt).toLocaleString()})`
+                  : ""}
+                .
+                {!lastUsed.complete &&
+                  " That run also had steps this form doesn't show; processing from here replaces them."}{" "}
+                <Button
+                  variant="link"
+                  size="sm"
+                  className="h-auto p-0 text-xs align-baseline"
+                  onClick={resetToDefaults}
+                  disabled={isProcessing}
+                >
+                  Use defaults
+                </Button>
+              </span>
+            </div>
+          )}
+
           {/* Target Detection */}
           {objectName && (
             <div className="flex items-center justify-between p-3 bg-muted rounded-lg">

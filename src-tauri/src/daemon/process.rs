@@ -89,6 +89,12 @@ pub(crate) fn processable(image: &Image) -> bool {
 /// the exact desktop `regenerate_preview` pipeline, parameterized by
 /// `bgPercent`/`sigma` (the two live-preview sliders); the other fields
 /// are ignored there.
+///
+/// `recipe` is the third form and the general one: the ordered steps with
+/// their numbers (`processinator::Recipe`). Whichever form is sent, the
+/// recipe that ran is stored as `metadata.processing.recipe` and returned
+/// as `recipe`, so a client can send it back, changed or not, to process
+/// the image again from where it was left.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessBody {
@@ -104,6 +110,11 @@ pub struct ProcessBody {
     sigma: Option<f64>,
     green_removal: Option<f64>,
     saturation: Option<f64>,
+    /// A whole recipe (`processinator::Recipe`): the ordered steps with
+    /// their numbers. When present it is what runs and every other field is
+    /// ignored. It is kept as a value here and checked in the handler, so an
+    /// invalid one gets a 422 that names the step, not a body-parse error.
+    recipe: Option<serde_json::Value>,
 }
 
 /// The live-stretch Apply parameters carved out of a `ProcessBody` when
@@ -195,7 +206,7 @@ pub async fn process_image(
     body: Option<Json<ProcessBody>>,
 ) -> Response {
     let started = std::time::Instant::now();
-    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let mut body = body.map(|Json(b)| b).unwrap_or_default();
     // The MTF path bypasses ProcessingParams: it is the desktop
     // regenerate_preview pipeline, not the target-classified one
     let mtf = (body.stretch_method.as_deref() == Some("mtf")).then(|| MtfApply {
@@ -204,6 +215,25 @@ pub async fn process_image(
         green_removal: body.green_removal,
         saturation: body.saturation,
     });
+    // A recipe, when sent, is the whole instruction. Check it before taking
+    // the processing slot or touching storage
+    let recipe = match body.recipe.take() {
+        Some(value) => match processinator::Recipe::from_value(value) {
+            Ok(recipe) => Some(recipe),
+            Err(e) => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": "invalid_recipe",
+                        "message": e.message,
+                        "step": e.step,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     let params = body.into_params();
 
     // One run per user at a time — the permit lives until this handler
@@ -278,15 +308,16 @@ pub async fn process_image(
             return Err(PipelineError::SourceUnavailable);
         }
 
-        let processed = match mtf {
-            Some(m) => processing::stretch_fits_bytes(
+        let processed = match (recipe, mtf) {
+            (Some(recipe), _) => processing::recipe_fits_bytes(bytes, recipe)?,
+            (None, Some(m)) => processing::stretch_fits_bytes(
                 bytes,
                 m.bg_percent,
                 m.sigma,
                 m.green_removal,
                 m.saturation,
             )?,
-            None => {
+            (None, None) => {
                 processing::process_fits_bytes(bytes, &params_for_task, object_name.as_deref())?
             }
         };
@@ -334,6 +365,10 @@ pub async fn process_image(
     let record_id = id.clone();
     let applied = serde_json::to_value(&processed.applied).unwrap_or_default();
     let applied_for_row = applied.clone();
+    // The recipe is the record of what ran; `params` is its flat summary,
+    // kept for readers that predate recipes
+    let recipe_json = serde_json::to_value(&processed.recipe).unwrap_or_default();
+    let recipe_for_row = recipe_json.clone();
     let existing_metadata = image.metadata.clone();
     let updated = tokio::task::spawn_blocking(move || {
         use crate::db::schema::images;
@@ -350,6 +385,7 @@ pub async fn process_image(
                     "processed_at": chrono::Utc::now().to_rfc3339(),
                     "engine": "processinator-native",
                     "params": applied_for_row,
+                    "recipe": recipe_for_row,
                 }),
             );
         }
@@ -407,6 +443,7 @@ pub async fn process_image(
         "targetType": processed.applied.target_type,
         "processingTime": started.elapsed().as_secs_f64(),
         "processingParams": applied,
+        "recipe": recipe_json,
         "image": image_out(image, super::solve::solver_available_for(&state)),
     }))
     .into_response()
@@ -1308,6 +1345,162 @@ pub(crate) mod tests {
         assert_eq!(result["processingParams"]["saturation"], 2.0);
         let (_, _, saturated) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_ne!(after, saturated);
+    }
+
+    /// Whatever form the request takes, the recipe that ran is stored with
+    /// the image and returned; sending it back gives the same preview, and
+    /// sending it back edited gives another.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stored_recipe_can_be_sent_back() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let process_uri = format!("/api/images/{}/process", img.id);
+        let image_uri = format!("/api/images/{}", img.id);
+
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({ "stretchMethod": "mtf", "bgPercent": 0.25, "sigma": 2.0 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let returned = json(&body)["recipe"].clone();
+        assert_eq!(returned["version"], 1);
+        let ops: Vec<&str> = returned["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["op"].as_str().unwrap())
+            .collect();
+        assert_eq!(ops, ["gradient", "stretch", "greenRemoval", "saturation"]);
+        assert_eq!(returned["steps"][1]["algorithm"]["bgPercent"], 0.25);
+        let (_, _, first) = request(&router, "GET", &alice, &preview_uri, None).await;
+
+        // It is on the image row, beside the flat summary
+        let (_, _, body) = request(&router, "GET", &alice, &image_uri, None).await;
+        let metadata: serde_json::Value =
+            serde_json::from_str(json(&body)["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["processing"]["recipe"], returned);
+        assert_eq!(metadata["processing"]["params"]["stretchMethod"], "mtf");
+        assert_eq!(metadata["processing"]["engine"], "processinator-native");
+
+        // Process with something else in between, so the next result is not
+        // simply the bytes that were already there
+        let (status, _, _) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, _, other) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(first, other);
+        let (_, _, body) = request(&router, "GET", &alice, &image_uri, None).await;
+        let metadata: serde_json::Value =
+            serde_json::from_str(json(&body)["metadata"].as_str().unwrap()).unwrap();
+        let dialog_ops: Vec<&str> = metadata["processing"]["recipe"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["op"].as_str().unwrap())
+            .collect();
+        assert!(dialog_ops.contains(&"colorCalibrate"), "{dialog_ops:?}");
+
+        // Sending the first recipe back reproduces the first preview
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({ "recipe": returned })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(json(&body)["recipe"], returned);
+        assert_eq!(json(&body)["processingParams"]["bgPercent"], 0.25);
+        let (_, _, again) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_eq!(first, again);
+
+        // An edited recipe: a step the two parameter forms cannot express
+        let mut edited = returned.clone();
+        edited["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "op": "curve", "points": [[0, 0], [0.5, 0.75], [1, 1]] }));
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &process_uri,
+            Some(serde_json::json!({ "recipe": edited })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(json(&body)["recipe"]["steps"][4]["op"], "curve");
+        let (_, _, curved) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_ne!(first, curved);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invalid_recipe_is_422_and_changes_nothing() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let preview_uri = format!("/api/images/{}/preview", img.id);
+        let (_, _, before) = request(&router, "GET", &alice, &preview_uri, None).await;
+
+        for (recipe, step, needle) in [
+            (
+                serde_json::json!({ "version": 1, "steps": [
+                    { "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } },
+                    { "op": "saturation", "amount": 9 }
+                ]}),
+                serde_json::json!(1),
+                "step 1 (saturation)",
+            ),
+            (
+                serde_json::json!({ "version": 1, "steps": [{ "op": "sharpen" }] }),
+                serde_json::Value::Null,
+                "unknown variant `sharpen`",
+            ),
+            (
+                serde_json::json!({ "version": 1, "steps": [{ "op": "gradient" }] }),
+                serde_json::Value::Null,
+                "no enabled stretch or view step",
+            ),
+        ] {
+            let (status, _, body) = request(
+                &router,
+                "POST",
+                &alice,
+                &format!("/api/images/{}/process", img.id),
+                Some(serde_json::json!({ "recipe": recipe })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            let result = json(&body);
+            assert_eq!(result["error"], "invalid_recipe");
+            assert_eq!(result["step"], step);
+            let message = result["message"].as_str().unwrap();
+            assert!(message.contains(needle), "{message}");
+        }
+
+        let (_, _, after) = request(&router, "GET", &alice, &preview_uri, None).await;
+        assert_eq!(before, after);
+        // and the slot was not left held
+        let (status, _, _) = request(
+            &router,
+            "POST",
+            &alice,
+            &format!("/api/images/{}/process", img.id),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// Server-side processing rewrites the preview/thumbnail variants of a
