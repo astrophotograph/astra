@@ -1,0 +1,866 @@
+[
+  {
+    "bgPercent": 0.15,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.5,
+    "name": "the defaults",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.15,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 3.0
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        },
+        {
+          "amount": 0.5,
+          "op": "greenRemoval"
+        },
+        {
+          "amount": 1.25,
+          "op": "saturation"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.25,
+    "sigma": 3.0,
+    "view": null
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.3,
+    "name": "other numbers",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.25,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 2.0
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        },
+        {
+          "amount": 0.3,
+          "op": "greenRemoval"
+        },
+        {
+          "amount": 1.4,
+          "op": "saturation"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": null
+  },
+  {
+    "bgPercent": 0.2,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.0,
+    "name": "no green removal, saturation 1",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.2,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 2.5
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.0,
+    "sigma": 2.5,
+    "view": null
+  },
+  {
+    "bgPercent": 0.15,
+    "contrast": 1.0,
+    "gradient": false,
+    "greenRemoval": 0.5,
+    "name": "gradient off",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "enabled": false,
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.15,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 3.0
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        },
+        {
+          "amount": 0.5,
+          "op": "greenRemoval"
+        },
+        {
+          "amount": 1.25,
+          "op": "saturation"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.25,
+    "sigma": 3.0,
+    "view": null
+  },
+  {
+    "bgPercent": 0.15,
+    "contrast": 1.6,
+    "gradient": true,
+    "greenRemoval": 0.5,
+    "name": "contrast",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.15,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 3.0
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        },
+        {
+          "amount": 0.5,
+          "op": "greenRemoval"
+        },
+        {
+          "amount": 1.25,
+          "op": "saturation"
+        },
+        {
+          "amount": 1.6,
+          "op": "contrast"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.25,
+    "sigma": 3.0,
+    "view": null
+  },
+  {
+    "bgPercent": 0.2,
+    "contrast": 2.5,
+    "gradient": false,
+    "greenRemoval": 0.0,
+    "name": "gradient off and contrast",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "enabled": false,
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "algorithm": {
+            "bgPercent": 0.2,
+            "linked": true,
+            "method": "mtf",
+            "sigma": 2.5
+          },
+          "op": "stretch",
+          "shadowRule": "quietest"
+        },
+        {
+          "amount": 2.5,
+          "op": "contrast"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.0,
+    "sigma": 2.5,
+    "view": null
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.3,
+    "name": "a linked view with a master curve",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "op": "view",
+          "shadowRule": "quietest",
+          "sigma": 2.0,
+          "view": {
+            "background": 0.25,
+            "channels": [
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "R",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "G",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "B",
+                "mid": 0.2,
+                "white": 0.9
+              }
+            ],
+            "greenRemoval": 0.3,
+            "linked": true,
+            "master": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ],
+            "saturation": 1.4
+          }
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": {
+      "background": 0.5,
+      "channels": [
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "R",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "G",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "B",
+          "mid": 0.2,
+          "white": 0.9
+        }
+      ],
+      "greenRemoval": 0.3,
+      "linked": true,
+      "master": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.5,
+          0.6
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "saturation": 1.4
+    }
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.3,
+    "name": "a per-channel view",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "op": "view",
+          "shadowRule": "quietest",
+          "sigma": 2.0,
+          "view": {
+            "background": 0.25,
+            "channels": [
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "R",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "G",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "B",
+                "mid": 0.2,
+                "white": 0.9
+              }
+            ],
+            "greenRemoval": 0.3,
+            "linked": false,
+            "master": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ],
+            "saturation": 1.4
+          }
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": {
+      "background": 0.5,
+      "channels": [
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "R",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "G",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "B",
+          "mid": 0.2,
+          "white": 0.9
+        }
+      ],
+      "greenRemoval": 0.3,
+      "linked": false,
+      "master": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "saturation": 1.4
+    }
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.35,
+    "gradient": false,
+    "greenRemoval": 0.3,
+    "name": "a view, gradient off, contrast",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "enabled": false,
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "op": "view",
+          "shadowRule": "quietest",
+          "sigma": 2.0,
+          "view": {
+            "background": 0.25,
+            "channels": [
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "R",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "G",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "B",
+                "mid": 0.2,
+                "white": 0.9
+              }
+            ],
+            "greenRemoval": 0.3,
+            "linked": true,
+            "master": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                0.5,
+                0.6
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ],
+            "saturation": 1.4
+          }
+        },
+        {
+          "amount": 1.35,
+          "op": "contrast"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": {
+      "background": 0.5,
+      "channels": [
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "R",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "G",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "B",
+          "mid": 0.2,
+          "white": 0.9
+        }
+      ],
+      "greenRemoval": 0.3,
+      "linked": true,
+      "master": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.5,
+          0.6
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "saturation": 1.4
+    }
+  }
+]

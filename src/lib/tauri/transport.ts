@@ -368,7 +368,17 @@ const WEB_ROUTES = {
     // Desktop Apply runs the MTF pipeline locally; on web the daemon runs
     // the same pipeline via the process endpoint's "mtf" method and
     // replaces the served preview/thumbnail variants.
-    await json("POST", `/api/images/${a.id}/process${a.force ? "?force=1" : ""}`, {
+    const url = `/api/images/${a.id}/process${a.force ? "?force=1" : ""}`;
+    if (a.recipe) {
+      // The editor built the whole run: gradient switch, stretch or view,
+      // contrast, and the steps it carries from the stored recipe
+      await json("POST", url, { recipe: a.recipe });
+      return {
+        previewPath: `/api/images/${a.id}/preview`,
+        thumbnail: `/api/images/${a.id}/thumbnail`,
+      };
+    }
+    await json("POST", url, {
       stretchMethod: "mtf",
       bgPercent: a.bgPercent,
       sigma: a.sigma,

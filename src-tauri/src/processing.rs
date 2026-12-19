@@ -645,6 +645,141 @@ fn encode_jpeg(
 mod tests {
     use super::*;
 
+    /// The recipes the live stretch's Apply builds, for a table of editor
+    /// values, written out for the browser side: the web editor builds the
+    /// recipe itself (`src/lib/recipe/step-list.ts`) and its tests require
+    /// the same recipes from the same values. Run with `UPDATE_FIXTURES=1`
+    /// to rewrite the file after changing either builder.
+    #[test]
+    fn live_recipes_fixture_is_what_the_builders_make() {
+        let view = |linked: bool, master: serde_json::Value| {
+            let channel = |id: &str, color: [f64; 3]| {
+                serde_json::json!({
+                    "id": id, "enabled": true, "color": color, "auto": false,
+                    "black": 0.01, "white": 0.9, "mid": 0.2,
+                    "curve": [[0.0, 0.0], [1.0, 1.0]],
+                })
+            };
+            serde_json::json!({
+                "channels": [
+                    channel("R", [1.0, 0.0, 0.0]),
+                    channel("G", [0.0, 1.0, 0.0]),
+                    channel("B", [0.0, 0.0, 1.0]),
+                ],
+                "linked": linked,
+                "master": master,
+                "saturation": 1.4,
+                "greenRemoval": 0.3,
+                "background": 0.5,
+            })
+        };
+        let straight = serde_json::json!([[0.0, 0.0], [1.0, 1.0]]);
+        let lifted = serde_json::json!([[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]);
+        // name, bgPercent, sigma, greenRemoval, saturation, gradient, contrast, view
+        #[allow(clippy::type_complexity)]
+        let table: Vec<(
+            &str,
+            f64,
+            f64,
+            f64,
+            f64,
+            bool,
+            f64,
+            Option<serde_json::Value>,
+        )> = vec![
+            ("the defaults", 0.15, 3.0, 0.5, 1.25, true, 1.0, None),
+            ("other numbers", 0.25, 2.0, 0.3, 1.4, true, 1.0, None),
+            (
+                "no green removal, saturation 1",
+                0.2,
+                2.5,
+                0.0,
+                1.0,
+                true,
+                1.0,
+                None,
+            ),
+            ("gradient off", 0.15, 3.0, 0.5, 1.25, false, 1.0, None),
+            ("contrast", 0.15, 3.0, 0.5, 1.25, true, 1.6, None),
+            (
+                "gradient off and contrast",
+                0.2,
+                2.5,
+                0.0,
+                1.0,
+                false,
+                2.5,
+                None,
+            ),
+            (
+                "a linked view with a master curve",
+                0.25,
+                2.0,
+                0.3,
+                1.4,
+                true,
+                1.0,
+                Some(view(true, lifted.clone())),
+            ),
+            (
+                "a per-channel view",
+                0.25,
+                2.0,
+                0.3,
+                1.4,
+                true,
+                1.0,
+                Some(view(false, straight)),
+            ),
+            (
+                "a view, gradient off, contrast",
+                0.25,
+                2.0,
+                0.3,
+                1.4,
+                false,
+                1.35,
+                Some(view(true, lifted)),
+            ),
+        ];
+        let cases: Vec<serde_json::Value> = table
+            .into_iter()
+            .map(|(name, bg, sigma, green, sat, gradient, contrast, view)| {
+                let recipe = match &view {
+                    Some(v) => view_recipe(
+                        bg,
+                        sigma,
+                        serde_json::from_value(v.clone()).unwrap(),
+                        gradient,
+                        Some(contrast),
+                    )
+                    .unwrap(),
+                    None => {
+                        stretch_recipe(bg, sigma, Some(green), Some(sat), gradient, Some(contrast))
+                    }
+                };
+                serde_json::json!({
+                    "name": name, "bgPercent": bg, "sigma": sigma,
+                    "greenRemoval": green, "saturation": sat,
+                    "gradient": gradient, "contrast": contrast,
+                    "view": view, "recipe": recipe,
+                })
+            })
+            .collect();
+        let text = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../src/lib/recipe/live-recipes.json");
+        if std::env::var_os("UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let on_disk =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(
+            on_disk, text,
+            "src/lib/recipe/live-recipes.json is stale: rerun with UPDATE_FIXTURES=1"
+        );
+    }
+
     #[test]
     fn classification_matches_python_table() {
         for (name, expected, confidence) in [

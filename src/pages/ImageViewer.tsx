@@ -27,6 +27,7 @@ import {
   type ProcessImageResponse,
 } from "@/lib/tauri/commands";
 import { dialogStart, stretchStart } from "@/lib/recipe/recipe";
+import { defaultList, listStart } from "@/lib/recipe/step-list";
 import { isSolveWcs, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
@@ -675,7 +676,24 @@ export default function ImageViewerPage() {
 
   // Where the editors open: on this image's last in-app processing when it
   // has one (metadata.processing, written by the daemon on every run)
-  const lastStretch = useMemo(() => stretchStart(image?.metadata), [image?.metadata]);
+  // On the web the live stretch carries the whole stored recipe (its own
+  // steps and the ones it has no control for) and sends a recipe back; the
+  // desktop commands take no recipe, so there it is the sliders alone
+  const webStretch = useMemo(
+    () => (isTauri() ? null : listStart(image?.metadata)),
+    [image?.metadata],
+  );
+  const lastStretch = useMemo(
+    () =>
+      isTauri()
+        ? stretchStart(image?.metadata)
+        : webStretch && { ...webStretch, complete: true },
+    [image?.metadata, webStretch],
+  );
+  const stretchSteps = useMemo(
+    () => (isTauri() ? undefined : (webStretch?.list ?? defaultList())),
+    [webStretch],
+  );
   const lastDialog = useMemo(() => dialogStart(image?.metadata), [image?.metadata]);
 
   // Read default stretch from auto-import config in localStorage
@@ -728,19 +746,20 @@ export default function ImageViewerPage() {
     view?: unknown,
     gradient?: boolean,
     contrast?: number,
+    recipe?: unknown,
   ) => {
     if (!image) return;
     setIsRegenerating(true);
     toast.info("Regenerating preview...");
     try {
-      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast);
+      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe);
       toast.success("Preview regenerated");
       await reloadServedPreview();
     } catch (e) {
       if (e instanceof HttpError && e.status === 409 && !force) {
         // An externally attached rendition is in the way: ask first
         setReplaceExternalPrompt(
-          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view, gradient, contrast),
+          () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view, gradient, contrast, recipe),
         );
         return;
       }
@@ -1047,10 +1066,11 @@ export default function ImageViewerPage() {
                     }
                   : undefined
               }
+              steps={stretchSteps}
               defaults={defaultStretch}
               isApplying={isRegenerating}
-              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast }) => {
-                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast);
+              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast, recipe }) => {
+                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast, recipe);
                 setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}

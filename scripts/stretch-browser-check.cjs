@@ -193,6 +193,33 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
     return route.continue();
   });
 
+  // The web editor sends the run as a recipe. The checks below were written
+  // against the numbers it used to send, so read those back out of the
+  // recipe: what the stretch, its colour steps, the gradient switch and
+  // contrast say
+  const flat = (recipe) => {
+    const on = (op) => recipe.steps.find((s) => s.op === op && s.enabled !== false);
+    const out = { stretchMethod: "mtf" };
+    const view = on("view");
+    const stretch = on("stretch");
+    if (view) {
+      out.view = view.view;
+      out.bgPercent = view.view.background;
+      out.sigma = view.sigma;
+      out.greenRemoval = view.view.greenRemoval;
+      out.saturation = view.view.saturation;
+    } else if (stretch) {
+      out.bgPercent = stretch.algorithm.bgPercent;
+      out.sigma = stretch.algorithm.sigma;
+      out.greenRemoval = on("greenRemoval") ? on("greenRemoval").amount : 0;
+      out.saturation = on("saturation") ? on("saturation").amount : 1;
+    }
+    const gradient = recipe.steps.find((s) => s.op === "gradient");
+    if (gradient && gradient.enabled === false) out.backgroundRemoval = false;
+    if (on("contrast")) out.contrast = on("contrast").amount;
+    return out;
+  };
+
   const open = async () => {
     await page.goto(`${BASE}/app/i/img-1`);
     await page.getByRole("button", { name: "Stretch" }).click();
@@ -204,7 +231,9 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
     const before = posted.length;
     await page.getByRole("button", { name: "Apply" }).click();
     await page.waitForFunction(() => !document.querySelector("canvas"));
-    return posted.length > before ? posted[posted.length - 1] : null;
+    if (posted.length === before) return null;
+    const raw = posted[posted.length - 1];
+    return raw.recipe ? { ...flat(raw.recipe), recipe: raw.recipe, raw } : raw;
   };
   const shot = async (name) => SHOTS && page.screenshot({ path: path.join(SHOTS, `${name}.png`) });
 
@@ -386,6 +415,55 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   check("Use defaults turns contrast off", (await bodyText()).includes("Contrast off"));
   body = await apply();
   check("and Apply then sends no contrast", !!body && !("contrast" in body), JSON.stringify(body));
+
+  // --- the step list
+  const ops = (recipe) => recipe.steps.map((s) => (s.enabled === false ? `${s.op}(off)` : s.op));
+  metadata = {};
+  await open();
+  const steps = page.getByRole("region", { name: "Steps" });
+  const listed = async () => steps.locator("li").evaluateAll((items) => items.map((li) => li.getAttribute("data-step")));
+  check("a fresh editor lists its own steps", JSON.stringify(await listed()) === JSON.stringify(["gradient", "stretch", "greenRemoval", "saturation"]), JSON.stringify(await listed()));
+  check("and none is marked as missing from the preview", !(await steps.innerText()).includes("not in the preview"));
+  body = await apply();
+  check("Apply sends a recipe and nothing else", !!body && !!body.raw && Object.keys(body.raw).join() === "recipe", JSON.stringify(body && Object.keys(body.raw || body)));
+  check("the editor's own recipe: gradient, linked stretch, green removal, saturation",
+    !!body && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "stretch", "greenRemoval", "saturation"]) && body.recipe.name === "Live stretch" && body.recipe.autocrop === true,
+    JSON.stringify(body && body.recipe).slice(0, 300));
+  // A stored recipe with steps the editor has no control for
+  const carried = {
+    version: 1, name: "Mine", autocrop: true, linkedNormalization: false,
+    steps: [
+      { op: "gradient", order: 3, sigma: 2, enabled: true },
+      { op: "colorCalibrate", enabled: true },
+      { op: "stretch", algorithm: { method: "mtf", bgPercent: 0.15, sigma: 3, linked: true }, shadowRule: "quietest", enabled: true },
+      { op: "greenRemoval", amount: 0.5, enabled: true },
+      { op: "saturation", amount: 1.25, enabled: true },
+      { op: "denoise", scales: 5, threshold: 3, mode: "hard", enabled: true },
+      { op: "starReduction", threshold: 0.8, enabled: false },
+    ],
+  };
+  metadata = { processing: { engine: "processinator-native", processed_at: "2026-12-19T22:00:00Z", recipe: carried } };
+  await open();
+  check("a stored recipe opens with every step listed", JSON.stringify(await listed()) === JSON.stringify(carried.steps.map((s) => s.op)), JSON.stringify(await listed()));
+  const marks = await steps.locator("li").evaluateAll((items) => items.filter((li) => li.innerText.includes("not in the preview")).map((li) => li.getAttribute("data-step")));
+  check("the steps the canvas does not draw say so, the switched-off one does not", JSON.stringify(marks) === JSON.stringify(["colorCalibrate", "denoise"]), JSON.stringify(marks));
+  check("and the editor no longer says that run had steps it doesn't show", !(await bodyText()).includes("doesn't show"));
+  await shot("7-step-list");
+  body = await apply();
+  check("Apply without touching anything sends that recipe back", !!body && JSON.stringify(body.recipe) === JSON.stringify(carried), JSON.stringify(body && body.recipe).slice(0, 400));
+  // A slider changes its own step and leaves the carried ones
+  await open();
+  await contrastThumb.focus();
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(200);
+  check("moving a slider adds its step to the list, before the carried ones", JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction"]), JSON.stringify(await listed()));
+  body = await apply();
+  check("and to the recipe", !!body && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction(off)"]) && Math.abs(body.contrast - 1.2) < 1e-9, JSON.stringify(body && ops(body.recipe)));
+  // "Use defaults" is the editor's own recipe again
+  await open();
+  await page.getByRole("button", { name: /defaults/i }).click();
+  await page.waitForTimeout(300);
+  check("Use defaults drops the carried steps", JSON.stringify(await listed()) === JSON.stringify(["gradient", "stretch", "greenRemoval", "saturation"]), JSON.stringify(await listed()));
 
   check("no page errors at the end", pageErrors.length === 0, pageErrors.join(" | "));
   await browser.close();

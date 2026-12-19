@@ -56,6 +56,10 @@ export interface StretchApply {
   /** The editor's contrast slider; absent or at most 1 means off. It is
    *  not in the view: it becomes a `contrast` step after everything else. */
   contrast?: number;
+  /** Web: the whole run as a recipe (processinator's format), built by the
+   *  editor from its controls and the steps it carries. When present it is
+   *  what is sent, and the fields above only describe it. */
+  recipe?: unknown;
 }
 
 /** The smallest distance kept between a channel's black and white points. */

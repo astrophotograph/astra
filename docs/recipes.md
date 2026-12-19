@@ -159,11 +159,26 @@ changes.
 ## Not done
 
 - The desktop app's local commands do not record a recipe.
-- No editor shows or edits a recipe's steps directly; the two editors each
-  produce fixed shapes. The live stretch makes curves and per-channel
-  stretches (as a `view` step); a `curve` step, a reordered or disabled
-  step, `denoise` after a view and the like can be run through the route
-  but not made in the UI.
+- The web live stretch lists the steps of the run it will make and keeps
+  the ones it has no control for (since 2026-12-19, slice 1 of the step
+  list). `src/lib/recipe/step-list.ts` splits a stored recipe into the part
+  the editor's controls own (the gradient switch, the stretch or view, green
+  removal, saturation, contrast) and the steps it only carries (colour
+  calibration, `denoise`, `starReduction`, a `curve` step, anything switched
+  off, and a slider's step that sits where the slider cannot put it), and
+  `recipeFromList` puts them back together. Apply on the web sends
+  `{ "recipe": ... }`; the `stretchMethod: "mtf"` body remains for API
+  clients and the desktop. Carried steps the canvas does not draw are marked
+  "not in the preview". For the editor's own shapes the recipe is the one
+  the daemon's builders make from the same numbers:
+  `src/lib/recipe/live-recipes.json` is written by a Rust test
+  (`live_recipes_fixture_is_what_the_builders_make`, rerun with
+  `UPDATE_FIXTURES=1`) and the TypeScript tests require the same recipes.
+  An earlier revision of this list said no editor shows a recipe's steps
+  and that opening on such a recipe and applying replaced them; on the web
+  neither is true now. The list is read-only: switching carried steps off,
+  adding, removing and moving them is the next slice, so a `curve` step or
+  `denoise` still cannot be made in the UI. The desktop editor is unchanged.
 - The live stretch has one switch over the steps before the stretch:
   "Remove gradient" (since 2026-12-19). Off, the `gradient` step stays in
   the recipe with `"enabled": false`, and the editor opens that way again.

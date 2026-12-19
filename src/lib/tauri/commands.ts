@@ -340,6 +340,9 @@ export const imageApi = {
     backgroundRemoval?: boolean,
     /** The live stretch's contrast slider; absent or at most 1 means off. */
     contrast?: number,
+    /** Web only: the whole run as a recipe. When given it is what the
+     *  daemon runs, and the numbers above are not sent. */
+    recipe?: unknown,
   ) =>
     invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
       id,
@@ -351,6 +354,7 @@ export const imageApi = {
       view,
       backgroundRemoval,
       contrast,
+      recipe,
     }),
 
   /**
