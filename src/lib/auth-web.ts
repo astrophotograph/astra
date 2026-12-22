@@ -12,6 +12,8 @@
  * router mounts.
  */
 
+import { z } from "zod";
+
 const PKCE_KEY = "astra:pkce";
 
 export interface SessionUser {
@@ -22,6 +24,11 @@ export interface SessionUser {
   status: string;
   /** The last sign-in's token claimed a different DID than the account's. */
   didClaimMismatch?: boolean;
+  /** The user has switched their gallery subdomain on. */
+  subdomainEnabled?: boolean;
+  /** The host their public galleries are (or would be) served on, e.g.
+   *  `erewhon.astra.gallery`. null when the account cannot have one. */
+  subdomainHost?: string | null;
 }
 
 interface PkceState {
@@ -251,4 +258,39 @@ export async function revokeAccessToken(id: string): Promise<void> {
   });
   if (resp.status === 404) return; // already gone
   if (!resp.ok) throw await tokenError(resp, "Could not revoke token");
+}
+
+// =============================================================================
+// Gallery subdomain (Settings → Account)
+// =============================================================================
+
+const sessionUserSchema = z.looseObject({
+  userId: z.string(),
+  username: z.string().nullable(),
+  displayName: z.string().nullable(),
+  role: z.string(),
+  status: z.string(),
+  didClaimMismatch: z.boolean().optional(),
+  subdomainEnabled: z.boolean().optional(),
+  subdomainHost: z.string().nullable().optional(),
+});
+
+/**
+ * Switch the signed-in user's gallery subdomain on or off. Resolves to the
+ * updated identity; rejects with the server's reason when switching on is
+ * not possible (409).
+ */
+export async function setSubdomainEnabled(
+  enabled: boolean,
+): Promise<SessionUser> {
+  const resp = await fetch("/api/me/subdomain", {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!resp.ok) {
+    throw await tokenError(resp, "Could not change the gallery address");
+  }
+  return sessionUserSchema.parse(await resp.json());
 }

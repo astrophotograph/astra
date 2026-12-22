@@ -84,6 +84,7 @@ import {
 } from "@/lib/tauri/commands";
 import { fetchMe, signOut, type SessionUser } from "@/lib/auth-web";
 import AccessTokensCard from "@/components/AccessTokensCard";
+import SubdomainCard from "@/components/SubdomainCard";
 import { plateSolveApi } from "@/lib/tauri/commands";
 import {
   SOLVER_IDS,
@@ -1705,6 +1706,7 @@ export default function AdminPage() {
               </div>
             </CardContent>
           </Card>
+          <SubdomainCard user={sessionUser} onChange={setSessionUser} />
           <AccessTokensCard />
           </>
         )}

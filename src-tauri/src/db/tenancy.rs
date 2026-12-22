@@ -182,6 +182,109 @@ pub fn validate_username(username: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The id of a user who holds `label` as a custom subdomain label, not
+/// counting `except_user_id`.
+fn custom_label_holder(
+    conn: &mut SqliteConnection,
+    label: &str,
+    except_user_id: Option<&str>,
+) -> QueryResult<Option<String>> {
+    let mut query = users::table
+        .filter(users::subdomain_label.eq(label))
+        .select(users::id)
+        .into_boxed();
+    if let Some(except) = except_user_id {
+        query = query.filter(users::id.ne(except));
+    }
+    query.first(conn).optional()
+}
+
+/// Whether a new account may take `username`: nobody has it as a username
+/// and nobody holds it as a custom subdomain label (see
+/// [`set_subdomain_label`]). Shape and reserved names are
+/// [`validate_username`]'s job, not this function's.
+pub fn username_is_free(conn: &mut SqliteConnection, username: &str) -> Result<bool, String> {
+    let taken: i64 = users::table
+        .filter(
+            users::username
+                .eq(username)
+                .or(users::subdomain_label.eq(username)),
+        )
+        .count()
+        .get_result(conn)
+        .map_err(|e| format!("look up username '{username}': {e}"))?;
+    Ok(taken == 0)
+}
+
+/// Operator-only: set (`Some`) or clear (`None`) the custom hostname label
+/// of the user called `username`, so their galleries are served at
+/// `<label>.<base>` instead of `<username>.<base>`. Does not touch
+/// `subdomain_enabled`.
+///
+/// There is deliberately no web API for this. The label must be a valid,
+/// unreserved hostname label, and must not be another user's username or
+/// another user's label: either would let one account answer on a name
+/// that reads as someone else. A label equal to the user's own username is
+/// the default and is stored as NULL.
+pub fn set_subdomain_label(
+    conn: &mut SqliteConnection,
+    username: &str,
+    label: Option<&str>,
+) -> Result<(), String> {
+    // The checks and the write share one write transaction, so a signup
+    // cannot take the name in between. A refusal is the inner `Err`: it
+    // has written nothing, so committing the empty transaction is fine.
+    conn.immediate_transaction::<Result<(), String>, diesel::result::Error, _>(|conn| {
+        let user_id: Option<String> = users::table
+            .filter(users::username.eq(username))
+            .select(users::id)
+            .first(conn)
+            .optional()?;
+        let Some(user_id) = user_id else {
+            return Ok(Err(format!("no user with username '{username}'")));
+        };
+
+        let stored = match label {
+            None => None,
+            Some(label) => {
+                if let Some(why) = label_shape_error(label) {
+                    return Ok(Err(format!("label '{label}' {why}")));
+                }
+                if is_reserved_username(label) {
+                    return Ok(Err(format!("label '{label}' is reserved")));
+                }
+                if label == username {
+                    None
+                } else {
+                    let other_username: i64 = users::table
+                        .filter(users::username.eq(label))
+                        .filter(users::id.ne(&user_id))
+                        .count()
+                        .get_result(conn)?;
+                    if other_username > 0 {
+                        return Ok(Err(format!("label '{label}' is another user's username")));
+                    }
+                    if custom_label_holder(conn, label, Some(&user_id))?.is_some() {
+                        return Ok(Err(format!(
+                            "label '{label}' is already another user's gallery address"
+                        )));
+                    }
+                    Some(label)
+                }
+            }
+        };
+
+        diesel::update(users::table.find(&user_id))
+            .set((
+                users::subdomain_label.eq(stored),
+                users::updated_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(conn)?;
+        Ok(Ok(()))
+    })
+    .map_err(|e| format!("set subdomain label for '{username}': {e}"))?
+}
+
 /// Ensure the user's HoardFS volume exists (idempotent); returns its name.
 pub fn ensure_user_volume(hfs: &hoardfs_volume::HoardFs, user_id: &str) -> Result<String, String> {
     let name = volume_name(user_id);
@@ -204,6 +307,15 @@ pub fn provision_user(
     tenant: &NewTenant,
 ) -> Result<User, String> {
     validate_username(&tenant.username)?;
+    if custom_label_holder(conn, &tenant.username, None)
+        .map_err(|e| format!("look up username '{}': {e}", tenant.username))?
+        .is_some()
+    {
+        return Err(format!(
+            "username '{}' is in use as another user's gallery address",
+            tenant.username
+        ));
+    }
 
     diesel::insert_into(users::table)
         .values((
@@ -344,5 +456,126 @@ mod tests {
             ..tenant.clone()
         };
         assert!(provision_user(&mut conn, &hfs, &dup).is_err());
+    }
+
+    /// A bare user row with a username (no volume; these tests are DB-only).
+    fn insert_named(conn: &mut SqliteConnection, id: &str, username: &str) {
+        diesel::insert_into(users::table)
+            .values((users::id.eq(id), users::username.eq(Some(username))))
+            .execute(conn)
+            .unwrap();
+    }
+
+    fn label_of(conn: &mut SqliteConnection, id: &str) -> Option<String> {
+        users::table
+            .find(id)
+            .select(users::subdomain_label)
+            .first(conn)
+            .unwrap()
+    }
+
+    #[test]
+    fn set_subdomain_label_stores_and_clears() {
+        let mut conn = test_conn();
+        insert_named(&mut conn, "u-a", "aliceh");
+
+        set_subdomain_label(&mut conn, "aliceh", Some("deepsky")).unwrap();
+        assert_eq!(label_of(&mut conn, "u-a").as_deref(), Some("deepsky"));
+        // Setting the same label again is not a conflict with oneself.
+        set_subdomain_label(&mut conn, "aliceh", Some("deepsky")).unwrap();
+        // Replacing it frees the old one.
+        set_subdomain_label(&mut conn, "aliceh", Some("deep-sky-2")).unwrap();
+        assert_eq!(label_of(&mut conn, "u-a").as_deref(), Some("deep-sky-2"));
+
+        // One's own username is the default: stored as NULL.
+        set_subdomain_label(&mut conn, "aliceh", Some("aliceh")).unwrap();
+        assert_eq!(label_of(&mut conn, "u-a"), None);
+
+        // Clearing works and is idempotent.
+        set_subdomain_label(&mut conn, "aliceh", Some("deepsky")).unwrap();
+        set_subdomain_label(&mut conn, "aliceh", None).unwrap();
+        assert_eq!(label_of(&mut conn, "u-a"), None);
+        set_subdomain_label(&mut conn, "aliceh", None).unwrap();
+        assert_eq!(label_of(&mut conn, "u-a"), None);
+
+        // The opt-in flag is not this function's business.
+        let enabled: bool = users::table
+            .find("u-a")
+            .select(users::subdomain_enabled)
+            .first(&mut conn)
+            .unwrap();
+        assert!(!enabled);
+    }
+
+    #[test]
+    fn set_subdomain_label_refuses_with_a_reason() {
+        let mut conn = test_conn();
+        insert_named(&mut conn, "u-a", "aliceh");
+        insert_named(&mut conn, "u-b", "bobh");
+        set_subdomain_label(&mut conn, "bobh", Some("nebula")).unwrap();
+
+        let refused = |conn: &mut SqliteConnection, user: &str, label: &str| -> String {
+            let err = set_subdomain_label(conn, user, Some(label)).unwrap_err();
+            // Nothing was written.
+            assert_eq!(label_of(conn, "u-a"), None, "{label:?}");
+            err
+        };
+
+        assert!(refused(&mut conn, "aliceh", "staging").contains("reserved"));
+        assert!(refused(&mut conn, "aliceh", "deep_sky").contains("invalid character"));
+        assert!(refused(&mut conn, "aliceh", "deepsky-").contains("must end"));
+        assert!(refused(&mut conn, "aliceh", "Deepsky").contains("must start"));
+        assert!(refused(&mut conn, "aliceh", "deep.sky").contains("invalid character"));
+        assert!(refused(&mut conn, "aliceh", "").contains("2-32"));
+        // Another user's username: includes the migration-seeded local user.
+        assert!(refused(&mut conn, "aliceh", "bobh").contains("another user's username"));
+        assert!(refused(&mut conn, "aliceh", "erewhon").contains("another user's username"));
+        // Another user's custom label.
+        assert!(refused(&mut conn, "aliceh", "nebula").contains("already another user's"));
+
+        // Unknown username, for both set and clear.
+        let err = set_subdomain_label(&mut conn, "nobody", Some("deepsky")).unwrap_err();
+        assert!(err.contains("no user with username 'nobody'"), "{err}");
+        let err = set_subdomain_label(&mut conn, "nobody", None).unwrap_err();
+        assert!(err.contains("no user with username 'nobody'"), "{err}");
+
+        // Bob's label is untouched by all of the above.
+        assert_eq!(label_of(&mut conn, "u-b").as_deref(), Some("nebula"));
+    }
+
+    #[test]
+    fn custom_label_cannot_be_shadowed_by_a_new_username() {
+        let mut conn = test_conn();
+        let tmp = tempfile::tempdir().unwrap();
+        let hfs = test_hoardfs(&tmp.path().join("hoardfs"));
+        insert_named(&mut conn, "u-a", "aliceh");
+        set_subdomain_label(&mut conn, "aliceh", Some("deepsky")).unwrap();
+
+        assert!(!username_is_free(&mut conn, "deepsky").unwrap()); // a label
+        assert!(!username_is_free(&mut conn, "aliceh").unwrap()); // a username
+        assert!(username_is_free(&mut conn, "nebula").unwrap());
+
+        let tenant = NewTenant {
+            id: "u-new".to_string(),
+            username: "deepsky".to_string(),
+            display_name: None,
+            email: None,
+            external_subject: None,
+            role: UserRole::Member,
+            status: UserStatus::Invited,
+        };
+        let err = provision_user(&mut conn, &hfs, &tenant).unwrap_err();
+        assert!(err.contains("gallery address"), "{err}");
+        let rows: i64 = users::table
+            .filter(users::id.eq("u-new"))
+            .count()
+            .get_result(&mut conn)
+            .unwrap();
+        assert_eq!(rows, 0, "the refused tenant must not be inserted");
+
+        // Once the label is cleared the name is free again.
+        set_subdomain_label(&mut conn, "aliceh", None).unwrap();
+        assert!(username_is_free(&mut conn, "deepsky").unwrap());
+        provision_user(&mut conn, &hfs, &tenant).unwrap();
     }
 }

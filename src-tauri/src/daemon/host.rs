@@ -281,6 +281,85 @@ pub fn advertised_subdomain(
 }
 
 // ---------------------------------------------------------------------------
+// Operator command: custom label (`astra_daemon --set-subdomain`)
+// ---------------------------------------------------------------------------
+
+/// Where a user's galleries are served after a label change: what
+/// `--set-subdomain` / `--clear-subdomain` print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelReport {
+    pub username: String,
+    /// The label the user is served on once enabled. `None` when they hold
+    /// no custom label and their username cannot be a hostname label.
+    pub label: Option<String>,
+    /// True when `label` is a custom label rather than the username.
+    pub custom: bool,
+    /// Whether the user has switched their subdomain on.
+    pub enabled: bool,
+    /// `https://<label>.<base>`; `None` without a label or a public URL.
+    pub address: Option<String>,
+    /// The database that was changed.
+    pub database: std::path::PathBuf,
+}
+
+/// Set (`Some`) or clear (`None`) the custom subdomain label of `username`
+/// in the database at `database`, then report where they are served.
+/// The rules are [`tenancy::set_subdomain_label`]'s.
+///
+/// The database must already exist: a fresh one is seeded with the desktop
+/// app's local user, so creating it here could make a mistyped data dir
+/// look like a success.
+pub fn set_label_at(
+    database: &std::path::Path,
+    cfg: &HostConfig,
+    username: &str,
+    label: Option<&str>,
+) -> Result<LabelReport, String> {
+    if !database.is_file() {
+        return Err(format!(
+            "no database at {} (pass --data-dir or set ASTRA_DATA_DIR)",
+            database.display()
+        ));
+    }
+    let db =
+        crate::db::init_database(&database.to_path_buf()).map_err(|e| format!("DB init: {e}"))?;
+    let mut conn = db.get().map_err(|e| e.to_string())?;
+    tenancy::set_subdomain_label(&mut conn, username, label)?;
+
+    let (enabled, custom): (bool, Option<String>) = users::table
+        .filter(users::username.eq(username))
+        .select((users::subdomain_enabled, users::subdomain_label))
+        .first(&mut conn)
+        .map_err(|e| e.to_string())?;
+    let label = effective_label(Some(username), custom.as_deref());
+    Ok(LabelReport {
+        username: username.to_string(),
+        address: label.as_deref().and_then(|l| cfg.user_origin(l)),
+        label,
+        custom: custom.is_some(),
+        enabled,
+        database: database.to_path_buf(),
+    })
+}
+
+/// [`set_label_at`] for the daemon binary: the data dir resolves the way
+/// the server's does and the base host comes from `ASTRA_PUBLIC_URL`.
+/// Safe to run while the daemon is serving (the label is read per request).
+pub fn set_label_standalone(
+    data_dir: Option<std::path::PathBuf>,
+    username: &str,
+    label: Option<&str>,
+) -> Result<LabelReport, String> {
+    let config = super::DaemonConfig::resolve(data_dir, None)?;
+    set_label_at(
+        &config.data_dir.join("astra.db"),
+        &HostConfig::from_env(),
+        username,
+        label,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // PUT /api/me/subdomain
 // ---------------------------------------------------------------------------
 
@@ -850,6 +929,98 @@ mod tests {
             enabled_subdomain_user(&mut conn, "bobby").unwrap(),
             Some(("u-a".to_string(), "aliceh".to_string()))
         );
+    }
+
+    /// A database file on disk, as the operator command sees it, holding
+    /// `u-a` = `aliceh` and `u-b` = `bobh` (plus the seeded local user).
+    fn db_on_disk(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("astra.db");
+        let pool = crate::db::init_database(&path).unwrap();
+        insert_user(&pool, "u-a");
+        insert_user(&pool, "u-b");
+        let mut conn = pool.get().unwrap();
+        set_user(&mut conn, "u-a", Some("aliceh"), false, None);
+        set_user(&mut conn, "u-b", Some("bobh"), false, None);
+        path
+    }
+
+    #[test]
+    fn operator_sets_and_clears_a_custom_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = db_on_disk(tmp.path());
+        let alice = Some(("u-a".to_string(), "aliceh".to_string()));
+
+        // Set while the user has not opted in: stored, reported, not served.
+        let report = set_label_at(&path, &cfg(), "aliceh", Some("deepsky")).unwrap();
+        assert_eq!(
+            report,
+            LabelReport {
+                username: "aliceh".to_string(),
+                label: Some("deepsky".to_string()),
+                custom: true,
+                enabled: false,
+                address: Some("https://deepsky.astra.gallery".to_string()),
+                database: path.clone(),
+            }
+        );
+        let pool = crate::db::init_database(&path).unwrap();
+        let mut conn = pool.get().unwrap();
+        assert_eq!(enabled_subdomain_user(&mut conn, "deepsky").unwrap(), None);
+
+        // Once the user opts in they are served on the label, not the name.
+        diesel::update(users::table.find("u-a"))
+            .set(users::subdomain_enabled.eq(true))
+            .execute(&mut conn)
+            .unwrap();
+        assert_eq!(enabled_subdomain_user(&mut conn, "deepsky").unwrap(), alice);
+        assert_eq!(enabled_subdomain_user(&mut conn, "aliceh").unwrap(), None);
+
+        // Clearing falls back to the username and keeps the opt-in.
+        let report = set_label_at(&path, &cfg(), "aliceh", None).unwrap();
+        assert_eq!(report.label.as_deref(), Some("aliceh"));
+        assert!(!report.custom);
+        assert!(report.enabled);
+        assert_eq!(
+            report.address.as_deref(),
+            Some("https://aliceh.astra.gallery")
+        );
+        assert_eq!(enabled_subdomain_user(&mut conn, "aliceh").unwrap(), alice);
+        assert_eq!(enabled_subdomain_user(&mut conn, "deepsky").unwrap(), None);
+
+        // No public URL: the label is still set, the address is unknown.
+        let report =
+            set_label_at(&path, &HostConfig::new(None), "aliceh", Some("deepsky")).unwrap();
+        assert_eq!(report.label.as_deref(), Some("deepsky"));
+        assert_eq!(report.address, None);
+    }
+
+    #[test]
+    fn operator_command_fails_without_changing_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = db_on_disk(tmp.path());
+
+        for (user, label, why) in [
+            ("aliceh", "bobh", "another user's username"),
+            ("aliceh", "staging", "reserved"),
+            ("aliceh", "deep_sky", "invalid character"),
+            ("nobody", "deepsky", "no user with username"),
+        ] {
+            let err = set_label_at(&path, &cfg(), user, Some(label)).unwrap_err();
+            assert!(err.contains(why), "{user} {label}: {err}");
+        }
+        let pool = crate::db::init_database(&path).unwrap();
+        let labels: Vec<Option<String>> = users::table
+            .select(users::subdomain_label)
+            .load(&mut pool.get().unwrap())
+            .unwrap();
+        assert!(labels.iter().all(Option::is_none), "{labels:?}");
+
+        // A wrong data dir is an error, not a freshly created database.
+        let missing = tmp.path().join("nope").join("astra.db");
+        let err = set_label_at(&missing, &cfg(), "erewhon", Some("deepsky")).unwrap_err();
+        assert!(err.contains("no database at"), "{err}");
+        assert!(!missing.exists());
+        assert!(!missing.parent().unwrap().exists());
     }
 }
 

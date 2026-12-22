@@ -14,14 +14,55 @@
 //!   --mint-token <user> <name>
 //!                           Mint a personal access token for <user> labeled
 //!                           <name>, print it once, and exit (no server).
+//!   --set-subdomain <username> <label>
+//!                           Serve <username>'s galleries at <label>.<base>
+//!                           instead of <username>.<base>, and exit (no
+//!                           server). Operator-only; there is no web API.
+//!   --clear-subdomain <username>
+//!                           Remove the custom label again, and exit.
 //!   -h, --help              Show this help
 //!
 //! Shuts down gracefully on SIGINT (Ctrl-C) or SIGTERM, checkpointing the
 //! SQLite WAL on the way out.
 
+use astra_lib::daemon::host::{set_label_standalone, LabelReport};
 use astra_lib::daemon::{
     mint_token_standalone, shutdown_signal, Daemon, DaemonConfig, DEFAULT_BIND,
 };
+
+/// `--set-subdomain` / `--clear-subdomain`: `(username, Some(label))` sets,
+/// `(username, None)` clears.
+type LabelChange = (String, Option<String>);
+
+fn print_label_report(report: &LabelReport) {
+    let user = &report.username;
+    match (&report.label, &report.address) {
+        (Some(label), Some(address)) => {
+            let kind = if report.custom {
+                "custom label"
+            } else {
+                "their username"
+            };
+            println!("{user}'s galleries: {address} ({kind} '{label}')");
+        }
+        (Some(label), None) => println!(
+            "{user}'s gallery label: '{label}' (ASTRA_PUBLIC_URL is not set here, so the full address is unknown)"
+        ),
+        (None, _) => println!(
+            "{user} has no gallery address: no custom label, and the username cannot be a hostname"
+        ),
+    }
+    if report.label.is_some() {
+        if report.enabled {
+            println!("The subdomain is switched on: this takes effect immediately.");
+        } else {
+            println!(
+                "The subdomain is NOT switched on yet: {user} enables it in the web app (Gallery address)."
+            );
+        }
+    }
+    println!("database: {}", report.database.display());
+}
 
 fn print_help() {
     println!(
@@ -33,6 +74,10 @@ fn print_help() {
          \x20 --bind <addr:port>   Bind address (default: {DEFAULT_BIND}; env: ASTRA_BIND)\n\
          \x20 --mint-token <user> <name>\n\
          \x20                      Mint a personal access token and exit (printed once, never stored)\n\
+         \x20 --set-subdomain <username> <label>\n\
+         \x20                      Serve <username>'s galleries at <label>.<base host> and exit\n\
+         \x20 --clear-subdomain <username>\n\
+         \x20                      Back to <username>.<base host> and exit\n\
          \x20 -h, --help           Show this help\n\n\
          ENVIRONMENT:\n\
          \x20 ASTRA_OIDC_ISSUER    OIDC issuer (e.g. https://auth.bcc.sh); with\n\
@@ -54,6 +99,7 @@ fn main() {
     let mut data_dir: Option<std::path::PathBuf> = None;
     let mut bind: Option<String> = None;
     let mut mint: Option<(String, String)> = None;
+    let mut label_change: Option<LabelChange> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -68,6 +114,26 @@ fn main() {
                 };
                 mint = Some((user, name));
                 i += 2;
+            }
+            "--set-subdomain" => {
+                match (args.get(i + 1), args.get(i + 2)) {
+                    (Some(u), Some(l)) => label_change = Some((u.clone(), Some(l.clone()))),
+                    _ => {
+                        eprintln!("--set-subdomain requires <username> <label>");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--clear-subdomain" => {
+                i += 1;
+                match args.get(i) {
+                    Some(u) => label_change = Some((u.clone(), None)),
+                    None => {
+                        eprintln!("--clear-subdomain requires <username>");
+                        std::process::exit(2);
+                    }
+                }
             }
             "--data-dir" => {
                 i += 1;
@@ -115,6 +181,19 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("mint-token failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some((username, label)) = label_change {
+        match set_label_standalone(data_dir, &username, label.as_deref()) {
+            Ok(report) => {
+                print_label_report(&report);
+                return;
+            }
+            Err(e) => {
+                eprintln!("subdomain label not changed: {e}");
                 std::process::exit(1);
             }
         }

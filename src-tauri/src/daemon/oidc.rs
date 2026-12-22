@@ -311,18 +311,15 @@ fn activate(
         .map_err(|e| AuthError::Db(e.to_string()))?;
 
     if let Some(candidate) = fill_username {
-        if tenancy::validate_username(candidate).is_ok() {
-            let taken: i64 = users::table
-                .filter(users::username.eq(candidate))
-                .count()
-                .get_result(conn)
+        // Free means: not a username, and not a name another user's
+        // galleries are already served on (a custom subdomain label).
+        if tenancy::validate_username(candidate).is_ok()
+            && tenancy::username_is_free(conn, candidate).map_err(AuthError::Db)?
+        {
+            diesel::update(users::table.find(user_id))
+                .set(users::username.eq(Some(candidate)))
+                .execute(conn)
                 .map_err(|e| AuthError::Db(e.to_string()))?;
-            if taken == 0 {
-                diesel::update(users::table.find(user_id))
-                    .set(users::username.eq(Some(candidate)))
-                    .execute(conn)
-                    .map_err(|e| AuthError::Db(e.to_string()))?;
-            }
         }
     }
 
@@ -618,6 +615,33 @@ mod tests {
             .first(&mut state.db.get().unwrap())
             .unwrap();
         assert_eq!(username, None, "colliding username must be left unset");
+    }
+
+    /// A name another user's galleries are served on (a custom subdomain
+    /// label) is as taken as a username.
+    #[tokio::test]
+    async fn custom_subdomain_label_is_not_claimed_as_username() {
+        let (state, _tmp) = test_state(false).await;
+        // local-user 'erewhon' is served on the custom label 'deepfield'.
+        tenancy::set_subdomain_label(&mut state.db.get().unwrap(), "erewhon", Some("deepfield"))
+            .unwrap();
+        insert_invited(&state.db, "u-shadow", "shadow@example.org", None);
+
+        let claims = VerifiedClaims {
+            sub: "zitadel|shadow".to_string(),
+            email: Some("shadow@example.org".to_string()),
+            preferred_username: Some("deepfield".to_string()),
+            did_claim: Err(kenning::binding::DidClaimError::Missing),
+        };
+        let authed = resolve_user(&state.db, &state.hoardfs, &claims).unwrap();
+        assert_eq!(authed.user_id, "u-shadow");
+
+        let username: Option<String> = users::table
+            .find("u-shadow")
+            .select(users::username)
+            .first(&mut state.db.get().unwrap())
+            .unwrap();
+        assert_eq!(username, None, "a custom label must not become a username");
     }
 
     #[tokio::test(flavor = "multi_thread")]
