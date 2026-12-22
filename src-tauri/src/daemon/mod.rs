@@ -39,6 +39,7 @@ pub mod circles;
 pub mod did_binding;
 pub mod gallery;
 pub mod handles;
+pub mod host;
 pub mod identity;
 pub mod ingest;
 pub mod kith_store;
@@ -163,6 +164,15 @@ impl DaemonState {
         kith_store::AstraKithStore::new(self.db.clone())
     }
 
+    /// Which hosts are the apex and which are user subdomains
+    /// (`host.rs`), derived from the public URL (`ASTRA_PUBLIC_URL`) the
+    /// magic links already use. Parsed per call, like [`Self::kith`], so
+    /// no `DaemonState` literal needs another field; with the public URL
+    /// unset it is inert.
+    pub fn host(&self) -> host::HostConfig {
+        host::HostConfig::new(Some(&self.magic.public_url))
+    }
+
     /// High-level social graph over [`Self::kith`].
     pub fn social(&self) -> kith::graph::SocialGraph<kith_store::AstraKithStore> {
         kith::graph::SocialGraph::new(self.kith())
@@ -245,6 +255,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
     let api = Router::new()
         .route("/me", get(me))
         .route("/me/did", axum::routing::put(identity::set_did))
+        .route("/me/subdomain", axum::routing::put(host::set_subdomain))
         // Self-service personal access tokens (tokens.rs). Refuses PAT
         // callers: only an interactive sign-in manages tokens.
         .route("/me/tokens", get(tokens::list).post(tokens::create))
@@ -398,7 +409,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         // widget — only counts of already-public edges, never who.
         .route("/social/counts/{kind}/{id}", get(social_routes::counts));
 
-    Router::new()
+    let routes = Router::new()
         .route("/healthz", get(healthz))
         // Signed DID <-> OIDC binding (did_binding.rs). Public; the static
         // segment outranks the /{user} gallery captures below.
@@ -470,7 +481,15 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         // `/`, `/app`, `/app/{*path}`, `/auth/callback` — static segments,
         // so they can never shadow the `/{user}` gallery captures above.
         .merge(webapp::routes(web_dist))
-        .with_state(state)
+        .with_state(state.clone());
+
+    // Host-aware front door (host.rs). It rewrites the request path for
+    // user subdomains, so it has to run before any route is matched: a
+    // layer on `routes` itself would run after. An outer router whose only
+    // content is a fallback to `routes` gives the layer that position.
+    Router::new()
+        .fallback_service(routes)
+        .layer(axum::middleware::from_fn_with_state(state, host::rewrite))
 }
 
 #[derive(serde::Deserialize)]
@@ -763,20 +782,39 @@ pub(crate) struct MeResponse {
     /// The last session login's token claimed a different DID than the
     /// account's. Login never relinks; `PUT /api/me/did` does.
     did_claim_mismatch: bool,
+    /// The user's opt-in to a subdomain (`PUT /api/me/subdomain`).
+    subdomain_enabled: bool,
+    /// The host this user is (or would be) served on:
+    /// `erewhon.astra.gallery`. None when the account has no username, the
+    /// username cannot be a hostname label and no custom label is set, or
+    /// the service has no public URL.
+    subdomain_host: Option<String>,
 }
 
 /// Blocking: the `/api/me` payload for an authenticated user. Shared by the
 /// `me` handler and the session-login response.
-pub(crate) fn fetch_me(db: &DbPool, user: &auth::AuthedUser) -> Result<MeResponse, String> {
+pub(crate) fn fetch_me(
+    db: &DbPool,
+    host: &host::HostConfig,
+    user: &auth::AuthedUser,
+) -> Result<MeResponse, String> {
     use crate::db::schema::users;
     use diesel::prelude::*;
     let mut conn = db.get().map_err(|e| e.to_string())?;
-    let (username, display_name, status) = users::table
+    let (username, display_name, status, subdomain_enabled, subdomain_label) = users::table
         .find(&user.user_id)
-        .select((users::username, users::name, users::status))
-        .first::<(Option<String>, Option<String>, String)>(&mut conn)
+        .select((
+            users::username,
+            users::name,
+            users::status,
+            users::subdomain_enabled,
+            users::subdomain_label,
+        ))
+        .first::<(Option<String>, Option<String>, String, bool, Option<String>)>(&mut conn)
         .map_err(|e| e.to_string())?;
     let did_claim_mismatch = did_binding::did_claim_mismatch(&mut conn, &user.user_id)?;
+    let subdomain_host = host::effective_label(username.as_deref(), subdomain_label.as_deref())
+        .and_then(|label| host.user_host(&label));
     Ok(MeResponse {
         user_id: user.user_id.clone(),
         username,
@@ -784,6 +822,8 @@ pub(crate) fn fetch_me(db: &DbPool, user: &auth::AuthedUser) -> Result<MeRespons
         role: user.role,
         status,
         did_claim_mismatch,
+        subdomain_enabled,
+        subdomain_host,
     })
 }
 
@@ -794,7 +834,8 @@ async fn me(
     user: auth::AuthedUser,
 ) -> Result<Json<MeResponse>, StatusCode> {
     let db = state.db.clone();
-    let response = tokio::task::spawn_blocking(move || fetch_me(&db, &user))
+    let host = state.host();
+    let response = tokio::task::spawn_blocking(move || fetch_me(&db, &host, &user))
         .await
         .map_err(|e| {
             log::error!("me task panicked: {e}");

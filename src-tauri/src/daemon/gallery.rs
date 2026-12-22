@@ -823,6 +823,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// The fixture's state with a public URL, which is what switches user
+    /// subdomains on (`host.rs`); the plain fixture has none.
+    pub(crate) fn state_with_public_url(f: &Fixture, public_url: &str) -> Arc<DaemonState> {
+        Arc::new(DaemonState {
+            db: f.state.db.clone(),
+            hoardfs: f.state.hoardfs.clone(),
+            oidc: None,
+            limits: Default::default(),
+            session_key: [7u8; 32],
+            processing: Default::default(),
+            tetra3_db: None,
+            tetra3_cache: Default::default(),
+            uploads_dir: std::env::temp_dir().join("astra-test-uploads"),
+            handles: Default::default(),
+            signer: f.state.signer.clone(),
+            mailer: Arc::new(crate::mail::LogMailer::default()),
+            magic: crate::daemon::magic_link::MagicLinkState::new(public_url),
+        })
+    }
+
     pub(crate) async fn get(router: &axum::Router, uri: &str) -> (StatusCode, HeaderMap, Vec<u8>) {
         let resp = router
             .clone()

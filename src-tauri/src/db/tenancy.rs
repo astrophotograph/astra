@@ -96,28 +96,88 @@ pub fn volume_name(user_id: &str) -> String {
     }
 }
 
-/// The @handle rules: 2–32 chars of lowercase ASCII alphanumerics, `-` or
-/// `_`, starting with an alphanumeric. Keeps handles URL- and volume-safe.
-pub fn validate_username(username: &str) -> Result<(), String> {
-    let n = username.chars().count();
+/// Names no user may take: each is, or may become, a hostname or a first
+/// path segment the service uses itself. A reserved hostname label is
+/// treated as the apex site (`staging.<base>` is one today), never as a
+/// user subdomain.
+pub const RESERVED_USERNAMES: &[&str] = &[
+    "about",
+    "admin",
+    "api",
+    "app",
+    "assets",
+    "astra",
+    "at",
+    "auth",
+    "beta",
+    "blob",
+    "blog",
+    "cdn",
+    "dev",
+    "docs",
+    "downloads",
+    "explore",
+    "ftp",
+    "gallery",
+    "healthz",
+    "help",
+    "mail",
+    "ns1",
+    "ns2",
+    "root",
+    "smtp",
+    "staging",
+    "static",
+    "status",
+    "support",
+    "test",
+    "www",
+    "xrpc",
+];
+
+pub fn is_reserved_username(name: &str) -> bool {
+    RESERVED_USERNAMES.contains(&name)
+}
+
+/// The shape shared by usernames and hostname labels: 2–32 chars of
+/// lowercase ASCII alphanumerics or `-`, starting and ending with an
+/// alphanumeric.
+fn label_shape_error(name: &str) -> Option<String> {
+    let n = name.chars().count();
     if !(2..=32).contains(&n) {
-        return Err(format!(
-            "username '{username}' must be 2-32 characters (got {n})"
-        ));
+        return Some(format!("must be 2-32 characters (got {n})"));
     }
-    let mut chars = username.chars();
-    let first = chars.next().unwrap();
-    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
-        return Err(format!(
-            "username '{username}' must start with a lowercase letter or digit"
-        ));
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !name.starts_with(alnum) {
+        return Some("must start with a lowercase letter or digit".to_string());
     }
-    if let Some(bad) =
-        chars.find(|c| !c.is_ascii_lowercase() && !c.is_ascii_digit() && *c != '-' && *c != '_')
-    {
-        return Err(format!(
-            "username '{username}' contains invalid character '{bad}'"
-        ));
+    if let Some(bad) = name.chars().find(|c| !alnum(*c) && *c != '-') {
+        return Some(format!("contains invalid character '{bad}'"));
+    }
+    if !name.ends_with(alnum) {
+        return Some("must end with a lowercase letter or digit".to_string());
+    }
+    None
+}
+
+/// `username` as a hostname label, if it can be one: valid shape (see
+/// [`validate_username`]) and not reserved. Never transforms the name.
+/// Usernames created before the rules were tightened may contain `_` or
+/// end in `-`; those simply have no label.
+pub fn subdomain_label(username: &str) -> Option<&str> {
+    (label_shape_error(username).is_none() && !is_reserved_username(username)).then_some(username)
+}
+
+/// The @handle rules for NEW usernames: 2–32 chars of lowercase ASCII
+/// alphanumerics or `-`, starting and ending with an alphanumeric, and not
+/// a reserved name. That keeps handles URL- and volume-safe and makes every
+/// new one usable as a hostname label. Existing rows are never re-checked.
+pub fn validate_username(username: &str) -> Result<(), String> {
+    if let Some(why) = label_shape_error(username) {
+        return Err(format!("username '{username}' {why}"));
+    }
+    if is_reserved_username(username) {
+        return Err(format!("username '{username}' is reserved"));
     }
     Ok(())
 }
@@ -209,12 +269,39 @@ mod tests {
     fn username_validation() {
         assert!(validate_username("erewhon").is_ok());
         assert!(validate_username("a2").is_ok());
-        assert!(validate_username("star_gazer-9").is_ok());
+        assert!(validate_username("star-gazer-9").is_ok());
+        assert!(validate_username("star_gazer").is_err()); // underscore
+        assert!(validate_username("trailing-").is_err()); // ends with dash
+        assert!(validate_username("staging").is_err()); // reserved
+        assert!(validate_username("www").is_err()); // reserved
         assert!(validate_username("x").is_err()); // too short
         assert!(validate_username("-dash").is_err()); // bad first char
         assert!(validate_username("Upper").is_err()); // uppercase
         assert!(validate_username("with space").is_err());
         assert!(validate_username(&"a".repeat(33)).is_err()); // too long
+    }
+
+    #[test]
+    fn subdomain_label_rules() {
+        assert_eq!(subdomain_label("erewhon"), Some("erewhon"));
+        assert_eq!(subdomain_label("a2"), Some("a2"));
+        assert_eq!(subdomain_label("star-gazer-9"), Some("star-gazer-9"));
+        for bad in [
+            "star_gazer",
+            "trailing-",
+            "-leading",
+            "staging",
+            "www",
+            "x",
+            "Upper",
+            "",
+            "dot.ted",
+        ] {
+            assert_eq!(subdomain_label(bad), None, "{bad:?}");
+        }
+        assert_eq!(subdomain_label(&"a".repeat(33)), None);
+        assert!(is_reserved_username("api"));
+        assert!(!is_reserved_username("erewhon"));
     }
 
     #[test]

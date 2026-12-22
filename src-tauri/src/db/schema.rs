@@ -317,6 +317,8 @@ diesel::table! {
         role -> Text,
         status -> Text,
         did -> Nullable<Text>,
+        subdomain_enabled -> Bool,
+        subdomain_label -> Nullable<Text>,
     }
 }
 

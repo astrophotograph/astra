@@ -38,6 +38,12 @@ pub struct User {
     /// AT Protocol DID (`did:plc:…` / `did:web:…`) records are published
     /// under; NULL until the user links one via `PUT /api/me/did`.
     pub did: Option<String>,
+    /// The user's opt-in to being served at `<label>.<base host>`
+    /// (`daemon::host`). Off by default.
+    pub subdomain_enabled: bool,
+    /// Operator-set hostname label that replaces the username; NULL means
+    /// "use the username". See `tenancy::set_subdomain_label`.
+    pub subdomain_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Queryable, Selectable, Serialize, Deserialize)]

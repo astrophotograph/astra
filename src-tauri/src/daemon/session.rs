@@ -203,7 +203,8 @@ pub async fn create_session(
     );
 
     let db = state.db.clone();
-    let me = match tokio::task::spawn_blocking(move || super::fetch_me(&db, &user)).await {
+    let host = state.host();
+    let me = match tokio::task::spawn_blocking(move || super::fetch_me(&db, &host, &user)).await {
         Ok(Ok(me)) => me,
         Ok(Err(e)) => {
             log::error!("session me lookup failed: {e}");

@@ -297,6 +297,77 @@ mod tests {
         ]
     }
 
+    /// A user subdomain is public only (`host.rs`): the circle gallery
+    /// its owner and members open on the apex is not there, even when the
+    /// very same credentials are sent to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn circle_gallery_is_never_served_on_a_user_host() {
+        let c = circle_fixture().await;
+        diesel::update(users::table.find("alice"))
+            .set(users::subdomain_enabled.eq(true))
+            .execute(&mut c.f.state.db.get().unwrap())
+            .unwrap();
+        let router = crate::daemon::router(crate::daemon::gallery::tests::state_with_public_url(
+            &c.f,
+            "https://astra.test/",
+        ));
+        let now = chrono::Utc::now().timestamp();
+        let send =
+            |host: Option<&'static str>, uri: &'static str, user: &str, bearer: Option<&str>| {
+                let mut req = Request::builder().uri(uri).header(
+                    header::COOKIE,
+                    format!(
+                        "{COOKIE_NAME}={}",
+                        mint_cookie_value(&c.f.state.session_key, user, now + 600)
+                    ),
+                );
+                if let Some(host) = host {
+                    req = req.header(header::HOST, host);
+                }
+                if let Some(token) = bearer {
+                    req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+                }
+                let router = router.clone();
+                async move {
+                    router
+                        .oneshot(req.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                        .status()
+                }
+            };
+
+        for (user, token) in [("alice", &c.alice), ("bob", &c.bob)] {
+            // On the apex the owner and the circle member get the gallery.
+            for uri in [
+                "/@aliceh/andromeda-nights",
+                "/@aliceh/andromeda-nights/bundle.json",
+            ] {
+                assert_eq!(
+                    send(None, uri, user, None).await,
+                    StatusCode::OK,
+                    "{user} {uri}"
+                );
+            }
+            // On alice's subdomain nobody does: cookie, bearer, or both.
+            for uri in ["/andromeda-nights", "/andromeda-nights/bundle.json"] {
+                for bearer in [None, Some(token.as_str())] {
+                    assert_eq!(
+                        send(Some("aliceh.astra.test"), uri, user, bearer).await,
+                        StatusCode::NOT_FOUND,
+                        "{user} {uri} bearer={}",
+                        bearer.is_some()
+                    );
+                }
+            }
+        }
+        // The subdomain itself is live: the profile page answers.
+        assert_eq!(
+            send(Some("aliceh.astra.test"), "/", "alice", None).await,
+            StatusCode::OK
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn circle_gallery_access_matrix() {
         let c = circle_fixture().await;
