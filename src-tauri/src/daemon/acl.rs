@@ -368,6 +368,42 @@ mod tests {
         );
     }
 
+    /// `/at/...` never sends a circle gallery to the owner's subdomain,
+    /// where it is not served: neither for the public stub nor for a
+    /// member following the private record.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_resolver_keeps_a_circle_gallery_on_the_apex() {
+        let c = circle_fixture().await;
+        diesel::update(users::table.find("alice"))
+            .set(users::subdomain_enabled.eq(true))
+            .execute(&mut c.f.state.db.get().unwrap())
+            .unwrap();
+        let router = crate::daemon::router(crate::daemon::gallery::tests::state_with_public_url(
+            &c.f,
+            "https://astra.test/",
+        ));
+
+        let (status, headers, _) =
+            get(&router, &format!("/at/{DID}/{STUB_NSID}/andromeda-nights")).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            "/@aliceh/andromeda-nights"
+        );
+
+        let private = format!("/at/{DID}/{COLLECTION_NSID}/andromeda-nights");
+        let now = chrono::Utc::now().timestamp();
+        let bob = mint_cookie_value(&c.f.state.session_key, "bob", now + 600);
+        let (status, headers, _) = get_cookie(&router, &private, &bob).await;
+        assert_eq!(status, StatusCode::FOUND);
+        assert_eq!(
+            headers.get(header::LOCATION).unwrap(),
+            "/@aliceh/andromeda-nights"
+        );
+        let (status, _, _) = get(&router, &private).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn circle_gallery_access_matrix() {
         let c = circle_fixture().await;

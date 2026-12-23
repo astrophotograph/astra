@@ -22,6 +22,10 @@
 //!   contains it; for a `sh.kenning.private.stub`, the gallery it stands
 //!   in for). `{did}` may also be a local username.
 //!
+//! The same handlers answer on a user's own host (`host.rs` rewrites
+//! `/slug` to `/@username/slug`). The links a page emits follow the host
+//! it was served on ([`UrlStyle`]): `/slug` there, `/@username/slug` here.
+//!
 //! # Access model
 //!
 //! These routes bypass `AuthedUser`, gated instead by publish-record
@@ -38,7 +42,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use diesel::prelude::*;
@@ -47,6 +51,7 @@ use hoardfs_core::Quality;
 use super::acl;
 use super::api::variant_response;
 use super::auth::MaybeViewer;
+use super::host::{self, UrlStyle, UserHost};
 use super::DaemonState;
 use crate::commands::publish::{
     access_for_published, list_listable_for_user_core, resolve_public_collection,
@@ -132,11 +137,14 @@ type ProfileCandidates = (
 pub async fn profile_page(
     State(state): State<Arc<DaemonState>>,
     Path(user): Path<String>,
+    user_host: Option<Extension<UserHost>>,
     viewer: MaybeViewer,
 ) -> Response {
     let Some(handle) = handle_from_path(&user).map(str::to_string) else {
         return not_found();
     };
+    let style = UrlStyle::from_ext(user_host.as_ref().map(|ext| &ext.0));
+    let hosts = state.host();
 
     let db = state.db.clone();
     let result =
@@ -209,15 +217,19 @@ pub async fn profile_page(
                 ),
                 None => String::new(),
             };
+            // `/at` lives on the apex only.
+            let at_origin = hosts.apex_prefix(&style);
             let items: String = galleries
                 .iter()
                 .map(|(g, uri)| {
                     format!(
-                        r#"<li><a href="/@{handle}/{slug}">{title}</a>{at}</li>"#,
-                        handle = html_escape(&handle),
-                        slug = html_escape(&g.slug),
+                        r#"<li><a href="{href}">{title}</a>{at}</li>"#,
+                        href = html_escape(&hosts.gallery_href(&style, &handle, &g.slug)),
                         title = html_escape(&g.title),
-                        at = uri.as_deref().map(at_uri_link).unwrap_or_default(),
+                        at = uri
+                            .as_deref()
+                            .map(|uri| at_uri_link(uri, &at_origin))
+                            .unwrap_or_default(),
                     )
                 })
                 .collect();
@@ -266,11 +278,13 @@ pub async fn profile_page(
 pub async fn gallery_page(
     State(state): State<Arc<DaemonState>>,
     Path((user, slug)): Path<(String, String)>,
+    user_host: Option<Extension<UserHost>>,
     viewer: MaybeViewer,
 ) -> Response {
     let Some(handle) = handle_from_path(&user).map(str::to_string) else {
         return not_found();
     };
+    let style = UrlStyle::from_ext(user_host.as_ref().map(|ext| &ext.0));
 
     // Resolve + ACL first; a denied viewer must not even tick the counter.
     let (record, collection, access) = match resolve_allowed(&state, handle, slug, &viewer).await {
@@ -309,10 +323,11 @@ pub async fn gallery_page(
             };
             // The viewer fetches manifest.json and image paths relatively;
             // anchor them regardless of a trailing slash in the request URL.
+            // On the user's own host that is `/slug/`: a reserved slug never
+            // gets here host-style, the rewrite does not route it.
             let mut head = format!(
-                "<head><base href=\"/@{}/{}/\">",
-                html_escape(&user[1..]),
-                html_escape(&record.slug)
+                "<head><base href=\"{}/\">",
+                html_escape(&host::gallery_path(&style, &user[1..], &record.slug))
             );
             // Signed: the identity-rooted URI is the canonical one — the
             // pretty URL is a resolver for it and may move hosts.
@@ -369,11 +384,14 @@ fn at_resolver_path(uri: &str) -> Option<String> {
 }
 
 /// `<code><a href="/at/...">at://...</a></code>`, the secondary link on
-/// the profile page's gallery list.
-fn at_uri_link(uri: &str) -> String {
+/// the profile page's gallery list. `origin` goes in front of the resolver
+/// path: empty on the apex, the apex origin on a user host (which does not
+/// serve `/at`).
+fn at_uri_link(uri: &str, origin: &str) -> String {
     match at_resolver_path(uri) {
         Some(path) => format!(
-            r#"<code class="at-uri"><a href="{path}">{uri}</a></code>"#,
+            r#"<code class="at-uri"><a href="{origin}{path}">{uri}</a></code>"#,
+            origin = html_escape(origin),
             path = html_escape(&path),
             uri = html_escape(uri),
         ),
@@ -384,7 +402,12 @@ fn at_uri_link(uri: &str) -> String {
     }
 }
 
-/// `GET /at/{did}/{collection}/{rkey}` → 302 to `/@{username}/{slug}`.
+/// `GET /at/{did}/{collection}/{rkey}` → 302 to the gallery's advertised
+/// URL: `https://{label}.{base}/{slug}` when the owner has switched their
+/// subdomain on and the gallery can be served there, else
+/// `/@{username}/{slug}`. A user host is public only, so a `circle:`
+/// gallery (and a stub standing in for one) always goes to the path URL,
+/// where a signed-in member can see it.
 ///
 /// `{did}` is the DID the record was published under (exact URI lookup)
 /// or, as a convenience, a local username (owner + NSID + rkey lookup).
@@ -410,6 +433,7 @@ pub async fn at_resolve(
     }
 
     let db = state.db.clone();
+    let hosts = state.host();
     let result =
         tokio::task::spawn_blocking(move || -> Result<Option<(String, Access)>, String> {
             let mut conn = db.get().map_err(|e| e.to_string())?;
@@ -430,10 +454,9 @@ pub async fn at_resolve(
             // Records exist only while their collection is published, and the
             // row names the publish; still, resolve through the publish table so
             // the redirect target is exactly what `/@user/slug` will accept.
-            let slug: Option<String> = published_collections::table
+            let published: Option<PublishedCollection> = published_collections::table
                 .filter(published_collections::collection_id.eq(&record.collection_id))
                 .filter(published_collections::user_id.eq(&record.user_id))
-                .select(published_collections::slug)
                 .first(&mut conn)
                 .optional()
                 .map_err(|e| e.to_string())?;
@@ -444,10 +467,22 @@ pub async fn at_resolve(
                 .optional()
                 .map_err(|e| e.to_string())?
                 .flatten();
-            Ok(match (username, slug) {
-                (Some(username), Some(slug)) => Some((format!("/@{username}/{slug}"), access)),
-                _ => None,
-            })
+            let (Some(username), Some(published)) = (username, published) else {
+                return Ok(None);
+            };
+            // The owner's own host, when they have one switched on. Judged
+            // by the gallery's access, not the record's: a stub is public
+            // but the gallery behind it is not, and nothing gated is served
+            // on a user host.
+            let on_user_host = if access_for_published(&mut conn, &published)?.is_public() {
+                host::advertised_subdomain(&mut conn, &record.user_id)?
+                    .and_then(|label| hosts.subdomain_gallery_url(&label, &published.slug))
+            } else {
+                None
+            };
+            let location = on_user_host
+                .unwrap_or_else(|| host::gallery_path(&UrlStyle::Path, &username, &published.slug));
+            Ok(Some((location, access)))
         })
         .await;
 
@@ -1240,5 +1275,261 @@ pub(crate) mod tests {
             let (status, _, _) = get(&router, &path).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         }
+    }
+
+    // ---- Host-style URLs on a user's own host (`host.rs`) ----
+
+    const ALICE_HOST: &str = "aliceh.astra.test";
+
+    /// The fixture and a router whose state has a public URL
+    /// (`https://astra.test/`), with alice's subdomain switched on.
+    async fn hosted(custom_label: Option<&str>) -> (Fixture, axum::Router) {
+        let f = fixture().await;
+        set_subdomain(&f, true, custom_label);
+        let router = crate::daemon::router(state_with_public_url(&f, "https://astra.test/"));
+        (f, router)
+    }
+
+    fn set_subdomain(f: &Fixture, enabled: bool, custom_label: Option<&str>) {
+        diesel::update(users::table.find("alice"))
+            .set((
+                users::subdomain_enabled.eq(enabled),
+                users::subdomain_label.eq(custom_label),
+            ))
+            .execute(&mut f.state.db.get().unwrap())
+            .unwrap();
+    }
+
+    async fn get_on_host(
+        router: &axum::Router,
+        host: &str,
+        uri: &str,
+    ) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, host)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = to_bytes(resp.into_body(), 16 << 20).await.unwrap().to_vec();
+        (status, headers, body)
+    }
+
+    async fn html_on_host(router: &axum::Router, host: &str, uri: &str) -> String {
+        let (status, _, body) = get_on_host(router, host, uri).await;
+        assert_eq!(status, StatusCode::OK, "{host}{uri}");
+        String::from_utf8(body).unwrap()
+    }
+
+    /// Publish a collection named `name` (public) and return its slug.
+    fn publish_named(f: &Fixture, name: &str) -> String {
+        let collection = create_collection_core(
+            &f.state.db,
+            "alice",
+            CreateCollectionInput {
+                name: name.to_string(),
+                description: None,
+                visibility: None,
+                template: None,
+                tags: None,
+            },
+        )
+        .unwrap();
+        publish_collection_core(
+            &f.state.db,
+            "alice",
+            &collection.id,
+            PublishVisibility::Public,
+            None,
+        )
+        .unwrap();
+        published_collections::table
+            .filter(published_collections::collection_id.eq(&collection.id))
+            .select(published_collections::slug)
+            .first(&mut f.state.db.get().unwrap())
+            .unwrap()
+    }
+
+    async fn location(router: &axum::Router, uri: &str) -> String {
+        let (status, headers, _) = get(router, uri).await;
+        assert_eq!(status, StatusCode::FOUND, "{uri}");
+        headers
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// On a user's own host the pages spell their links `/slug`; the same
+    /// pages on the apex are unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_host_pages_link_host_style() {
+        let (f, router) = hosted(None).await;
+        link_did(&f);
+        let signed = sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let at_path = format!("/at/{DID}/{COLLECTION_NSID}/andromeda-nights");
+
+        // Gallery page: the viewer's relative fetches resolve under /slug/,
+        // with or without a trailing slash in the request.
+        for uri in ["/andromeda-nights", "/andromeda-nights/"] {
+            let page = html_on_host(&router, ALICE_HOST, uri).await;
+            assert!(
+                page.contains(r#"<head><base href="/andromeda-nights/">"#),
+                "{uri}"
+            );
+            assert_eq!(page.matches("<base ").count(), 1, "{uri}");
+            assert!(!page.contains(r#"href="/@aliceh"#), "{uri}");
+        }
+        // The head's identity tags do not depend on the host.
+        let on_host = html_on_host(&router, ALICE_HOST, "/andromeda-nights").await;
+        let on_apex = html(&router, "/@aliceh/andromeda-nights").await;
+        assert!(on_apex.contains(r#"<head><base href="/@aliceh/andromeda-nights/">"#));
+        let identity = canonical_head_tags(&signed.uri, &signed.cid);
+        assert!(!identity.is_empty());
+        assert!(on_host.contains(&identity));
+        assert!(on_apex.contains(&identity));
+        // Apart from the base tag the two pages are the same document.
+        assert_eq!(
+            on_host.replacen(r#"<base href="/andromeda-nights/">"#, "", 1),
+            on_apex.replacen(r#"<base href="/@aliceh/andromeda-nights/">"#, "", 1)
+        );
+
+        // Profile page: gallery links are /slug; the at:// link goes to
+        // the apex, the only host that serves /at.
+        let page = html_on_host(&router, ALICE_HOST, "/").await;
+        assert!(page.contains(r#"<a href="/andromeda-nights">Andromeda Nights</a>"#));
+        assert!(page.contains(&format!(
+            r#"<code class="at-uri"><a href="https://astra.test{at_path}">{}</a></code>"#,
+            signed.uri
+        )));
+        assert!(!page.contains(r#"href="/@aliceh"#));
+        assert!(!page.contains(r#"href="/at/"#));
+        assert!(!page.contains("drafts"), "unlisted stays unlisted");
+
+        // The same profile on the apex: path-style, site-relative /at.
+        let page = html(&router, "/@aliceh").await;
+        assert!(page.contains(r#"<a href="/@aliceh/andromeda-nights">Andromeda Nights</a>"#));
+        assert!(page.contains(&format!(r#"<a href="{at_path}">"#)));
+        assert!(!page.contains("https://astra.test"));
+    }
+
+    /// With a custom label the host is not the username: links are still
+    /// built from the username, never from the label.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_host_links_with_a_custom_label() {
+        let (_f, router) = hosted(Some("deepsky")).await;
+        let host = "deepsky.astra.test";
+
+        let page = html_on_host(&router, host, "/andromeda-nights").await;
+        assert!(page.contains(r#"<head><base href="/andromeda-nights/">"#));
+        let page = html_on_host(&router, host, "/").await;
+        assert!(page.contains(r#"<a href="/andromeda-nights">Andromeda Nights</a>"#));
+        assert!(!page.contains("deepsky"));
+        assert!(!page.contains(r#"href="/@"#));
+    }
+
+    /// A gallery whose slug is a path a user host keeps for itself cannot
+    /// be reached as `/slug` there, so it is linked at its apex URL.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reserved_slug_is_linked_on_the_apex() {
+        let (f, router) = hosted(None).await;
+        assert_eq!(publish_named(&f, "Blob"), "blob");
+        assert_eq!(publish_named(&f, "Blobs"), "blobs");
+
+        let page = html_on_host(&router, ALICE_HOST, "/").await;
+        assert!(page.contains(r#"<a href="https://astra.test/@aliceh/blob">Blob</a>"#));
+        assert!(page.contains(r#"<a href="/blobs">Blobs</a>"#));
+        assert!(!page.contains(r#"href="/@aliceh"#));
+        // That link works; the host-style one would not be the gallery.
+        let (status, _, _) = get(&router, "/@aliceh/blob").await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, _) = get_on_host(&router, ALICE_HOST, "/blob").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // On the apex it is an ordinary relative link.
+        let page = html(&router, "/@aliceh").await;
+        assert!(page.contains(r#"<a href="/@aliceh/blob">Blob</a>"#));
+    }
+
+    /// `/at/...` sends a public gallery to its owner's host once they have
+    /// switched it on, and to the path URL otherwise.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_resolver_prefers_the_owners_subdomain() {
+        let (f, router) = hosted(None).await;
+        link_did(&f);
+        sign_publish(&f, &f.public_collection.id).await.unwrap();
+        let rkey = image_rkey(&f);
+        let uris = [
+            format!("/at/{DID}/{COLLECTION_NSID}/andromeda-nights"),
+            format!("/at/{DID}/{IMAGE_NSID}/{rkey}"),
+            format!("/at/aliceh/{COLLECTION_NSID}/andromeda-nights"),
+        ];
+
+        // Enabled, served on the username.
+        for uri in &uris {
+            assert_eq!(
+                location(&router, uri).await,
+                "https://aliceh.astra.test/andromeda-nights",
+                "{uri}"
+            );
+        }
+        // The target is the gallery.
+        let (status, _, _) = get_on_host(&router, ALICE_HOST, "/andromeda-nights").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Enabled, served on a custom label: the label names the host.
+        set_subdomain(&f, true, Some("deepsky"));
+        for uri in &uris {
+            assert_eq!(
+                location(&router, uri).await,
+                "https://deepsky.astra.test/andromeda-nights",
+                "{uri}"
+            );
+        }
+
+        // Switched off (the label is kept, and ignored): the path URL.
+        set_subdomain(&f, false, Some("deepsky"));
+        for uri in &uris {
+            assert_eq!(
+                location(&router, uri).await,
+                "/@aliceh/andromeda-nights",
+                "{uri}"
+            );
+        }
+
+        // Enabled, but this service has no base host to hang it off.
+        set_subdomain(&f, true, None);
+        let inert = crate::daemon::router(f.state.clone());
+        for uri in &uris {
+            assert_eq!(
+                location(&inert, uri).await,
+                "/@aliceh/andromeda-nights",
+                "{uri}"
+            );
+        }
+    }
+
+    /// A reserved slug has no host-style URL to redirect to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_resolver_keeps_a_reserved_slug_on_the_apex() {
+        let (f, router) = hosted(None).await;
+        link_did(&f);
+        assert_eq!(publish_named(&f, "Blob"), "blob");
+        let collection_id: String = published_collections::table
+            .filter(published_collections::slug.eq("blob"))
+            .select(published_collections::collection_id)
+            .first(&mut f.state.db.get().unwrap())
+            .unwrap();
+        let signed = sign_publish(&f, &collection_id).await.unwrap();
+        let path = at_resolver_path(&signed.uri).unwrap();
+        assert_eq!(location(&router, &path).await, "/@aliceh/blob");
     }
 }

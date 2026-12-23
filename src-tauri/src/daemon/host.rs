@@ -281,6 +281,93 @@ pub fn advertised_subdomain(
 }
 
 // ---------------------------------------------------------------------------
+// Link spelling: path-style on the apex, host-style on a user host
+// ---------------------------------------------------------------------------
+
+/// How a page spells links into one user's galleries. The same handlers
+/// serve `/@user/slug` on the apex and `/slug` on that user's host; the
+/// links they emit have to match the host the page was served on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlStyle {
+    /// `/@user/slug`: the apex.
+    Path,
+    /// `/slug`: the user's own host.
+    Host,
+}
+
+impl UrlStyle {
+    /// Host-style exactly when [`rewrite`] marked the request as made to a
+    /// user host.
+    pub fn from_ext(ext: Option<&UserHost>) -> Self {
+        match ext {
+            Some(_) => Self::Host,
+            None => Self::Path,
+        }
+    }
+}
+
+/// Site-relative URL of a user's profile: `/@user` or `/`.
+pub fn profile_path(style: &UrlStyle, username: &str) -> String {
+    match style {
+        UrlStyle::Path => format!("/@{username}"),
+        UrlStyle::Host => "/".to_string(),
+    }
+}
+
+/// Site-relative URL of a gallery, no trailing slash: `/@user/slug` or
+/// `/slug`. Host-style is only right for a slug that
+/// [`slug_is_host_addressable`]; [`HostConfig::gallery_href`] checks.
+pub fn gallery_path(style: &UrlStyle, username: &str, slug: &str) -> String {
+    match style {
+        UrlStyle::Path => format!("/@{username}/{slug}"),
+        UrlStyle::Host => format!("/{slug}"),
+    }
+}
+
+/// Whether `/slug` on a user host reaches the gallery `slug`. False for
+/// the first segments a user host keeps for itself (see
+/// [`USER_HOST_RESERVED_SEGMENTS`]) and for anything [`rewrite`] would read
+/// as a path-style URL.
+pub fn slug_is_host_addressable(slug: &str) -> bool {
+    !slug.is_empty() && !slug.starts_with('@') && !USER_HOST_RESERVED_SEGMENTS.contains(&slug)
+}
+
+impl HostConfig {
+    /// The `href` for a gallery on a page served in `style`: site-relative,
+    /// except that a gallery a user host cannot address is linked at its
+    /// path URL on the apex.
+    pub fn gallery_href(&self, style: &UrlStyle, username: &str, slug: &str) -> String {
+        if *style == UrlStyle::Host && !slug_is_host_addressable(slug) {
+            return format!(
+                "{}{}",
+                self.apex_origin().unwrap_or_default(),
+                gallery_path(&UrlStyle::Path, username, slug)
+            );
+        }
+        gallery_path(style, username, slug)
+    }
+
+    /// Prefix for a link to an apex-only route (`/at`, `/app`): empty on
+    /// the apex, the apex origin on a user host.
+    pub fn apex_prefix(&self, style: &UrlStyle) -> String {
+        match style {
+            UrlStyle::Path => String::new(),
+            UrlStyle::Host => self.apex_origin().unwrap_or_default(),
+        }
+    }
+
+    /// `https://<label>.<base>/<slug>`: a gallery's URL on its owner's
+    /// host. `None` when the slug cannot be addressed there or there is no
+    /// base host.
+    pub fn subdomain_gallery_url(&self, label: &str, slug: &str) -> Option<String> {
+        if !slug_is_host_addressable(slug) {
+            return None;
+        }
+        Some(format!("{}/{slug}", self.user_origin(label)?))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Operator command: custom label (`astra_daemon --set-subdomain`)
 // ---------------------------------------------------------------------------
 
@@ -805,6 +892,83 @@ mod tests {
         // there are GET-only and answer 405.
         assert_eq!(post("/andromeda"), rewrite("/@aliceh/andromeda"));
         assert_eq!(get("no-slash"), NotFound);
+    }
+
+    #[test]
+    fn link_helpers_follow_the_style() {
+        let user_host = UserHost {
+            label: "deepsky".to_string(),
+            username: "aliceh".to_string(),
+        };
+        assert_eq!(UrlStyle::from_ext(None), UrlStyle::Path);
+        assert_eq!(UrlStyle::from_ext(Some(&user_host)), UrlStyle::Host);
+
+        assert_eq!(profile_path(&UrlStyle::Path, "aliceh"), "/@aliceh");
+        assert_eq!(profile_path(&UrlStyle::Host, "aliceh"), "/");
+        assert_eq!(
+            gallery_path(&UrlStyle::Path, "aliceh", "andromeda"),
+            "/@aliceh/andromeda"
+        );
+        assert_eq!(
+            gallery_path(&UrlStyle::Host, "aliceh", "andromeda"),
+            "/andromeda"
+        );
+
+        let c = cfg();
+        assert_eq!(
+            c.gallery_href(&UrlStyle::Path, "aliceh", "andromeda"),
+            "/@aliceh/andromeda"
+        );
+        assert_eq!(
+            c.gallery_href(&UrlStyle::Host, "aliceh", "andromeda"),
+            "/andromeda"
+        );
+        // A reserved slug: relative on the apex, absolute apex URL on a
+        // user host.
+        assert_eq!(
+            c.gallery_href(&UrlStyle::Path, "aliceh", "blob"),
+            "/@aliceh/blob"
+        );
+        assert_eq!(
+            c.gallery_href(&UrlStyle::Host, "aliceh", "blob"),
+            "https://astra.gallery/@aliceh/blob"
+        );
+
+        assert_eq!(c.apex_prefix(&UrlStyle::Path), "");
+        assert_eq!(c.apex_prefix(&UrlStyle::Host), "https://astra.gallery");
+
+        assert_eq!(
+            c.subdomain_gallery_url("deepsky", "andromeda").as_deref(),
+            Some("https://deepsky.astra.gallery/andromeda")
+        );
+        assert_eq!(c.subdomain_gallery_url("deepsky", "blob"), None);
+        assert_eq!(
+            HostConfig::new(None).subdomain_gallery_url("deepsky", "andromeda"),
+            None
+        );
+    }
+
+    /// `slug_is_host_addressable` and the routing table agree: a slug is
+    /// addressable exactly when `/slug` is rewritten to the gallery.
+    #[test]
+    fn addressable_slugs_are_the_ones_the_host_rewrites() {
+        let routed = |slug: &str| {
+            user_host_action(&Method::GET, &format!("/{slug}"), "aliceh")
+                == UserHostAction::Rewrite(format!("/@aliceh/{slug}"))
+        };
+        for slug in USER_HOST_RESERVED_SEGMENTS {
+            assert!(!slug_is_host_addressable(slug), "{slug}");
+            assert!(!routed(slug), "{slug}");
+        }
+        for slug in ["@bob", "@aliceh"] {
+            assert!(!slug_is_host_addressable(slug), "{slug}");
+            assert!(!routed(slug), "{slug}");
+        }
+        assert!(!slug_is_host_addressable(""));
+        for slug in ["andromeda", "apis", "blobs", "at-night", "a", "m31"] {
+            assert!(slug_is_host_addressable(slug), "{slug}");
+            assert!(routed(slug), "{slug}");
+        }
     }
 
     #[test]
