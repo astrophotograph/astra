@@ -1722,7 +1722,9 @@ footer .footer-license a { color: var(--teal); }
       .then(function (items) {
         if (!Array.isArray(items) || items.length === 0) return;
         grid.innerHTML = items.slice(0, 6).map(function (e, i) {
-          var href = '/@' + encodeURIComponent(e.username) + '/' + encodeURIComponent(e.slug);
+          // `url` is the owner's own host when they have one, else the path.
+          var href = e.url ||
+            ('/@' + encodeURIComponent(e.username) + '/' + encodeURIComponent(e.slug));
           var date = '';
           try {
             date = new Date(e.publishedAt).toLocaleDateString('en-US', {

@@ -22,6 +22,7 @@ use diesel::prelude::*;
 use serde::Serialize;
 
 use super::collections::fetch_owned_collection;
+use crate::daemon::host::{self, HostConfig, UrlStyle};
 use crate::db::models::{Collection, Image, PublishedCollection};
 use crate::db::repository;
 use crate::db::schema::{collection_images, collections, images, published_collections, users};
@@ -331,16 +332,24 @@ pub struct RecentGallery {
     pub image_count: i64,
     /// Public path to the cover thumbnail, or None for an empty collection.
     pub thumb_url: Option<String>,
+    /// Where to link the gallery: the absolute URL on the owner's own host
+    /// (`https://<label>.<base>/<slug>`) when they have switched their
+    /// subdomain on, otherwise the site-relative `/@<username>/<slug>`.
+    pub url: String,
 }
 
 /// The most recently published PUBLIC galleries across all users, newest
 /// first. Unlisted galleries never appear (their URL is the only capability),
 /// and a gallery whose owner has no username is skipped — its `@handle` link
 /// would 404. `limit` caps the strip.
+///
+/// `hosts` decides each entry's `url`: with an inert config (no public
+/// URL) every gallery is linked by its path.
 pub fn list_recent_public_core(
     db: &DbPool,
     limit: i64,
     offset: i64,
+    hosts: &HostConfig,
 ) -> Result<Vec<RecentGallery>, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
 
@@ -373,7 +382,14 @@ pub fn list_recent_public_core(
             .as_ref()
             .map(|id| format!("/@{}/{}/thumbs/{}.jpg", username, record.slug, id));
 
+        // Everything listed here is public, so the owner's host can serve
+        // it; a slug that host keeps for itself stays on the path URL.
+        let url = host::advertised_subdomain(&mut conn, &record.user_id)?
+            .and_then(|label| hosts.subdomain_gallery_url(&label, &record.slug))
+            .unwrap_or_else(|| host::gallery_path(&UrlStyle::Path, &username, &record.slug));
+
         out.push(RecentGallery {
+            url,
             username,
             slug: record.slug,
             title: record.title,
@@ -736,7 +752,8 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let recent = list_recent_public_core(&db, 10, 0).unwrap();
+        let inert = HostConfig::default();
+        let recent = list_recent_public_core(&db, 10, 0, &inert).unwrap();
         // Both public galleries, unlisted excluded, newest (bob) first.
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].username, "bobh");
@@ -753,10 +770,77 @@ mod tests {
         );
 
         // The limit caps the strip; offset pages past newer entries.
-        assert_eq!(list_recent_public_core(&db, 1, 0).unwrap().len(), 1);
-        let page2 = list_recent_public_core(&db, 10, 1).unwrap();
+        assert_eq!(list_recent_public_core(&db, 1, 0, &inert).unwrap().len(), 1);
+        let page2 = list_recent_public_core(&db, 10, 1, &inert).unwrap();
         assert_eq!(page2.len(), 1);
         assert_eq!(page2[0].username, "aliceh");
+
+        // Links: by path for everyone until an owner switches their
+        // subdomain on, then that owner's galleries are linked on their
+        // host. Thumbnails stay where they were.
+        let urls = |hosts: &HostConfig| -> Vec<String> {
+            list_recent_public_core(&db, 10, 0, hosts)
+                .unwrap()
+                .into_iter()
+                .map(|g| g.url)
+                .collect()
+        };
+        let set_subdomain = |user: &str, enabled: bool, label: Option<&str>| {
+            diesel::update(users::table.find(user))
+                .set((
+                    users::subdomain_enabled.eq(enabled),
+                    users::subdomain_label.eq(label),
+                ))
+                .execute(&mut db.get().unwrap())
+                .unwrap();
+        };
+        let hosts = HostConfig::new(Some("https://astra.test/"));
+        assert_eq!(urls(&inert), ["/@bobh/orion", "/@aliceh/andromeda"]);
+        assert_eq!(urls(&hosts), ["/@bobh/orion", "/@aliceh/andromeda"]);
+
+        set_subdomain("alice", true, None);
+        assert_eq!(
+            urls(&hosts),
+            ["/@bobh/orion", "https://aliceh.astra.test/andromeda"]
+        );
+        // No base host to hang a subdomain off: paths, whatever the opt-in.
+        assert_eq!(urls(&inert), ["/@bobh/orion", "/@aliceh/andromeda"]);
+
+        // A custom label names the host; the path form keeps the username.
+        set_subdomain("alice", true, Some("deepsky"));
+        assert_eq!(
+            urls(&hosts),
+            ["/@bobh/orion", "https://deepsky.astra.test/andromeda"]
+        );
+        set_subdomain("alice", false, Some("deepsky"));
+        assert_eq!(urls(&hosts), ["/@bobh/orion", "/@aliceh/andromeda"]);
+
+        // A slug the user host keeps for itself is linked by its path even
+        // when the owner is enabled.
+        set_subdomain("bob", true, None);
+        diesel::update(published_collections::table.find(&b.id))
+            .set(published_collections::slug.eq("blob"))
+            .execute(&mut db.get().unwrap())
+            .unwrap();
+        assert_eq!(urls(&hosts), ["/@bobh/blob", "/@aliceh/andromeda"]);
+        diesel::update(published_collections::table.find(&b.id))
+            .set(published_collections::slug.eq("orion"))
+            .execute(&mut db.get().unwrap())
+            .unwrap();
+        assert_eq!(
+            urls(&hosts),
+            ["https://bobh.astra.test/orion", "/@aliceh/andromeda"]
+        );
+
+        let recent = list_recent_public_core(&db, 10, 0, &hosts).unwrap();
+        assert!(
+            recent.iter().all(|g| g.slug != "drafts"),
+            "unlisted stays out"
+        );
+        assert_eq!(
+            recent[1].thumb_url.as_deref(),
+            Some(format!("/@aliceh/andromeda/thumbs/{}.jpg", img.id).as_str())
+        );
     }
 
     #[test]

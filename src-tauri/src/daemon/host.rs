@@ -971,6 +971,27 @@ mod tests {
         }
     }
 
+    /// The web app keeps its own copy of the reserved segments
+    /// (`src/lib/gallery-url.ts`) to build share links; it must list every
+    /// one of ours.
+    #[test]
+    fn web_app_knows_every_reserved_segment() {
+        let ts = include_str!("../../../src/lib/gallery-url.ts");
+        let list = ts
+            .split("const USER_HOST_RESERVED_SEGMENTS = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("the list literal");
+        for segment in USER_HOST_RESERVED_SEGMENTS {
+            assert!(list.contains(&format!("\"{segment}\"")), "{segment}");
+        }
+        assert_eq!(
+            list.matches('"').count(),
+            2 * USER_HOST_RESERVED_SEGMENTS.len(),
+            "no extra entries"
+        );
+    }
+
     #[test]
     fn rewritten_uri_keeps_the_query() {
         let uri: Uri = "/andromeda?x=1&y=2".parse().unwrap();
@@ -1429,6 +1450,41 @@ mod router_tests {
         // Case and port in the Host header do not matter.
         assert_eq!(
             get(&router, Some("AliceH.Astra.Test:443"), "/andromeda-nights")
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+
+    /// The public directory links an opted-in owner's galleries on their
+    /// host, and everyone else's by path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recent_galleries_advertise_the_owners_host() {
+        let (f, router) = hosted().await;
+        let urls = |sent: Sent| -> Vec<String> {
+            sent.json()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["url"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        let before = get(&router, None, "/api/galleries/recent").await;
+        assert_eq!(before.status, StatusCode::OK);
+        assert_eq!(urls(before), ["/@aliceh/andromeda-nights"]);
+
+        set_subdomain(&f, true, Some("deepsky"));
+        let after = get(&router, None, "/api/galleries/recent").await;
+        assert_eq!(after.json()[0]["username"], "aliceh");
+        assert!(after.json()[0]["thumbUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("/@aliceh/andromeda-nights/thumbs/"));
+        assert_eq!(urls(after), ["https://deepsky.astra.test/andromeda-nights"]);
+        // And that URL is the gallery.
+        assert_eq!(
+            get(&router, Some("deepsky.astra.test"), "/andromeda-nights")
                 .await
                 .status,
             StatusCode::OK

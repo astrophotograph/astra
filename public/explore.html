@@ -373,7 +373,9 @@ footer .footer-license a { color: var(--teal); }
   }
 
   function card(e) {
-    var href = '/@' + encodeURIComponent(e.username) + '/' + encodeURIComponent(e.slug);
+    // `url` is the owner's own host when they have one, else the path.
+    var href = e.url ||
+      ('/@' + encodeURIComponent(e.username) + '/' + encodeURIComponent(e.slug));
     var date = '';
     try {
       date = new Date(e.publishedAt).toLocaleDateString('en-US', {

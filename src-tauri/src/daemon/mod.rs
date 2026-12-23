@@ -509,8 +509,9 @@ async fn recent_galleries(
     let limit = params.limit.unwrap_or(12).clamp(1, 48);
     let offset = params.offset.unwrap_or(0).max(0);
     let db = state.db.clone();
+    let hosts = state.host();
     let result = tokio::task::spawn_blocking(move || {
-        crate::commands::publish::list_recent_public_core(&db, limit, offset)
+        crate::commands::publish::list_recent_public_core(&db, limit, offset, &hosts)
     })
     .await;
     match result {

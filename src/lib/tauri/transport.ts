@@ -28,6 +28,7 @@ import {
 } from "@tauri-apps/api/event";
 import type { Collection, Image, ObservationSchedule, TargetWithCount } from "./commands";
 import { queryObjectsInFovClient } from "../solve-annotations";
+import { galleryPublicUrl, type GalleryOwner } from "../gallery-url";
 
 export function isTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -157,14 +158,13 @@ interface PublishedRecord {
   visibility: string;
 }
 
-interface Me {
-  userId: string;
-  username: string | null;
-}
+type Me = GalleryOwner;
 
-async function publicUrlFor(slug: string): Promise<string> {
+/** The link to hand out for a published gallery: on the user's own host
+ *  once they have switched it on, else the `/@user/slug` path here. */
+async function publicUrlFor(record: PublishedRecord): Promise<string> {
   const me = await json<Me>("GET", "/api/me");
-  return `${window.location.origin}/@${me.username ?? me.userId}/${slug}`;
+  return galleryPublicUrl(me, record.slug, record.visibility, window.location);
 }
 
 /**
@@ -179,7 +179,7 @@ async function publishResult(collectionId: string): Promise<unknown> {
   );
   return {
     shareId: record.slug,
-    publicUrl: await publicUrlFor(record.slug),
+    publicUrl: await publicUrlFor(record),
     imagesUploaded: 0,
     thumbsUploaded: 0,
   };
@@ -492,7 +492,7 @@ const WEB_ROUTES = {
     return {
       shareId: record.slug,
       publishedAt: record.published_at,
-      publicUrl: await publicUrlFor(record.slug),
+      publicUrl: await publicUrlFor(record),
       lastSyncedAt: record.updated_at,
       uploadedImageIds: [],
     };
