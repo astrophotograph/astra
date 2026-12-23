@@ -1,16 +1,18 @@
+import type { OwnerInfo } from "../utils";
+
 interface Props {
-  username: string | null;
+  owner: OwnerInfo | null;
 }
 
-export function TopBar({ username }: Props) {
+export function TopBar({ owner }: Props) {
   return (
     <div class="topbar">
       <a href="https://astra.gallery" class="wordmark">
         astra.gallery
       </a>
-      {username && (
-        <a href={`/@${username}/`} class="user-link">
-          @{username}
+      {owner && (
+        <a href={owner.profileUrl} class="user-link">
+          @{owner.username}
         </a>
       )}
     </div>

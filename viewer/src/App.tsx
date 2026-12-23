@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo } from "preact/hooks";
 import type { ShareManifest, SortMode } from "./types";
-import { parseUsername } from "./utils";
+import { ownerInfo } from "./utils";
 import { fetchGallery } from "./adapter";
 import { TopBar } from "./components/TopBar";
 import { Header } from "./components/Header";
@@ -23,7 +23,7 @@ export function App() {
   const [favOnly, setFavOnly] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState(-1);
 
-  const username = useMemo(() => parseUsername(), []);
+  const owner = useMemo(() => ownerInfo(), []);
 
   // Initial load
   useEffect(() => {
@@ -126,7 +126,7 @@ export function App() {
   if (loading) {
     return (
       <>
-        <TopBar username={username} />
+        <TopBar owner={owner} />
         <header class="header">
           <h1>Loading...</h1>
         </header>
@@ -138,7 +138,7 @@ export function App() {
   if (!manifest) {
     return (
       <>
-        <TopBar username={username} />
+        <TopBar owner={owner} />
         <header class="header">
           <h1>Gallery Not Found</h1>
         </header>
@@ -148,7 +148,7 @@ export function App() {
 
   return (
     <>
-      <TopBar username={username} />
+      <TopBar owner={owner} />
       <Header manifest={manifest} />
       <Toolbar
         searchQuery={searchQuery}
@@ -164,7 +164,7 @@ export function App() {
         onImageClick={openLightbox}
         hasFilters={!!searchQuery || favOnly}
       />
-      <Footer username={username} />
+      <Footer owner={owner} />
       {lightboxIndex >= 0 && (
         <Lightbox
           images={filteredImages}

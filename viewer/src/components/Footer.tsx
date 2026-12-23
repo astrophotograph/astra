@@ -1,15 +1,17 @@
+import type { OwnerInfo } from "../utils";
+
 interface Props {
-  username: string | null;
+  owner: OwnerInfo | null;
 }
 
-export function Footer({ username }: Props) {
+export function Footer({ owner }: Props) {
   return (
     <footer>
       Shared via <a href="https://astra.gallery">Astra</a>
-      {username && (
+      {owner && (
         <>
           <span class="sep">&middot;</span>
-          <a href={`/@${username}/`}>@{username}</a>
+          <a href={owner.profileUrl}>@{owner.username}</a>
         </>
       )}
     </footer>

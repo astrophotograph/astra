@@ -52,6 +52,7 @@ use super::acl;
 use super::api::variant_response;
 use super::auth::MaybeViewer;
 use super::host::{self, UrlStyle, UserHost};
+use super::social_widgets::{self, WidgetHost};
 use super::DaemonState;
 use crate::commands::publish::{
     access_for_published, list_listable_for_user_core, resolve_public_collection,
@@ -244,7 +245,7 @@ pub async fn profile_page(
                  .at-uri{{display:block;margin-top:.15rem}}</style></head>\
                  <body><h1>@{h}</h1>{identity}{widget}{list}</body></html>",
                 h = html_escape(&handle),
-                widget = super::social_widgets::embed(&owner_id, &handle),
+                widget = follow_widget(&hosts, &style, false, &owner_id, &handle),
                 list = if items.is_empty() {
                     "<p>No public galleries yet.</p>".to_string()
                 } else {
@@ -325,10 +326,14 @@ pub async fn gallery_page(
             // anchor them regardless of a trailing slash in the request URL.
             // On the user's own host that is `/slug/`: a reserved slug never
             // gets here host-style, the rewrite does not route it.
+            let owner = &user[1..];
             let mut head = format!(
                 "<head><base href=\"{}/\">",
-                html_escape(&host::gallery_path(&style, &user[1..], &record.slug))
+                html_escape(&host::gallery_path(&style, owner, &record.slug))
             );
+            // Who owns the gallery and where their profile is on this
+            // host: the viewer cannot read either off a `/slug` URL.
+            head.push_str(&owner_head_tags(&style, owner));
             // Signed: the identity-rooted URI is the canonical one — the
             // pretty URL is a resolver for it and may move hosts.
             if let Some((uri, cid)) = &signed {
@@ -338,7 +343,7 @@ pub async fn gallery_page(
             // Follow widget + bell for the publisher, floated over the
             // viewer chrome. Identical markup for every viewer — per-viewer
             // state hydrates client-side, so the cache headers stay valid.
-            let snippet = super::social_widgets::embed_floating(&record.user_id, &user[1..]);
+            let snippet = follow_widget(&state.host(), &style, true, &record.user_id, owner);
             let body = if body.contains("</body>") {
                 body.replacen("</body>", &format!("{snippet}</body>"), 1)
             } else {
@@ -360,6 +365,50 @@ pub async fn gallery_page(
             log::error!("gallery page task: {e}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+/// The `astra:owner` and `astra:profile-url` meta tags the viewer reads
+/// (`viewer/src/utils.ts` `ownerInfo`). The profile URL is site-relative:
+/// `/@user/` on the apex, `/` on the owner's own host.
+fn owner_head_tags(style: &UrlStyle, username: &str) -> String {
+    let profile = match style {
+        // The trailing slash is the link the viewer has always used.
+        UrlStyle::Path => format!("{}/", host::profile_path(style, username)),
+        UrlStyle::Host => host::profile_path(style, username),
+    };
+    format!(
+        r#"<meta name="astra:owner" content="{owner}"><meta name="astra:profile-url" content="{profile}">"#,
+        owner = html_escape(username),
+        profile = html_escape(&profile),
+    )
+}
+
+/// The follow widget for a page served in `style`: the full one on the
+/// apex; on the owner's own host the anonymous one, linking to their
+/// profile on the apex.
+fn follow_widget(
+    hosts: &host::HostConfig,
+    style: &UrlStyle,
+    floating: bool,
+    owner_id: &str,
+    username: &str,
+) -> String {
+    let apex_profile = format!(
+        "{}{}",
+        hosts.apex_prefix(style),
+        host::profile_path(&UrlStyle::Path, username)
+    );
+    let widget_host = match style {
+        UrlStyle::Path => WidgetHost::Apex,
+        UrlStyle::Host => WidgetHost::User {
+            apex_profile_url: &apex_profile,
+        },
+    };
+    if floating {
+        social_widgets::embed_floating(owner_id, username, widget_host)
+    } else {
+        social_widgets::embed(owner_id, username, widget_host)
     }
 }
 
@@ -1396,11 +1445,25 @@ pub(crate) mod tests {
         assert!(!identity.is_empty());
         assert!(on_host.contains(&identity));
         assert!(on_apex.contains(&identity));
-        // Apart from the base tag the two pages are the same document.
-        assert_eq!(
-            on_host.replacen(r#"<base href="/andromeda-nights/">"#, "", 1),
-            on_apex.replacen(r#"<base href="/@aliceh/andromeda-nights/">"#, "", 1)
-        );
+        // Owner and profile URL for the viewer: the profile is `/` here
+        // and `/@aliceh/` on the apex, right after the base tag.
+        assert!(on_host.contains(concat!(
+            r#"<head><base href="/andromeda-nights/">"#,
+            r#"<meta name="astra:owner" content="aliceh">"#,
+            r#"<meta name="astra:profile-url" content="/">"#,
+        )));
+        assert!(on_apex.contains(concat!(
+            r#"<head><base href="/@aliceh/andromeda-nights/">"#,
+            r#"<meta name="astra:owner" content="aliceh">"#,
+            r#"<meta name="astra:profile-url" content="/@aliceh/">"#,
+        )));
+        for page in [&on_host, &on_apex] {
+            assert_eq!(page.matches(r#"name="astra:owner""#).count(), 1);
+            assert_eq!(page.matches(r#"name="astra:profile-url""#).count(), 1);
+            assert!(
+                page.find(r#"name="astra:profile-url""#).unwrap() < page.find("</head>").unwrap()
+            );
+        }
 
         // Profile page: gallery links are /slug; the at:// link goes to
         // the apex, the only host that serves /at.
@@ -1421,6 +1484,87 @@ pub(crate) mod tests {
         assert!(!page.contains("https://astra.test"));
     }
 
+    /// The owner meta tags are attribute-safe whatever the username.
+    #[test]
+    fn owner_head_tags_escape_the_username() {
+        assert_eq!(
+            owner_head_tags(&UrlStyle::Path, r#"a"><b"#),
+            concat!(
+                r#"<meta name="astra:owner" content="a&quot;&gt;&lt;b">"#,
+                r#"<meta name="astra:profile-url" content="/@a&quot;&gt;&lt;b/">"#,
+            )
+        );
+        assert_eq!(
+            owner_head_tags(&UrlStyle::Host, "aliceh"),
+            concat!(
+                r#"<meta name="astra:owner" content="aliceh">"#,
+                r#"<meta name="astra:profile-url" content="/">"#,
+            )
+        );
+    }
+
+    /// The viewer bundle embedded in the binary is the one that reads the
+    /// owner meta tags (`viewer/` rebuilt after `ownerInfo` landed).
+    #[test]
+    fn embedded_viewer_reads_the_owner_tags() {
+        assert!(viewer::VIEWER_HTML.contains("astra:owner"));
+        assert!(viewer::VIEWER_HTML.contains("astra:profile-url"));
+    }
+
+    /// On a user host the follow widget is the anonymous one: a count and
+    /// a link to the owner's apex profile. The apex keeps the full widget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_host_pages_embed_the_anonymous_follow_widget() {
+        let (_f, router) = hosted(None).await;
+
+        for (uri, class) in [
+            ("/", r#"class="follow-widget""#),
+            ("/andromeda-nights", r#"class="follow-widget floating""#),
+        ] {
+            let page = html_on_host(&router, ALICE_HOST, uri).await;
+            assert!(page.contains(class), "{uri}");
+            assert!(page.contains(r#"data-target-id="alice""#), "{uri}");
+            assert!(
+                page.contains(r#"<span class="follower-count"></span>"#),
+                "{uri}"
+            );
+            assert!(
+                page.contains(
+                    r#"<a class="follow-signin" href="https://astra.test/@aliceh">Follow on Astra</a>"#
+                ),
+                "{uri}"
+            );
+            assert!(page.contains("fetch('/api/social/counts/user/'"), "{uri}");
+            for absent in [
+                "/api/me",
+                "/api/social/follow",
+                "/api/social/is-following",
+                "notifications",
+                r#"href="/app""#,
+            ] {
+                assert!(!page.contains(absent), "{uri}: {absent}");
+            }
+        }
+        // The count the widget fetches is served on the user host.
+        let (status, _, _) =
+            get_on_host(&router, ALICE_HOST, "/api/social/counts/user/alice").await;
+        assert_eq!(status, StatusCode::OK);
+        // And the link it offers is the apex profile.
+        let (status, _, _) = get(&router, "/@aliceh").await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Apex pages, same state: the full widget, as before.
+        for uri in ["/@aliceh", "/@aliceh/andromeda-nights"] {
+            let page = html(&router, uri).await;
+            assert!(
+                page.contains(r#"href="/app" hidden>Sign in to follow</a>"#),
+                "{uri}"
+            );
+            assert!(page.contains("/api/me"), "{uri}");
+            assert!(!page.contains("Follow on Astra"), "{uri}");
+        }
+    }
+
     /// With a custom label the host is not the username: links are still
     /// built from the username, never from the label.
     #[tokio::test(flavor = "multi_thread")]
@@ -1430,8 +1574,13 @@ pub(crate) mod tests {
 
         let page = html_on_host(&router, host, "/andromeda-nights").await;
         assert!(page.contains(r#"<head><base href="/andromeda-nights/">"#));
+        assert!(page.contains(r#"<meta name="astra:owner" content="aliceh">"#));
+        assert!(page.contains(r#"<meta name="astra:profile-url" content="/">"#));
+        assert!(page.contains(r#"href="https://astra.test/@aliceh">Follow on Astra</a>"#));
+        assert!(!page.contains("deepsky"));
         let page = html_on_host(&router, host, "/").await;
         assert!(page.contains(r#"<a href="/andromeda-nights">Andromeda Nights</a>"#));
+        assert!(page.contains(r#"href="https://astra.test/@aliceh">Follow on Astra</a>"#));
         assert!(!page.contains("deepsky"));
         assert!(!page.contains(r#"href="/@"#));
     }

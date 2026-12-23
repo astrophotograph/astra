@@ -41,3 +41,34 @@ export function parseUsername(): string | null {
   const match = window.location.pathname.match(/^\/@([^/]+)/);
   return match ? match[1] : null;
 }
+
+export interface OwnerInfo {
+  username: string;
+  /** Site-relative URL of the owner's profile on the host serving the page. */
+  profileUrl: string;
+}
+
+function metaContent(name: string): string | null {
+  const content = document
+    .querySelector(`meta[name="${name}"]`)
+    ?.getAttribute("content");
+  return content ? content : null;
+}
+
+/**
+ * Who owns the gallery and where their profile is. The daemon says so in
+ * two meta tags (`astra:owner`, `astra:profile-url`), because the URL does
+ * not always carry the username: on the owner's own host the gallery is at
+ * `/slug` and the profile at `/`. Without the tags (an older daemon, a
+ * mirror) the username is read from a `/@user/...` path, as before.
+ */
+export function ownerInfo(): OwnerInfo | null {
+  const username = metaContent("astra:owner");
+  const profileUrl = metaContent("astra:profile-url");
+  // Site-relative only: one leading slash.
+  if (username && profileUrl && /^\/(?!\/)/.test(profileUrl)) {
+    return { username, profileUrl };
+  }
+  const fromPath = parseUsername();
+  return fromPath ? { username: fromPath, profileUrl: `/@${fromPath}/` } : null;
+}

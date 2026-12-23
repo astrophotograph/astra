@@ -12,24 +12,43 @@
 //! profile CSS, the viewer bundle), so the CSS here is self-contained —
 //! literal colors from the landing palette, no `var()` dependencies.
 
+/// The host a page carrying the widget is served on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WidgetHost<'a> {
+    /// The main site: sessions live here, so the widget hydrates per
+    /// viewer (follow button, sign-in link, notification bell).
+    Apex,
+    /// A user's own host (`host.rs`), which is public only: no session,
+    /// no `/app`, and of `/api` only the public counts read. The widget
+    /// shows the follower count and links to the owner's profile on the
+    /// apex (`apex_profile_url`, absolute), where the full widget works.
+    User { apex_profile_url: &'a str },
+}
+
 /// Follow widget + bell embed for the profile page: rendered inline in the
 /// document flow, under the `@handle` heading.
-pub fn embed(target_user_id: &str, handle: &str) -> String {
-    render(target_user_id, handle, "")
+pub fn embed(target_user_id: &str, handle: &str, host: WidgetHost) -> String {
+    render(target_user_id, handle, "", host)
 }
 
 /// The same embed for the gallery viewer page, injected before `</body>`:
 /// the widget floats as a fixed chip so it overlays the viewer chrome.
-pub fn embed_floating(target_user_id: &str, handle: &str) -> String {
-    render(target_user_id, handle, " floating")
+pub fn embed_floating(target_user_id: &str, handle: &str, host: WidgetHost) -> String {
+    render(target_user_id, handle, " floating", host)
 }
 
-fn render(target_user_id: &str, handle: &str, extra_class: &str) -> String {
-    format!(
-        r#"<style>{WIDGET_CSS}</style><div class="follow-widget{extra_class}" data-target-id="{id}" data-handle="{handle}"><span class="follower-count"></span><button type="button" class="btn-follow" hidden></button><a class="follow-signin" href="/app" hidden>Sign in to follow</a></div><script>{WIDGET_JS}</script>"#,
-        id = escape(target_user_id),
-        handle = escape(handle),
-    )
+fn render(target_user_id: &str, handle: &str, extra_class: &str, host: WidgetHost) -> String {
+    let id = escape(target_user_id);
+    let handle = escape(handle);
+    match host {
+        WidgetHost::Apex => format!(
+            r#"<style>{WIDGET_CSS}</style><div class="follow-widget{extra_class}" data-target-id="{id}" data-handle="{handle}"><span class="follower-count"></span><button type="button" class="btn-follow" hidden></button><a class="follow-signin" href="/app" hidden>Sign in to follow</a></div><script>{WIDGET_JS}</script>"#
+        ),
+        WidgetHost::User { apex_profile_url } => format!(
+            r#"<style>{WIDGET_CSS}</style><div class="follow-widget{extra_class}" data-target-id="{id}" data-handle="{handle}"><span class="follower-count"></span><a class="follow-signin" href="{url}">Follow on Astra</a></div><script>{COUNT_ONLY_JS}</script>"#,
+            url = escape(apex_profile_url),
+        ),
+    }
 }
 
 fn escape(s: &str) -> String {
@@ -197,13 +216,34 @@ function buildStrip(me){
 })();
 "#;
 
+/// The script for [`WidgetHost::User`]: the follower count and nothing
+/// else. Same-origin and anonymous; the first block of [`WIDGET_JS`].
+const COUNT_ONLY_JS: &str = r#"
+(function(){
+'use strict';
+var w=document.querySelector('.follow-widget');
+if(!w)return;
+var targetId=w.getAttribute('data-target-id');
+var countEl=w.querySelector('.follower-count');
+fetch('/api/social/counts/user/'+encodeURIComponent(targetId))
+  .then(function(r){return r.ok?r.json():null;})
+  .then(function(d){if(d){var n=d.followers||0;countEl.textContent=n+' follower'+(n===1?'':'s');}})
+  .catch(function(){});
+})();
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use WidgetHost::Apex;
+
+    const ON_USER_HOST: WidgetHost = WidgetHost::User {
+        apex_profile_url: "https://astra.test/@alice",
+    };
 
     #[test]
     fn embed_escapes_and_carries_target_attributes() {
-        let html = embed("user-\"1\"", "alice<h>");
+        let html = embed("user-\"1\"", "alice<h>", Apex);
         assert!(html.contains(r#"data-target-id="user-&quot;1&quot;""#));
         assert!(html.contains(r#"data-handle="alice&lt;h&gt;""#));
         assert!(html.contains("follow-widget"));
@@ -215,8 +255,82 @@ mod tests {
 
     #[test]
     fn floating_variant_adds_the_class() {
-        assert!(embed_floating("u1", "alice").contains(r#"class="follow-widget floating""#));
-        assert!(embed("u1", "alice").contains(r#"class="follow-widget""#));
-        assert!(!embed("u1", "alice").contains(r#"class="follow-widget floating""#));
+        assert!(embed_floating("u1", "alice", Apex).contains(r#"class="follow-widget floating""#));
+        assert!(embed("u1", "alice", Apex).contains(r#"class="follow-widget""#));
+        assert!(!embed("u1", "alice", Apex).contains(r#"class="follow-widget floating""#));
+    }
+
+    /// The apex markup is pinned: a publicly cached page must not change
+    /// shape because user hosts gained a mode of their own.
+    #[test]
+    fn apex_markup_is_unchanged() {
+        assert_eq!(
+            embed("u1", "alice", Apex),
+            format!(
+                r#"<style>{WIDGET_CSS}</style><div class="follow-widget" data-target-id="u1" data-handle="alice"><span class="follower-count"></span><button type="button" class="btn-follow" hidden></button><a class="follow-signin" href="/app" hidden>Sign in to follow</a></div><script>{WIDGET_JS}</script>"#
+            )
+        );
+    }
+
+    /// On a user host: the count and a link to the apex profile, and
+    /// nothing that needs a session or an apex-only route.
+    #[test]
+    fn user_host_widget_is_anonymous() {
+        for (html, class) in [
+            (
+                embed("u1", "alice", ON_USER_HOST),
+                r#"class="follow-widget""#,
+            ),
+            (
+                embed_floating("u1", "alice", ON_USER_HOST),
+                r#"class="follow-widget floating""#,
+            ),
+        ] {
+            assert!(html.contains(class));
+            assert!(html.contains(r#"data-target-id="u1""#));
+            assert!(html.contains(r#"<span class="follower-count"></span>"#));
+            assert!(html.contains(
+                r#"<a class="follow-signin" href="https://astra.test/@alice">Follow on Astra</a>"#
+            ));
+            // The one request it makes: the public, site-relative count.
+            assert!(html.contains("fetch('/api/social/counts/user/'"));
+            assert_eq!(html.matches("fetch(").count(), 1);
+            for absent in [
+                "/api/me",
+                "/api/social/follow",
+                "/api/social/is-following",
+                "notifications",
+                "credentials",
+                r#"href="/app""#,
+                "btn-follow\"",
+                "hidden",
+            ] {
+                assert!(!html.contains(absent), "{absent}");
+            }
+            assert!(html.starts_with("<style>"));
+            assert!(html.ends_with("</script>"));
+        }
+    }
+
+    #[test]
+    fn user_host_profile_url_is_escaped() {
+        let html = embed(
+            "u1",
+            "alice",
+            WidgetHost::User {
+                apex_profile_url: "https://astra.test/@a\"><script>x</script>",
+            },
+        );
+        assert!(html
+            .contains(r#"href="https://astra.test/@a&quot;&gt;&lt;script&gt;x&lt;/script&gt;""#));
+        assert_eq!(html.matches("<script>").count(), 1);
+    }
+
+    /// Both scripts fetch the count the same way.
+    #[test]
+    fn count_fetch_matches_the_apex_script() {
+        let fetch = "fetch('/api/social/counts/user/'+encodeURIComponent(targetId))";
+        assert!(WIDGET_JS.contains(fetch));
+        assert!(COUNT_ONLY_JS.contains(fetch));
     }
 }
