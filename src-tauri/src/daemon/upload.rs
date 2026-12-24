@@ -688,6 +688,58 @@ pub(crate) mod tests {
         out
     }
 
+    /// A filter stack as a live-stacking program writes it: `size`x`size`
+    /// 32-bit float, sky noise with one bright square, and the headers
+    /// that say which target, filter and night it is. `seed` moves the
+    /// square and the noise, so two files differ in content.
+    pub(crate) fn filter_fits(
+        object: &str,
+        filter: Option<&str>,
+        date_obs: &str,
+        size: usize,
+        seed: u64,
+    ) -> Vec<u8> {
+        let mut cards: Vec<String> = vec![
+            "SIMPLE  =                    T".into(),
+            "BITPIX  =                  -32".into(),
+            "NAXIS   =                    2".into(),
+            format!("NAXIS1  = {size:>20}"),
+            format!("NAXIS2  = {size:>20}"),
+            "EXPTIME =                 90.0".into(),
+            "IMGCOUNT=                   17".into(),
+            format!("OBJECT  = '{object:<8}'"),
+            format!("DATE-OBS= '{date_obs}'"),
+        ];
+        if let Some(filter) = filter {
+            cards.push(format!("FILTER  = '{filter:<8}'"));
+        }
+        cards.push("END".into());
+        let mut out = Vec::new();
+        for card in cards {
+            out.extend(format!("{card:<80}").into_bytes());
+        }
+        out.resize(2880, b' ');
+
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let at = 2 + (seed as usize * 5) % size.saturating_sub(8).max(1);
+        for y in 0..size {
+            for x in 0..size {
+                let square = (at..at + 4).contains(&x) && (at..at + 4).contains(&y);
+                let value: f32 = if square { 5000.0 } else { 100.0 + 20.0 * noise() };
+                out.extend(value.to_be_bytes());
+            }
+        }
+        let padded = out.len().div_ceil(2880) * 2880;
+        out.resize(padded, 0);
+        out
+    }
+
     fn tiny_fits_with(object: Option<&str>, date_obs: Option<&str>) -> Vec<u8> {
         let mut cards: Vec<String> = vec![
             "SIMPLE  =                    T".into(),
@@ -719,7 +771,7 @@ pub(crate) mod tests {
         hoardfs_core::BlobId::from_hash(blake3::hash(bytes)).to_hex()
     }
 
-    async fn seeded() -> (Arc<DaemonState>, tempfile::TempDir, String, String) {
+    pub(crate) async fn seeded() -> (Arc<DaemonState>, tempfile::TempDir, String, String) {
         let tmp = tempfile::tempdir().unwrap();
         let db = test_pool();
         insert_user(&db, "alice");
@@ -748,7 +800,7 @@ pub(crate) mod tests {
         (state, tmp, alice, bob)
     }
 
-    async fn send(
+    pub(crate) async fn send(
         router: &axum::Router,
         method: &str,
         uri: &str,
@@ -1188,7 +1240,7 @@ pub(crate) mod tests {
 
     /// Register + PUT one file for `token`; returns (image id, register
     /// response, asset response).
-    async fn upload_bytes(
+    pub(crate) async fn upload_bytes(
         router: &axum::Router,
         token: &str,
         filename: &str,

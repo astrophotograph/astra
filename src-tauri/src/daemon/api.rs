@@ -643,6 +643,7 @@ pub(crate) async fn variant_response(
     }
 
     let image_id = image.id.clone();
+    let composite = crate::composite::is_composite(&image);
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         log::debug!("image {image_id} has no HoardFS path");
         return not_found();
@@ -650,7 +651,10 @@ pub(crate) async fn variant_response(
 
     let hfs_arc = state.hoardfs.clone();
     let rt = tokio::runtime::Handle::current();
-    let fits = hoardfs_core::detect_content_type(&hfs_path).is_some_and(|t| t.contains("fits"));
+    // Files whose own bytes are never a picture: a FITS asset, and a
+    // composite's manifest.
+    let fits = hoardfs_core::detect_content_type(&hfs_path).is_some_and(|t| t.contains("fits"))
+        || crate::composite::is_composite(&image);
     let fetched = tokio::task::spawn_blocking(move || {
         let hfs = hfs_arc
             .lock()
@@ -675,8 +679,9 @@ pub(crate) async fn variant_response(
             }
         }
         // Raw FITS bytes are no use to an <img>, and a stacked frame runs
-        // to hundreds of MB: answer 404 rather than ship the file.
-        if backfill && served.1 == Quality::Raw && quality != Quality::Raw && fits {
+        // to hundreds of MB: answer 404 rather than ship the file. Nor is
+        // a composite's manifest a picture, to its owner or to a gallery.
+        if served.1 == Quality::Raw && quality != Quality::Raw && fits && (backfill || composite) {
             return Err(format!("no rendition for FITS asset {hfs_path}"));
         }
         Ok(served)

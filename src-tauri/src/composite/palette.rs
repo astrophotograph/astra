@@ -123,6 +123,35 @@ fn color_of(palette: Palette, channel: &str, index: usize) -> Option<[f64; 3]> {
     }
 }
 
+/// Every preset, in the order they are tried when a view is matched.
+pub const PALETTES: [Palette; 5] = [
+    Palette::Sho,
+    Palette::Hoo,
+    Palette::Rgb,
+    Palette::Bicolour,
+    Palette::Mono,
+];
+
+/// The preset whose colours `view` has for `channels`, or `None` when the
+/// colours were set by hand (a custom palette). Stretches, curves and the
+/// other numbers of the view play no part: a preset is only its colours.
+pub fn matching(view: &View, channels: &[String]) -> Option<Palette> {
+    let colours = |v: &View| -> Vec<(String, [f64; 3])> {
+        let mut list: Vec<(String, [f64; 3])> = v
+            .channels
+            .iter()
+            .filter(|c| c.enabled && channels.contains(&c.id))
+            .map(|c| (c.id.clone(), c.color))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        list
+    };
+    let wanted = colours(view);
+    PALETTES
+        .into_iter()
+        .find(|palette| colours(&default_view(channels, *palette)) == wanted)
+}
+
 fn identity_curve() -> Vec<(f64, f64)> {
     vec![(0.0, 0.0), (1.0, 1.0)]
 }
@@ -283,6 +312,32 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Palette>(serde_json::json!("sho")).unwrap(),
             Palette::Sho
+        );
+    }
+
+    #[test]
+    fn a_view_is_matched_to_its_preset_by_colour_alone() {
+        let channels = ids(&["H", "O", "S"]);
+        let mut view = default_view(&channels, Palette::Sho);
+        // Stretches and curves are not part of a palette.
+        view.channels[0].auto = false;
+        view.channels[0].mid = 0.1;
+        view.saturation = 1.4;
+        assert_eq!(matching(&view, &channels), Some(Palette::Sho));
+
+        // One colour moved by hand: custom.
+        view.channels[2].color = [0.2, 0.3, 1.0];
+        assert_eq!(matching(&view, &channels), None);
+
+        let two = ids(&["H", "O"]);
+        assert_eq!(
+            matching(&default_view(&two, Palette::Hoo), &two),
+            Some(Palette::Hoo)
+        );
+        let rgb = ids(&["R", "G", "B"]);
+        assert_eq!(
+            matching(&default_view(&rgb, Palette::Rgb), &rgb),
+            Some(Palette::Rgb)
         );
     }
 

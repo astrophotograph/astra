@@ -1,7 +1,7 @@
 //! The manifest: what a composite is made of, as a document.
 //!
 //! ```json
-//! { "version": 1, "compositeId": "…", "auto": true, "edited": false,
+//! { "version": 1, "compositeId": "…",
 //!   "sources": [
 //!     { "imageId": "…", "blobId": "blake3:…",
 //!       "planes": [ { "plane": "L", "channel": "H" } ],
@@ -13,6 +13,12 @@
 //! the document for that reason: two composites over the same sources (an
 //! SHO and an HOO version) must not share a hash, or they would share
 //! previews.
+//!
+//! It says what the composite is made of and nothing else. How it is shown
+//! (palette, view) and who made it (automation or a person, edited or not)
+//! are on the image row, under `metadata.composite` (`store::Settings`):
+//! those change without the sources changing, and a change to this
+//! document changes the content hash.
 //!
 //! Two slots are wider than version 1 uses, on purpose. `transform` is how
 //! a source is brought onto the common pixel grid: only `identity` today
@@ -63,12 +69,6 @@ pub struct SourceRef {
 pub struct Manifest {
     pub version: u32,
     pub composite_id: String,
-    /// Made by the upload path rather than by a person.
-    #[serde(default)]
-    pub auto: bool,
-    /// A person has changed its look; automation no longer rewrites it.
-    #[serde(default)]
-    pub edited: bool,
     pub sources: Vec<SourceRef>,
 }
 
@@ -100,12 +100,10 @@ impl std::fmt::Display for ManifestError {
 impl std::error::Error for ManifestError {}
 
 impl Manifest {
-    pub fn new(composite_id: impl Into<String>, sources: Vec<SourceRef>, auto: bool) -> Self {
+    pub fn new(composite_id: impl Into<String>, sources: Vec<SourceRef>) -> Self {
         Self {
             version: MANIFEST_VERSION,
             composite_id: composite_id.into(),
-            auto,
-            edited: false,
             sources,
         }
     }
@@ -182,7 +180,6 @@ mod tests {
                 source("b", "L", "H"),
                 source("c", "L", "O"),
             ],
-            true,
         );
         let bytes = manifest.to_bytes();
         assert_eq!(Manifest::from_bytes(&bytes).unwrap(), manifest);
@@ -197,8 +194,8 @@ mod tests {
     #[test]
     fn the_composite_id_makes_equal_sources_hash_differently() {
         let sources = vec![source("a", "L", "H"), source("b", "L", "O")];
-        let one = Manifest::new("comp-1", sources.clone(), false).to_bytes();
-        let two = Manifest::new("comp-2", sources, false).to_bytes();
+        let one = Manifest::new("comp-1", sources.clone()).to_bytes();
+        let two = Manifest::new("comp-2", sources).to_bytes();
         assert_ne!(one, two);
     }
 
@@ -208,12 +205,11 @@ mod tests {
             {"imageId":"a","blobId":"blake3:a","planes":[{"plane":"L","channel":"H"}]}]}"#;
         let manifest = Manifest::from_bytes(bytes).unwrap();
         assert_eq!(manifest.sources[0].transform, Transform::Identity);
-        assert!(!manifest.auto && !manifest.edited);
     }
 
     #[test]
     fn validation_names_what_is_wrong() {
-        let ok = Manifest::new("c", vec![source("a", "L", "H")], false);
+        let ok = Manifest::new("c", vec![source("a", "L", "H")]);
         assert_eq!(ok.validate(), Ok(()));
 
         let mut wrong_version = ok.clone();
@@ -221,21 +217,17 @@ mod tests {
         assert_eq!(wrong_version.validate(), Err(ManifestError::Version(2)));
 
         assert_eq!(
-            Manifest::new("c", vec![], false).validate(),
+            Manifest::new("c", vec![]).validate(),
             Err(ManifestError::NoSources)
         );
 
-        let twice = Manifest::new(
-            "c",
-            vec![source("a", "L", "H"), source("b", "L", "H")],
-            false,
-        );
+        let twice = Manifest::new("c", vec![source("a", "L", "H"), source("b", "L", "H")]);
         assert_eq!(
             twice.validate(),
             Err(ManifestError::DuplicateChannel("H".to_string()))
         );
 
-        let bad_plane = Manifest::new("c", vec![source("a", "X", "H")], false);
+        let bad_plane = Manifest::new("c", vec![source("a", "X", "H")]);
         assert_eq!(
             bad_plane.validate(),
             Err(ManifestError::BadPlane("X".to_string()))

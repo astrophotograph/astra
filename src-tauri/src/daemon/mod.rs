@@ -36,6 +36,7 @@ pub mod api_write;
 pub mod auth;
 pub mod blob;
 pub mod circles;
+pub mod composite;
 pub mod did_binding;
 pub mod gallery;
 pub mod handles;
@@ -270,6 +271,16 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         .route(
             "/session-log/backfill",
             axum::routing::post(session_log::backfill_route),
+        )
+        // Composite images: several filter stacks as one colour picture
+        // (composite.rs).
+        .route(
+            "/composites",
+            axum::routing::post(composite::create_composite),
+        )
+        .route(
+            "/composites/{id}/render",
+            axum::routing::post(composite::render_composite),
         )
         .route("/library/tags", get(api::library_tags))
         .route("/library/cameras", get(api::library_cameras))

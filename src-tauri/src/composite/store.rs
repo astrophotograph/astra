@@ -1,0 +1,689 @@
+//! Making and re-rendering composites in a user's library.
+//!
+//! A composite is an image row like any other; what is particular is where
+//! its bytes come from. Its stored file is the small [`Manifest`] JSON
+//! (written into the caller's HoardFS volume like any upload), and its
+//! picture is the Preview / Thumbnail variants of that file, rendered here
+//! from the component FITS files. Serving, ETags, collections and
+//! publishing therefore work on a composite without knowing it is one.
+//!
+//! Everything here is blocking: call it from `spawn_blocking`. Two rules
+//! shape the code, both learned the hard way (a FITS reader that panicked
+//! while the storage lock was held took storage down for every user):
+//!
+//! - The HoardFS lock is held only to fetch bytes and to write the result,
+//!   never while FITS files are read or pixels are rendered.
+//! - Reading and rendering run under `catch_unwind`.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use diesel::prelude::*;
+use hoardfs_core::Quality;
+use processinator::{Recipe, StepOp, View, RECIPE_VERSION};
+use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
+
+use super::manifest::{Manifest, SourcePlane, SourceRef, Transform};
+use super::palette::{self, Palette};
+use super::render::{self, ChannelPlane};
+use super::{grouping, is_composite, CONTENT_TYPE};
+use crate::commands::hoardfs::resolve_hfs_path;
+use crate::commands::images::fetch_owned_image;
+use crate::daemon::process::ProcessingPermit;
+use crate::daemon::DaemonState;
+use crate::db::models::{Image, ImageComponent, NewImage, NewImageComponent};
+use crate::db::{repository, tenancy};
+use crate::processing::{with_temp_fits, Jpeg};
+
+/// The most channels a composite may have: stretchinator's `MAX_CHANNELS`.
+pub const MAX_CHANNELS: usize = 8;
+
+/// Key of [`Settings`] in a composite row's metadata.
+pub const SETTINGS_KEY: &str = "composite";
+
+#[derive(Debug)]
+pub enum CompositeError {
+    /// No such composite for this user.
+    NotFound,
+    /// The request cannot be carried out as asked; the text says why.
+    Invalid(String),
+    /// A component's FITS file is not reachable from this host.
+    SourceUnavailable(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for CompositeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => write!(f, "not found"),
+            Self::Invalid(m) | Self::SourceUnavailable(m) | Self::Internal(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> CompositeError {
+    CompositeError::Internal(e.to_string())
+}
+
+fn default_plane() -> String {
+    "L".to_string()
+}
+
+/// One component of a composite to be made.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentSpec {
+    pub image_id: String,
+    /// Channel id it feeds (`H`, `O`, `S`, `R`, …).
+    pub channel: String,
+    /// Plane of the image: `L` (mono, the default), `R`, `G` or `B`.
+    #[serde(default = "default_plane")]
+    pub source_plane: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateOpts {
+    /// `None`: the default for the channel set.
+    pub palette: Option<Palette>,
+    /// Made by the upload path, not by a person.
+    pub auto: bool,
+}
+
+/// How a composite is shown and who made it: `metadata.composite` on its
+/// row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    /// The preset the view's colours are, `None` when they were set by hand.
+    pub palette: Option<Palette>,
+    /// The stretchinator view the picture was rendered with.
+    pub view: View,
+    /// Channel ids, in display order.
+    pub channels: Vec<String>,
+    /// Made by the upload path, not by a person.
+    #[serde(default)]
+    pub auto: bool,
+    /// A person has set its look; automation no longer rewrites it.
+    #[serde(default)]
+    pub edited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_at: Option<String>,
+}
+
+fn metadata_of(image: &Image) -> serde_json::Value {
+    image
+        .metadata
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// A composite's stored settings.
+pub fn settings_of(image: &Image) -> Option<Settings> {
+    serde_json::from_value(metadata_of(image).get(SETTINGS_KEY)?.clone()).ok()
+}
+
+/// What is wrong with a view sent by a client, if anything. Processinator's
+/// own checks (finite numbers, curves, ranges) plus the limits of
+/// stretchinator's schema that it leaves to the caller.
+pub fn check_view(view: &View) -> Result<(), String> {
+    if view.channels.len() > MAX_CHANNELS {
+        return Err(format!("a view has at most {MAX_CHANNELS} channels"));
+    }
+    for (i, channel) in view.channels.iter().enumerate() {
+        if channel.id.is_empty() || channel.id.len() > 40 {
+            return Err("a channel id is 1 to 40 characters".to_string());
+        }
+        if view.channels[..i].iter().any(|c| c.id == channel.id) {
+            return Err(format!("channel {} is listed twice", channel.id));
+        }
+        if channel.color.iter().any(|c| !(0.0..=2.0).contains(c)) {
+            return Err(format!("channel {} colour must be within 0..2", channel.id));
+        }
+    }
+    Recipe {
+        version: RECIPE_VERSION,
+        name: None,
+        autocrop: false,
+        linked_normalization: false,
+        steps: vec![StepOp::View {
+            view: view.clone(),
+            sigma: 3.0,
+            shadow_rule: Default::default(),
+        }
+        .into()],
+    }
+    .validate()
+    .map_err(|e| e.message)
+}
+
+/// A component with its row in hand.
+struct Source {
+    image: Image,
+    channel: String,
+    source_plane: String,
+    hfs_path: String,
+    blob_id: String,
+}
+
+fn source_of(image: Image, channel: &str, source_plane: &str) -> Result<Source, CompositeError> {
+    let invalid = |why: &str| {
+        CompositeError::Invalid(format!("image {} ({}) {why}", image.id, image.filename))
+    };
+    if is_composite(&image) {
+        return Err(invalid("is a composite; a composite cannot be a component"));
+    }
+    if !crate::daemon::process::processable(&image) {
+        return Err(invalid("has no FITS file"));
+    }
+    let (Some(hfs_path), Some(blob_id)) = (resolve_hfs_path(&image), image.blob_id.clone()) else {
+        return Err(invalid("has no stored file yet"));
+    };
+    Ok(Source {
+        image,
+        channel: channel.to_string(),
+        source_plane: source_plane.to_string(),
+        hfs_path,
+        blob_id,
+    })
+}
+
+/// Check a request's components and load their rows.
+fn resolve_specs(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    specs: &[ComponentSpec],
+) -> Result<Vec<Source>, CompositeError> {
+    let invalid = |m: String| Err(CompositeError::Invalid(m));
+    if specs.len() < 2 {
+        return invalid("a composite needs at least two channels".to_string());
+    }
+    if specs.len() > MAX_CHANNELS {
+        return invalid(format!("a composite has at most {MAX_CHANNELS} channels"));
+    }
+    let mut sources: Vec<Source> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let channel = spec.channel.trim();
+        if channel.is_empty() || channel.len() > 40 {
+            return invalid("a channel id is 1 to 40 characters".to_string());
+        }
+        if !["L", "R", "G", "B"].contains(&spec.source_plane.as_str()) {
+            return invalid(format!(
+                "source plane {} is not one of L, R, G, B",
+                spec.source_plane
+            ));
+        }
+        if sources.iter().any(|s| s.channel == channel) {
+            return invalid(format!("channel {channel} is given twice"));
+        }
+        // Someone else's image reads exactly like a missing one.
+        let Some(image) = fetch_owned_image(conn, user_id, &spec.image_id).map_err(internal)?
+        else {
+            return invalid(format!("image {} not found", spec.image_id));
+        };
+        sources.push(source_of(image, channel, &spec.source_plane)?);
+    }
+    check_same_size(&sources)?;
+    Ok(sources)
+}
+
+/// The components a composite already has, with their rows.
+fn resolve_links(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+    links: &[ImageComponent],
+) -> Result<Vec<Source>, CompositeError> {
+    let mut sources = Vec::with_capacity(links.len());
+    for link in links {
+        let Some(image) = fetch_owned_image(conn, user_id, &link.component_id).map_err(internal)?
+        else {
+            continue;
+        };
+        sources.push(source_of(image, &link.channel, &link.source_plane)?);
+    }
+    if sources.is_empty() {
+        return Err(CompositeError::Invalid(
+            "this composite has no components left".to_string(),
+        ));
+    }
+    Ok(sources)
+}
+
+/// Refuse early, from the headers, what rendering would refuse after
+/// reading hundreds of megabytes. Sizes the headers do not give are left
+/// to the renderer.
+fn check_same_size(sources: &[Source]) -> Result<(), CompositeError> {
+    let mut known: Option<(&Source, (u32, u32))> = None;
+    for source in sources {
+        let Some(size) = grouping::dimensions(&metadata_of(&source.image)) else {
+            continue;
+        };
+        match known {
+            Some((first, first_size)) if first_size != size => {
+                return Err(CompositeError::Invalid(format!(
+                    "{} is {}x{} and {} is {}x{}: the channels of a composite must be the same size",
+                    first.image.filename, first_size.0, first_size.1,
+                    source.image.filename, size.0, size.1
+                )));
+            }
+            Some(_) => {}
+            None => known = Some((source, size)),
+        }
+    }
+    Ok(())
+}
+
+/// Fetch one component's FITS bytes and read its plane. The storage lock
+/// is released before the file is parsed.
+fn load_source(
+    state: &DaemonState,
+    rt: &Handle,
+    volume: &str,
+    source: &Source,
+) -> Result<ChannelPlane, CompositeError> {
+    let bytes = {
+        let hfs = state
+            .hoardfs
+            .lock()
+            .map_err(|_| internal("HoardFS lock poisoned"))?;
+        rt.block_on(hfs.get_file(volume, &source.hfs_path))
+            .map_err(|e| internal(format!("FITS fetch {}: {e}", source.hfs_path)))?
+    };
+    // Every FITS file begins with a "SIMPLE" card; anything else means the
+    // original is an external reference this host cannot reach and HoardFS
+    // answered with its cached JPEG.
+    if !bytes.starts_with(b"SIMPLE") {
+        return Err(CompositeError::SourceUnavailable(format!(
+            "the original FITS file of {} isn't reachable from the server",
+            source.image.filename
+        )));
+    }
+    if let Some(problem) = crate::daemon::upload::fits_header_problem(&bytes) {
+        return Err(CompositeError::Invalid(format!(
+            "{} has a malformed FITS header: {problem}",
+            source.image.filename
+        )));
+    }
+    let (plane, channel) = (source.source_plane.clone(), source.channel.clone());
+    let filename = source.image.filename.clone();
+    catch_unwind(AssertUnwindSafe(|| {
+        with_temp_fits(bytes, |path| render::load_plane(path, &plane, &channel))
+    }))
+    .map_err(|_| internal(format!("reading {filename} panicked")))?
+    .map_err(|e| CompositeError::Invalid(format!("{filename}: {e}")))
+}
+
+/// Components → preview + thumbnail JPEGs under `view`.
+fn build_jpegs(
+    state: &DaemonState,
+    rt: &Handle,
+    user_id: &str,
+    sources: &[Source],
+    view: &View,
+) -> Result<(Jpeg, Jpeg), CompositeError> {
+    let volume = tenancy::volume_name(user_id);
+    let mut planes = Vec::with_capacity(sources.len());
+    for source in sources {
+        planes.push(load_source(state, rt, &volume, source)?);
+    }
+    catch_unwind(AssertUnwindSafe(|| render::render_jpegs(planes, view)))
+        .map_err(|_| internal("composite render panicked"))?
+        .map_err(CompositeError::Invalid)
+}
+
+/// Write the manifest (when given) and both variants; returns the blob id
+/// of the composite's file.
+fn write_files(
+    state: &DaemonState,
+    rt: &Handle,
+    user_id: &str,
+    hfs_path: &str,
+    manifest: Option<&[u8]>,
+    jpegs: &(Jpeg, Jpeg),
+) -> Result<String, CompositeError> {
+    let volume = tenancy::volume_name(user_id);
+    let hfs = state
+        .hoardfs
+        .lock()
+        .map_err(|_| internal("HoardFS lock poisoned"))?;
+    tenancy::ensure_user_volume(&hfs, user_id).map_err(internal)?;
+    if let Some(bytes) = manifest {
+        // Plain put: the manifest is not an image, there is nothing for
+        // the variant pipeline to generate from it.
+        rt.block_on(hfs.put_file(&volume, hfs_path, bytes))
+            .map_err(|e| internal(format!("put manifest {hfs_path}: {e}")))?;
+    }
+    for (quality, jpeg) in [(Quality::Preview, &jpegs.0), (Quality::Thumbnail, &jpegs.1)] {
+        rt.block_on(hfs.add_variant(&volume, hfs_path, quality, &jpeg.0, "image/jpeg"))
+            .map_err(|e| internal(format!("store variant of {hfs_path}: {e}")))?;
+    }
+    Ok(hfs
+        .get_file_info(&volume, hfs_path)
+        .map_err(internal)?
+        .current_version
+        .blob_id
+        .to_string())
+}
+
+/// The component a composite takes its name, date and position from: the
+/// H stack when there is one (the strongest line, usually the best
+/// headers), else the first.
+fn reference(sources: &[Source]) -> &Source {
+    sources
+        .iter()
+        .find(|s| s.channel == "H")
+        .unwrap_or(&sources[0])
+}
+
+/// Header fields a composite inherits from its reference component: what
+/// names, dates and places it (the observation log reads the date), and
+/// nothing that describes one filter or one file.
+const INHERITED_KEYS: &[&str] = &[
+    "OBJECT",
+    "object_name",
+    "DATE-OBS",
+    "date_obs",
+    "RA",
+    "DEC",
+    "ra",
+    "dec",
+    "OBJCTRA",
+    "OBJCTDEC",
+    "TELESCOP",
+    "telescope",
+    "INSTRUME",
+    "instrument",
+    "FOCALLEN",
+    "focal_length",
+    "XPIXSZ",
+    "YPIXSZ",
+    "XBINNING",
+    "YBINNING",
+    "NAXIS1",
+    "NAXIS2",
+    "image_width",
+    "image_height",
+    "SITELAT",
+    "SITELONG",
+];
+
+fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
+    Manifest::new(
+        composite_id,
+        sources
+            .iter()
+            .map(|s| SourceRef {
+                image_id: s.image.id.clone(),
+                blob_id: s.blob_id.clone(),
+                planes: vec![SourcePlane {
+                    plane: s.source_plane.clone(),
+                    channel: s.channel.clone(),
+                }],
+                transform: Transform::Identity,
+            })
+            .collect(),
+    )
+}
+
+/// A name that is safe as one path segment.
+fn path_segment(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "composite".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Make a composite of the caller's images and render it.
+///
+/// The caller holds the user's processing slot (`_permit`): rendering is
+/// seconds of CPU and hundreds of megabytes per channel.
+///
+/// Nothing is written until the picture exists: a request that is refused,
+/// or whose render fails, leaves no row and no file behind.
+pub fn create(
+    state: &DaemonState,
+    rt: &Handle,
+    _permit: &ProcessingPermit,
+    user_id: &str,
+    specs: &[ComponentSpec],
+    opts: CreateOpts,
+) -> Result<Image, CompositeError> {
+    let mut sources = {
+        let mut conn = state.db.get().map_err(internal)?;
+        resolve_specs(&mut conn, user_id, specs)?
+    };
+    let channels: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
+    let palette = opts
+        .palette
+        .unwrap_or_else(|| palette::default_palette(&channels));
+    let order = palette::ordered(&channels, palette);
+    sources.sort_by_key(|s| order.iter().position(|c| *c == s.channel));
+    let view = palette::default_view(&channels, palette);
+
+    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let from = reference(&sources);
+    let from_metadata = metadata_of(&from.image);
+    let label = palette.label(&channels);
+    let name = grouping::target_name(&from.image.filename, &from_metadata);
+    let title = format!("{name} {label}");
+    let hfs_path = format!(
+        "/{}/{}__{id}.composite.json",
+        chrono::Utc::now().format("%Y-%m"),
+        path_segment(&title)
+    );
+    let manifest = manifest_for(&id, &sources);
+    manifest
+        .validate()
+        .map_err(|e| CompositeError::Invalid(e.to_string()))?;
+    let blob_id = write_files(
+        state,
+        rt,
+        user_id,
+        &hfs_path,
+        Some(&manifest.to_bytes()),
+        &jpegs,
+    )?;
+
+    let mut metadata = serde_json::Map::new();
+    if let Some(inherited) = from_metadata.as_object() {
+        for key in INHERITED_KEYS {
+            if let Some(value) = inherited.get(*key) {
+                metadata.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    metadata.insert(
+        "hoardfs".to_string(),
+        serde_json::json!({ "hfs_path": hfs_path }),
+    );
+    let settings = Settings {
+        palette: Some(palette),
+        view,
+        channels: order.clone(),
+        auto: opts.auto,
+        edited: false,
+        rendered_at: Some(now_rfc3339()),
+    };
+    metadata.insert(
+        SETTINGS_KEY.to_string(),
+        serde_json::to_value(&settings).map_err(internal)?,
+    );
+
+    let row = NewImage {
+        id: id.clone(),
+        user_id: user_id.to_string(),
+        collection_id: None,
+        filename: format!("{}.composite.json", path_segment(&title)),
+        url: None,
+        summary: from
+            .image
+            .summary
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or(Some(name)),
+        description: Some(format!("{label} composite of {}", order.join(", "))),
+        content_type: Some(CONTENT_TYPE.to_string()),
+        favorite: false,
+        tags: from.image.tags.clone(),
+        visibility: Some("private".to_string()),
+        location: from.image.location.clone(),
+        annotations: None,
+        metadata: Some(serde_json::Value::Object(metadata).to_string()),
+        thumbnail: None,
+        fits_url: None,
+        blob_id: Some(blob_id),
+    };
+    let links: Vec<NewImageComponent> = sources
+        .iter()
+        .enumerate()
+        .map(|(position, s)| NewImageComponent {
+            id: uuid::Uuid::new_v4().to_string(),
+            composite_id: id.clone(),
+            component_id: s.image.id.clone(),
+            channel: s.channel.clone(),
+            source_plane: s.source_plane.clone(),
+            position: position as i32,
+        })
+        .collect();
+
+    let mut conn = state.db.get().map_err(internal)?;
+    conn.transaction::<Image, diesel::result::Error, _>(|conn| {
+        let image = repository::create_image(conn, &row)?;
+        for link in &links {
+            repository::add_image_component(conn, link)?;
+        }
+        Ok(image)
+    })
+    .map_err(|e| {
+        // The file is written and nothing refers to it: say so, it is the
+        // only trace.
+        log::error!("composite {id}: row insert failed after writing {hfs_path}: {e}");
+        internal(e)
+    })
+}
+
+/// The look to render a composite with.
+#[derive(Debug, Clone)]
+pub enum Look {
+    /// What it was last rendered with (or the default, if nothing is stored).
+    Stored,
+    /// A preset, from its defaults.
+    Palette(Palette),
+    /// A view sent by the editor.
+    View(View),
+}
+
+/// Render an existing composite again and replace its picture.
+///
+/// `edited` records that a person chose this look (automation then stops
+/// rewriting it); it is never cleared here. The caller holds the user's
+/// processing slot.
+pub fn rerender(
+    state: &DaemonState,
+    rt: &Handle,
+    _permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+    look: Look,
+    edited: bool,
+) -> Result<Image, CompositeError> {
+    let (image, sources) = {
+        let mut conn = state.db.get().map_err(internal)?;
+        let image = fetch_owned_image(&mut conn, user_id, composite_id)
+            .map_err(internal)?
+            .filter(is_composite)
+            .ok_or(CompositeError::NotFound)?;
+        let links = repository::components_of(&mut conn, composite_id).map_err(internal)?;
+        let sources = resolve_links(&mut conn, user_id, &links)?;
+        (image, sources)
+    };
+    let hfs_path = resolve_hfs_path(&image)
+        .ok_or_else(|| internal(format!("composite {composite_id} has no stored file")))?;
+    let channels: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
+    let stored = settings_of(&image);
+
+    let (view, palette) = match look {
+        Look::View(view) => {
+            check_view(&view).map_err(CompositeError::Invalid)?;
+            let palette = palette::matching(&view, &channels);
+            (view, palette)
+        }
+        Look::Palette(palette) => (palette::default_view(&channels, palette), Some(palette)),
+        Look::Stored => match &stored {
+            Some(settings) => (settings.view.clone(), settings.palette),
+            None => {
+                let palette = palette::default_palette(&channels);
+                (palette::default_view(&channels, palette), Some(palette))
+            }
+        },
+    };
+
+    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+    let blob_id = write_files(state, rt, user_id, &hfs_path, None, &jpegs)?;
+
+    let settings = Settings {
+        palette,
+        view,
+        channels,
+        auto: stored.as_ref().is_some_and(|s| s.auto),
+        edited: edited || stored.as_ref().is_some_and(|s| s.edited),
+        rendered_at: Some(now_rfc3339()),
+    };
+    let mut metadata = metadata_of(&image);
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert(
+            SETTINGS_KEY.to_string(),
+            serde_json::to_value(&settings).map_err(internal)?,
+        );
+    }
+    let updated = {
+        use crate::db::schema::images;
+        let mut conn = state.db.get().map_err(internal)?;
+        // Bumping updated_at busts the versioned preview URLs and the
+        // variant ETag.
+        diesel::update(images::table.find(composite_id))
+            .set((
+                images::metadata.eq(Some(metadata.to_string())),
+                images::blob_id.eq(Some(&blob_id)),
+                images::updated_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(&mut conn)
+            .map_err(internal)?;
+        images::table
+            .find(composite_id)
+            .first::<Image>(&mut conn)
+            .map_err(internal)?
+    };
+
+    // The renditions were rewritten: cached digests are stale and any
+    // signed record that references them must follow the bytes. Best
+    // effort, as on the single-image processing path.
+    if let Err(e) = crate::share::records::on_variant_written(
+        &state.db,
+        &state.hoardfs,
+        state.signer.as_deref(),
+        &blob_id,
+        &crate::share::records::PUBLIC_RENDITIONS,
+    ) {
+        log::warn!("composite {composite_id}: digest invalidation after re-render failed: {e}");
+    }
+    Ok(updated)
+}
