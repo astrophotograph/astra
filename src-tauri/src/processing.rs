@@ -531,7 +531,7 @@ pub(crate) fn with_temp_fits<T>(
 
 /// Read → pipeline → preview + thumbnail JPEGs, releasing the f64 planes
 /// before encoding. Each entry is `(jpeg_bytes, (width, height))`.
-type Jpeg = (Vec<u8>, (u32, u32));
+pub(crate) type Jpeg = (Vec<u8>, (u32, u32));
 fn render_jpegs(fits_path: &Path, recipe: &Recipe) -> Result<(Jpeg, Jpeg), String> {
     let data = read_fits(fits_path).map_err(|e| format!("FITS read: {e}"))?;
     let processed = run_recipe(data, recipe).map_err(|e| format!("recipe: {e}"))?;
@@ -608,7 +608,7 @@ fn process_fits_file(
 
 /// Resize (if needed) and JPEG-encode, matching the FITS variant
 /// generator's quality settings.
-fn encode_jpeg(
+pub(crate) fn encode_jpeg(
     rgb: &image::RgbImage,
     max_dim: u32,
     quality: u8,

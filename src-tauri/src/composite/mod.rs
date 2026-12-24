@@ -18,8 +18,11 @@
 
 pub mod grouping;
 pub mod manifest;
+pub mod palette;
+pub mod render;
 
 pub use manifest::{Manifest, ManifestError, SourcePlane, SourceRef, Transform};
+pub use palette::Palette;
 
 use crate::db::models::Image;
 
