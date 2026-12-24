@@ -338,6 +338,12 @@ pub fn parse_fits_metadata(fits_path: &Path) -> Result<FitsMetadata, String> {
                 "NAXIS1" => metadata.image_width = extract_int_value(&value_str),
                 "NAXIS2" => metadata.image_height = extract_int_value(&value_str),
                 "STACKCNT" | "NCOMBINE" => metadata.stacked_frames = extract_int_value(&value_str),
+                // N.I.N.A. / PINS live stacks: frames in the stack. Only
+                // when the usual cards are absent (header order is not
+                // fixed, so never overwrite them).
+                "IMGCOUNT" if metadata.stacked_frames.is_none() => {
+                    metadata.stacked_frames = extract_int_value(&value_str)
+                }
                 "SWCREATE" | "SOFTWARE" => metadata.software = extract_string_value(&value_str),
                 _ => {}
             }
@@ -1957,6 +1963,58 @@ mod tests {
     // ========================================================================
     // extract_int_value tests
     // ========================================================================
+
+    /// A minimal FITS file (2x2, 16-bit) with the given extra header cards.
+    fn fits_file_with(cards: &[&str]) -> tempfile::NamedTempFile {
+        use std::io::Write;
+        let mut all = vec![
+            "SIMPLE  =                    T",
+            "BITPIX  =                   16",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    2",
+        ];
+        all.extend_from_slice(cards);
+        all.push("END");
+        let mut bytes = Vec::new();
+        for card in all {
+            bytes.extend(format!("{card:<80}").into_bytes());
+        }
+        bytes.resize(2880, b' ');
+        bytes.resize(2880 * 2, 0);
+        let mut file = tempfile::Builder::new().suffix(".fits").tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn imgcount_gives_the_frame_count_of_a_live_stack() {
+        // N.I.N.A. / PINS live stacks carry IMGCOUNT and no NCOMBINE.
+        let file = fits_file_with(&[
+            "EXPTIME =                 90.0",
+            "IMGCOUNT=                   17",
+            "FILTER  = 'H       '",
+        ]);
+        let metadata = parse_fits_metadata(file.path()).unwrap();
+        assert_eq!(metadata.stacked_frames, Some(17));
+        assert_eq!(
+            crate::commands::auto_import::describe_stack("IC 1848-H.fits", &metadata).as_deref(),
+            Some("90.0s exposure, 17 frames stacked, Filter: H")
+        );
+    }
+
+    #[test]
+    fn imgcount_never_replaces_the_usual_stack_cards() {
+        for cards in [
+            ["NCOMBINE=                   20", "IMGCOUNT=                   17"],
+            ["IMGCOUNT=                   17", "NCOMBINE=                   20"],
+        ] {
+            let file = fits_file_with(&cards);
+            let metadata = parse_fits_metadata(file.path()).unwrap();
+            assert_eq!(metadata.stacked_frames, Some(20), "{cards:?}");
+        }
+    }
 
     #[test]
     fn extract_int_value_integer_number_some() {

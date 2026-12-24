@@ -16,6 +16,7 @@
 //! than one composite, and it stays an image of its own that can be opened
 //! from the composite.
 
+pub mod grouping;
 pub mod manifest;
 
 pub use manifest::{Manifest, ManifestError, SourcePlane, SourceRef, Transform};
