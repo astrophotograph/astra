@@ -311,6 +311,36 @@ pub struct NewCollectionImage {
 }
 
 // ============================================================================
+// ImageComponent (composite image -> the images it is made of)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Queryable, Selectable, Serialize, Deserialize)]
+#[diesel(table_name = image_components)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub struct ImageComponent {
+    pub id: String,
+    pub composite_id: String,
+    pub component_id: String,
+    /// Channel id in the composite's view: H, O, S, L, R, G, B.
+    pub channel: String,
+    /// Plane of the component that feeds the channel: L (mono), R, G or B.
+    pub source_plane: String,
+    pub position: i32,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone, Insertable, Serialize, Deserialize)]
+#[diesel(table_name = image_components)]
+pub struct NewImageComponent {
+    pub id: String,
+    pub composite_id: String,
+    pub component_id: String,
+    pub channel: String,
+    pub source_plane: String,
+    pub position: i32,
+}
+
+// ============================================================================
 // AstronomyTodo
 // ============================================================================
 

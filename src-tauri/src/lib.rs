@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 mod commands;
+pub mod composite;
 pub mod daemon;
 mod db;
 mod fits_variant;

@@ -51,6 +51,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    image_components (id) {
+        id -> Text,
+        composite_id -> Text,
+        component_id -> Text,
+        channel -> Text,
+        source_plane -> Text,
+        position -> Integer,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     collection_images (id) {
         id -> Text,
         collection_id -> Text,
@@ -359,6 +371,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     collections,
     equipment_sets,
     identity_bindings,
+    image_components,
     images,
     kith_edges,
     kith_notifications,

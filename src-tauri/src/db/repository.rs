@@ -242,7 +242,84 @@ pub fn delete_image(conn: &mut SqliteConnection, image_id: &str) -> QueryResult<
     // Also delete from collection_images join table
     diesel::delete(collection_images::table.filter(collection_images::image_id.eq(image_id)))
         .execute(conn)?;
+    // ... and its composite links, whichever side it was on: a deleted
+    // composite releases its components, a deleted component leaves the
+    // composites it fed.
+    diesel::delete(
+        image_components::table.filter(
+            image_components::composite_id
+                .eq(image_id)
+                .or(image_components::component_id.eq(image_id)),
+        ),
+    )
+    .execute(conn)?;
     diesel::delete(images::table.filter(images::id.eq(image_id))).execute(conn)
+}
+
+// ============================================================================
+// ImageComponent Repository (composite -> component images)
+// ============================================================================
+
+/// Link `component_id` into a composite as the source of one channel.
+pub fn add_image_component(
+    conn: &mut SqliteConnection,
+    new_entry: &NewImageComponent,
+) -> QueryResult<ImageComponent> {
+    diesel::insert_into(image_components::table)
+        .values(new_entry)
+        .execute(conn)?;
+    image_components::table
+        .filter(image_components::id.eq(&new_entry.id))
+        .first(conn)
+}
+
+/// What a composite is made of, in display order.
+pub fn components_of(
+    conn: &mut SqliteConnection,
+    composite_id: &str,
+) -> QueryResult<Vec<ImageComponent>> {
+    image_components::table
+        .filter(image_components::composite_id.eq(composite_id))
+        .order((
+            image_components::position.asc(),
+            image_components::created_at.asc(),
+        ))
+        .load(conn)
+}
+
+/// The composites an image feeds (ids), oldest link first.
+pub fn composites_of(conn: &mut SqliteConnection, component_id: &str) -> QueryResult<Vec<String>> {
+    image_components::table
+        .filter(image_components::component_id.eq(component_id))
+        .order(image_components::created_at.asc())
+        .select(image_components::composite_id)
+        .distinct()
+        .load(conn)
+}
+
+/// Every composite link that touches one of `user_id`'s images, in display
+/// order per composite: what a list view needs to mark components and to
+/// describe composites without a query per image.
+pub fn image_components_for_user(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<Vec<ImageComponent>> {
+    image_components::table
+        .inner_join(images::table.on(images::id.eq(image_components::composite_id)))
+        .filter(images::user_id.eq(user_id))
+        .order((
+            image_components::composite_id.asc(),
+            image_components::position.asc(),
+            image_components::created_at.asc(),
+        ))
+        .select(ImageComponent::as_select())
+        .load(conn)
+}
+
+/// Remove every component link of a composite (before rebuilding them).
+pub fn clear_image_components(conn: &mut SqliteConnection, composite_id: &str) -> QueryResult<usize> {
+    diesel::delete(image_components::table.filter(image_components::composite_id.eq(composite_id)))
+        .execute(conn)
 }
 
 // ============================================================================
@@ -1152,6 +1229,112 @@ mod tests {
         let fetched = get_image_by_id(&mut conn, "img-1").unwrap();
         assert!(fetched.is_some());
         assert_eq!(fetched.unwrap().summary, Some("M42".to_string()));
+    }
+
+    // ========================================================================
+    // Image components (composites)
+    // ========================================================================
+
+    fn link(composite: &str, component: &str, channel: &str, position: i32) -> NewImageComponent {
+        NewImageComponent {
+            id: format!("{composite}-{component}-{channel}"),
+            composite_id: composite.to_string(),
+            component_id: component.to_string(),
+            channel: channel.to_string(),
+            source_plane: "L".to_string(),
+            position,
+        }
+    }
+
+    #[test]
+    fn image_components_list_in_position_order_both_ways() {
+        let pool = setup_test_db();
+        let mut conn = pool.get().unwrap();
+        insert_test_user(&mut conn, "user-1");
+        insert_test_user(&mut conn, "user-2");
+        for id in ["comp", "comp2", "h", "o", "s"] {
+            create_image(&mut conn, &make_new_image(id, "user-1")).unwrap();
+        }
+        create_image(&mut conn, &make_new_image("other", "user-2")).unwrap();
+        create_image(&mut conn, &make_new_image("other-h", "user-2")).unwrap();
+
+        // Linked out of order: position decides.
+        add_image_component(&mut conn, &link("comp", "o", "O", 2)).unwrap();
+        add_image_component(&mut conn, &link("comp", "s", "S", 0)).unwrap();
+        let added = add_image_component(&mut conn, &link("comp", "h", "H", 1)).unwrap();
+        assert_eq!(added.channel, "H");
+        assert_eq!(added.source_plane, "L");
+        // The same stack feeds a second composite.
+        add_image_component(&mut conn, &link("comp2", "h", "H", 0)).unwrap();
+        add_image_component(&mut conn, &link("other", "other-h", "H", 0)).unwrap();
+
+        let channels: Vec<String> = components_of(&mut conn, "comp")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.channel)
+            .collect();
+        assert_eq!(channels, ["S", "H", "O"]);
+        assert!(components_of(&mut conn, "h").unwrap().is_empty());
+
+        assert_eq!(composites_of(&mut conn, "h").unwrap(), ["comp", "comp2"]);
+        assert_eq!(composites_of(&mut conn, "o").unwrap(), ["comp"]);
+        assert!(composites_of(&mut conn, "comp").unwrap().is_empty());
+
+        // Per user, grouped by composite, in position order.
+        let mine: Vec<(String, String)> = image_components_for_user(&mut conn, "user-1")
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.composite_id, c.component_id))
+            .collect();
+        assert_eq!(
+            mine,
+            [
+                ("comp".to_string(), "s".to_string()),
+                ("comp".to_string(), "h".to_string()),
+                ("comp".to_string(), "o".to_string()),
+                ("comp2".to_string(), "h".to_string()),
+            ]
+        );
+
+        // One plane of one component feeds a composite once.
+        assert!(add_image_component(
+            &mut conn,
+            &NewImageComponent {
+                id: "dup".to_string(),
+                ..link("comp", "h", "L", 5)
+            }
+        )
+        .is_err());
+
+        assert_eq!(clear_image_components(&mut conn, "comp").unwrap(), 3);
+        assert!(components_of(&mut conn, "comp").unwrap().is_empty());
+        assert_eq!(composites_of(&mut conn, "h").unwrap(), ["comp2"]);
+    }
+
+    #[test]
+    fn deleting_an_image_drops_its_composite_links_on_either_side() {
+        let pool = setup_test_db();
+        let mut conn = pool.get().unwrap();
+        insert_test_user(&mut conn, "user-1");
+        for id in ["comp", "h", "o"] {
+            create_image(&mut conn, &make_new_image(id, "user-1")).unwrap();
+        }
+        add_image_component(&mut conn, &link("comp", "h", "H", 0)).unwrap();
+        add_image_component(&mut conn, &link("comp", "o", "O", 1)).unwrap();
+
+        // A component goes: the composite keeps the other one.
+        delete_image(&mut conn, "o").unwrap();
+        let left: Vec<String> = components_of(&mut conn, "comp")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.component_id)
+            .collect();
+        assert_eq!(left, ["h"]);
+
+        // The composite goes: its component is a plain image again.
+        delete_image(&mut conn, "comp").unwrap();
+        assert!(composites_of(&mut conn, "h").unwrap().is_empty());
+        assert!(get_image_by_id(&mut conn, "h").unwrap().is_some());
     }
 
     #[test]
