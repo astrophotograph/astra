@@ -417,6 +417,9 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             "/.well-known/kenning/binding/{did}",
             get(did_binding::well_known_binding),
         )
+        // A user subdomain as an atproto handle (identity.rs): answers only
+        // on a user host, which the rewrite layer passes through.
+        .route("/.well-known/atproto-did", get(identity::atproto_did))
         .nest("/api", api)
         // Magic-link sign-in for custodial viewers (magic_link.rs): public
         // by nature — the link *is* the credential. Static `/auth/...`

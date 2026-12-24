@@ -27,6 +27,7 @@ Prod recipes need `INCUS_PROJECT=astra`, `ASTRA_DEPLOY_DIR=$HOME/code/astrophoto
 - **Desktop shell:** Tauri 2 (Rust backend)
 - **Python bridge:** PyO3 for astronomy operations (astropy, plate solving, image processing)
 - **Hosted service:** the daemon (`astra_daemon`) serves astra.gallery from a self-hosted Incus VM via a cloudflared tunnel; see `docs/hosting.md`
+- **Host-aware daemon:** `src-tauri/src/daemon/host.rs` routes by `Host` header and serves opted-in users' public galleries on their own subdomain (`<username>.astra.gallery`)
 - **Downloads worker:** Cloudflare Worker for `astra.gallery/downloads/*` only (R2: tetra3 databases, installers)
 - **Viewer:** Preact-based single-HTML gallery viewer for sharing
 - **Database:** SQLite via Diesel ORM (in Tauri backend)

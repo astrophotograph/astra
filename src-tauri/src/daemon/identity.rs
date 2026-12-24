@@ -3,17 +3,22 @@
 //! records under `at://<did>/...`, so a user without a DID keeps publishing
 //! the legacy way. Minting the DID (and registering the daemon's app key in
 //! its document) happens out of band with `kenning mint`.
+//!
+//! Also here: `GET /.well-known/atproto-did`, which answers on a user
+//! subdomain with that user's linked DID, so the hostname can be verified
+//! as their handle.
 
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use diesel::prelude::*;
 use serde::Deserialize;
 
 use super::auth::AuthedUser;
+use super::host::UserHost;
 use super::DaemonState;
 use crate::db::schema::users;
 
@@ -111,13 +116,76 @@ pub async fn set_did(
     }
 }
 
+/// `GET /.well-known/atproto-did`: on a user subdomain, the DID linked to
+/// the account served there, as `text/plain` with nothing after it (the
+/// atproto convention; not every resolver trims). This is the half of
+/// handle verification the host can supply: `<label>.<base>` resolves to
+/// the DID. The handle only verifies once the user's DID document claims
+/// it too (`handles.rs`).
+///
+/// 404 everywhere else: on the apex and other non-user hosts (they are
+/// nobody's handle), and on a user host whose account has no DID. The
+/// rewrite layer resolves the host on every request, so disabling the
+/// subdomain or unlinking the DID takes effect on the next one.
+///
+/// The account is looked up by `username`, never by the hostname label: a
+/// custom label is not a username, and could be someone else's.
+pub async fn atproto_did(
+    State(state): State<Arc<DaemonState>>,
+    user_host: Option<Extension<UserHost>>,
+) -> Response {
+    let Some(Extension(UserHost { username, .. })) = user_host else {
+        return no_atproto_did();
+    };
+    let db = state.db.clone();
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let mut conn = db.get().map_err(|e| e.to_string())?;
+        users::table
+            .filter(users::username.eq(&username))
+            .select(users::did)
+            .first::<Option<String>>(&mut conn)
+            .optional()
+            .map(Option::flatten)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    let did = match lookup {
+        Ok(Ok(Some(did))) => did,
+        Ok(Ok(None)) => return no_atproto_did(),
+        Ok(Err(e)) => return super::api::internal("atproto_did", e),
+        Err(e) => return super::api::internal("atproto_did task", e.to_string()),
+    };
+    // Stored DIDs were parsed when linked; never hand out one that would
+    // not parse now.
+    let did = match kenning::Did::parse(&did) {
+        Ok(did) => did,
+        Err(e) => {
+            log::error!("atproto_did: stored DID does not parse: {e}");
+            return no_atproto_did();
+        }
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain"),
+            // Short, so linking or unlinking a DID shows up quickly.
+            (header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        did.as_str().to_string(),
+    )
+        .into_response()
+}
+
+fn no_atproto_did() -> Response {
+    (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::auth::mint_token;
     use crate::db::test_support::{insert_user, test_pool};
     use axum::body::{to_bytes, Body};
-    use axum::http::{header, Request};
+    use axum::http::Request;
     use tower::ServiceExt;
 
     async fn put_did(

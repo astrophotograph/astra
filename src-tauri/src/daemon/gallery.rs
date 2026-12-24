@@ -1681,4 +1681,153 @@ pub(crate) mod tests {
         let path = at_resolver_path(&signed.uri).unwrap();
         assert_eq!(location(&router, &path).await, "/@aliceh/blob");
     }
+
+    // ---- `/.well-known/atproto-did` on a user host (`identity.rs`) ----
+
+    const ATPROTO_DID_PATH: &str = "/.well-known/atproto-did";
+
+    fn header_str<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> &'a str {
+        headers.get(name).expect("header").to_str().unwrap()
+    }
+
+    async fn assert_no_atproto_did(router: &axum::Router, host: &str) {
+        let (status, headers, body) = get_on_host(router, host, ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("did:"),
+            "{host} leaked a DID"
+        );
+        // A user host that reaches the handler says not to cache the miss;
+        // an unknown host is refused before it by the rewrite layer.
+        if let Some(cache) = headers.get(header::CACHE_CONTROL) {
+            assert_eq!(cache, "no-store", "{host}");
+        }
+    }
+
+    /// The well-known document answers only on an opted-in user's host,
+    /// with exactly the linked DID, and stops as soon as the DID or the
+    /// subdomain goes away.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn atproto_did_is_served_only_on_the_users_host() {
+        let (f, router) = hosted(None).await;
+
+        // Opted in, no DID linked: nothing to assert.
+        let (status, headers, body) = get_on_host(&router, ALICE_HOST, ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(header_str(&headers, header::CACHE_CONTROL), "no-store");
+        assert!(body.is_empty());
+
+        link_did(&f);
+        let (status, headers, body) = get_on_host(&router, ALICE_HOST, ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header_str(&headers, header::CONTENT_TYPE), "text/plain");
+        assert_eq!(
+            header_str(&headers, header::CACHE_CONTROL),
+            "public, max-age=300"
+        );
+        // Exactly the DID: no newline, no padding.
+        assert_eq!(body, DID.as_bytes());
+
+        // The apex and other non-user hosts are nobody's handle, linked
+        // DID or not.
+        for host in [
+            "astra.test",
+            "staging.astra.test",
+            "127.0.0.1:27872",
+            "example.com",
+            "nobody.astra.test",
+        ] {
+            assert_no_atproto_did(&router, host).await;
+        }
+        let (status, _, body) = get(&router, ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "no Host header");
+        assert!(!String::from_utf8_lossy(&body).contains("did:"));
+
+        // Unlinking the DID shows on the next request: nothing is cached
+        // in the daemon.
+        diesel::update(users::table.find("alice"))
+            .set(users::did.eq(None::<String>))
+            .execute(&mut f.state.db.get().unwrap())
+            .unwrap();
+        assert_no_atproto_did(&router, ALICE_HOST).await;
+
+        // So does switching the subdomain off.
+        link_did(&f);
+        let (status, _, _) = get_on_host(&router, ALICE_HOST, ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::OK);
+        set_subdomain(&f, false, None);
+        assert_no_atproto_did(&router, ALICE_HOST).await;
+    }
+
+    /// With a custom label the DID is the account's, found by username:
+    /// a different account that happens to be named like the label must
+    /// never be the one asserted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn atproto_did_follows_the_account_not_the_label() {
+        let (f, router) = hosted(Some("deepfield")).await;
+        link_did(&f);
+        // Another account whose *username* is alice's label, with its own
+        // DID and no subdomain. `set_subdomain_label` refuses this pairing;
+        // the lookup must be right even so.
+        let other_did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz";
+        insert_user(&f.state.db, "mallory");
+        diesel::update(users::table.find("mallory"))
+            .set((
+                users::username.eq(Some("deepfield")),
+                users::did.eq(Some(other_did)),
+            ))
+            .execute(&mut f.state.db.get().unwrap())
+            .unwrap();
+
+        let (status, _, body) =
+            get_on_host(&router, "deepfield.astra.test", ATPROTO_DID_PATH).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, DID.as_bytes());
+
+        // The username host is not served once a custom label is set.
+        assert_no_atproto_did(&router, ALICE_HOST).await;
+    }
+
+    /// Existing handle verification picks the subdomain up unchanged: once
+    /// the DID document claims `at://<label>.<base>` and the host resolves
+    /// back to the DID, the profile shows it as the verified handle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn profile_shows_the_subdomain_as_the_verified_handle() {
+        let f = fixture().await;
+        set_subdomain(&f, true, None);
+        link_did(&f);
+        let state = Arc::new(DaemonState {
+            db: f.state.db.clone(),
+            hoardfs: f.state.hoardfs.clone(),
+            oidc: None,
+            limits: Default::default(),
+            session_key: [7u8; 32],
+            processing: Default::default(),
+            tetra3_db: None,
+            tetra3_cache: Default::default(),
+            uploads_dir: std::env::temp_dir().join("astra-test-uploads"),
+            signer: f.state.signer.clone(),
+            // The first verifying claim still wins when there are several.
+            handles: fake_handles(
+                vec!["aliceh.astra.test", "alice.example.com"],
+                HandleAnswer::Did(DID),
+            ),
+            mailer: Arc::new(crate::mail::LogMailer::default()),
+            magic: crate::daemon::magic_link::MagicLinkState::new("https://astra.test/"),
+        });
+        let router = crate::daemon::router(state);
+
+        for (host, uri) in [(ALICE_HOST, "/"), ("astra.test", "/@aliceh")] {
+            let page = html_on_host(&router, host, uri).await;
+            assert!(
+                page.contains(r#"<span class="handle">@aliceh.astra.test</span>"#),
+                "{host}{uri}"
+            );
+            assert!(!page.contains("alice.example.com"), "{host}{uri}");
+            assert!(
+                page.contains(&format!(r#"<code class="did">{DID}</code>"#)),
+                "{host}{uri}"
+            );
+        }
+    }
 }

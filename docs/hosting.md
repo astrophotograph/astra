@@ -73,8 +73,112 @@ dedicated VM with egress filtering so a compromise can't move laterally.
 | `/xrpc/com.atproto.repo.listRecords?repo=&collection=&limit=&cursor=&reverse=` | none (optional session/PAT for `circle:` records) | a page of one collection's records in rkey order, `limit` 1–100 (default 50), `cursor` = last rkey, present only while more exist. Each entry is `{uri, cid, value, envelope}` with `value` the stored record bytes and `envelope` the signature fields, so a mirror can verify a page on its own. Records the viewer may not read are omitted silently (a page may be short or empty and still carry a cursor). Unknown repo → 404 `RepoNotFound` |
 | `/xrpc/com.atproto.repo.listRecords?repo=&since=<seq>[&collection=][&limit=]` | none (optional session/PAT for `circle:` records) | the change feed: everything stored or removed after seq N, oldest first, as `{records, seq, cursor?}`. A live entry is `{uri, cid, value, envelope, seq}`, a removal is `{uri, seq, deleted: true}`. `seq` is how far the answer is complete (pass it as the next `since`); `cursor` is present only while more remain. `collection` is optional. Removals of `circle:` records are shown only to viewers who could read the record; a public record that turns private shows as removed to everyone else. Tombstones are kept 90 days: an older `since` → 400 `CursorExpired`, walk the collections again and resume from `describeRepo.seq`. `cursor`/`reverse` with `since` → 400 |
 | `/xrpc/com.atproto.repo.describeRepo?repo=` | none (optional session/PAT) | `{handle, did, didDoc: null, collections, handleIsCorrect, seq}`; `seq` is the repo's position in the change feed; `collections` are the NSIDs the viewer can read at least one record of; `handle` is the verified DID-document handle, else the username with `handleIsCorrect: false`. A user without a DID → 404 `RepoNotFound` |
+| `/.well-known/atproto-did` | none | on a user subdomain only: the DID linked to that account as `text/plain`, so the hostname can be a verified handle; 404 on every other host and for an account without a DID. See [User subdomains](#user-subdomains) |
 | `/auth/magic/request`, `/auth/magic/{token}`, `/auth/logout` | none (the link is the credential) | magic-link sign-in for custodial viewers, see below |
 | `/api/*` | bearer (PAT or OIDC JWT) or `astra_session` cookie | default-deny |
+
+## User subdomains
+
+A user who opts in gets their own hostname under the site's base host:
+`https://<username>.<base>/` is their profile and
+`https://<username>.<base>/<slug>` a gallery. It is a second address for
+the same pages, not a move: the path URLs `/@<username>/<slug>` on the
+main site keep working and are not redirected.
+
+The base host is the host of `ASTRA_PUBLIC_URL`. With that variable unset
+(or set to an IP address) the feature is inert and every
+request is treated as the main site.
+
+Opting in is per user: `PUT /api/me/subdomain {"enabled": true}`, which is
+the "Gallery address" card under Settings → Account in the web app. It
+answers 409 when the account has no username, when the username cannot be
+a hostname label, or when the server has no public URL. Once a user has
+opted in, the daemon hands out the subdomain address for their public
+galleries: the share link in the web app, the `url` field of
+`/api/galleries/recent`, and the `/at/...` resolver redirect. `circle:`
+galleries are always linked by their path URL on the main site.
+
+### Operator setup
+
+1. Deploy a daemon that has the host-aware front door
+   (`src-tauri/src/daemon/host.rs`) first. Until then a wildcard would
+   serve the main site on every subdomain.
+2. Add a proxied wildcard CNAME `*.<base>` pointing at the tunnel.
+3. In `/etc/cloudflared/config.yml`, add an ingress rule for
+   `hostname: "*.<base>"` with the same `service` as the main hostname,
+   above the catch-all rule, and restart the tunnel.
+
+cloudflared must forward the original `Host` header, which is its
+default; do not set `httpHostHeader` on that rule. The daemon decides
+everything from that header.
+
+### What a user host serves
+
+A user host is public only. The front door removes `Cookie` and
+`Authorization` from every request that arrives on one, so no handler
+sees a signed-in viewer there.
+
+| Request on a user host | Result |
+|---|---|
+| `/` | the user's profile |
+| `/<slug>` and everything under it | that gallery, when it is public or unlisted; a `circle:` gallery is 404 |
+| `/@<username>/...` for the host's own user | 308 to the same page without the prefix |
+| `/@<someone else>/...` | 307 to the main site |
+| `/healthz`, `/blob/...`, `/.well-known/...` | served as on the main site |
+| `GET /api/social/counts/...` | served (the follow count shown on gallery pages) |
+| anything else under `/api`, `/app`, `/auth`, `/xrpc`, `/at` | 307 to the main site for GET and HEAD, 404 for other methods |
+
+Sign-in, the web app and the API live on the main site only. Pages on a
+user host link to each other without the `/@<username>` prefix, and the
+follow control there is a link to the user's profile on the main site.
+
+A subdomain that no opted-in user holds answers 404 to everything. So
+does a name more than one label deep (`a.b.<base>`).
+
+### Which names get a subdomain
+
+A username gets a subdomain only if it is a valid DNS label by the
+username rules (2 to 32 lowercase letters, digits or `-`, starting and
+ending with a letter or digit) and is not reserved
+(`RESERVED_USERNAMES` in `src-tauri/src/db/tenancy.rs`). Usernames created
+before those rules may contain `_` or end in `-`; those accounts cannot
+opt in. A reserved label such as `staging.<base>` is treated as the main
+site, never as a user.
+
+A collection whose slug is one of the first path segments a user host
+keeps for itself (`healthz`, `blob`, `.well-known`, `api`, `app`, `auth`,
+`xrpc`, `at`) cannot be reached on the subdomain. It is linked by its
+path URL on the main site instead.
+
+### Custom labels
+
+An operator can serve an account on a label that differs from its
+username:
+
+```
+astra_daemon --set-subdomain <username> <label>
+astra_daemon --clear-subdomain <username>
+```
+
+The label must be a valid, unreserved DNS label and must not be another
+user's username or another user's label. The account is then served only
+on the custom label, not on its username. Setting a label does not
+enable the subdomain: the user still opts in themselves. There is no
+self-service way to set a label.
+
+### The subdomain as a handle
+
+`GET /.well-known/atproto-did` on a user host returns the DID linked to
+that account, as `text/plain` with nothing after it, so
+`<username>.<base>` (or the custom label) resolves to the user's DID
+with no DNS record of their own. It is 404 on the main site, on any host
+that is not an opted-in user's, and for an account with no linked DID.
+Unlinking the DID or switching the subdomain off takes effect on the
+next request.
+
+That is half of a handle. To have it verified and shown, the user adds
+`at://<username>.<base>` to `alsoKnownAs` in their DID document; see
+[Handle on the profile page](#handle-on-the-profile-page).
 
 ## Personal access tokens and the CLI
 
