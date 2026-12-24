@@ -23,6 +23,11 @@
 //!    desktop importer would have ([`fits_enrichment`]): header map into
 //!    `metadata`, target name as `summary`, exposure/frames/filter as
 //!    `description` — only where the client left them blank.
+//!
+//! With `session_log: true` the image is also filed into the observation
+//! log — the `astrolog` collection of the night it was taken
+//! ([`super::session_log`]) — at step 1 when the content is already here,
+//! otherwise at step 2 once the FITS headers have been read.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -35,6 +40,7 @@ use diesel::prelude::*;
 use serde::Deserialize;
 
 use super::auth::AuthedUser;
+use super::session_log::{self, SESSION_LOG_KEY};
 use super::DaemonState;
 use crate::commands::auto_import::{describe_stack, extract_target_name};
 use crate::commands::collections::fetch_owned_collection;
@@ -66,6 +72,12 @@ pub struct UploadImageBody {
     /// target-name hint for FITS files without an OBJECT header (ASI Air
     /// and SharpCap put the target in the directory name).
     source_path: Option<String>,
+    /// Also file the image into the observation log: the `astrolog`
+    /// collection of the night its `DATE-OBS` falls in, created on first
+    /// use ([`super::session_log`]). Independent of `collection_*`; an
+    /// image without an observation date is not filed.
+    #[serde(default)]
+    session_log: bool,
 }
 
 enum UploadError {
@@ -261,6 +273,9 @@ fn initial_metadata(body: &UploadImageBody, blob_id: &str) -> Result<Option<Stri
         value["source_path"] = serde_json::Value::String(path.to_string());
     }
     value[PENDING_HASH_KEY] = serde_json::Value::String(blob_id.to_string());
+    if body.session_log {
+        value[SESSION_LOG_KEY] = serde_json::Value::Bool(true);
+    }
     Ok(Some(value.to_string()))
 }
 
@@ -350,6 +365,31 @@ fn register(
             link(conn, cid, &id)?;
         }
 
+        // Observation log. Content already here has its headers in the
+        // row, so it is filed now; a row still waiting for its bytes
+        // carries the request forward to the asset route (a new row got
+        // the marker from `initial_metadata`, a pending one may predate
+        // this request).
+        let mut session = None;
+        if body.session_log && !created {
+            let stored: Option<String> = images::table
+                .find(&id)
+                .select(images::metadata)
+                .first(conn)?;
+            let mut value = stored
+                .as_deref()
+                .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            if present {
+                session = session_log::file_image(conn, user_id, &id, &value)?;
+            } else if let Some(obj) = value.as_object_mut() {
+                obj.insert(SESSION_LOG_KEY.to_string(), serde_json::Value::Bool(true));
+                diesel::update(images::table.find(&id))
+                    .set(images::metadata.eq(Some(value.to_string())))
+                    .execute(conn)?;
+            }
+        }
+
         Ok((
             status,
             serde_json::json!({
@@ -358,6 +398,8 @@ fn register(
                 "assetStatus": if present { "present" } else { "needed" },
                 "collectionId": collection_id,
                 "collectionCreated": collection_created,
+                "sessionCollectionId": session.as_ref().map(|s| s.collection_id.clone()),
+                "sessionDate": session.as_ref().map(|s| s.date.to_string()),
             }),
         ))
     })
@@ -502,6 +544,15 @@ pub(crate) mod tests {
 
     /// Minimal valid FITS: a 2×2 16-bit primary image with a few headers.
     pub(crate) fn tiny_fits(object: Option<&str>) -> Vec<u8> {
+        tiny_fits_with(object, None)
+    }
+
+    /// [`tiny_fits`] with a `DATE-OBS` card.
+    pub(crate) fn tiny_fits_dated(object: &str, date_obs: &str) -> Vec<u8> {
+        tiny_fits_with(Some(object), Some(date_obs))
+    }
+
+    fn tiny_fits_with(object: Option<&str>, date_obs: Option<&str>) -> Vec<u8> {
         let mut cards: Vec<String> = vec![
             "SIMPLE  =                    T".into(),
             "BITPIX  =                   16".into(),
@@ -514,6 +565,9 @@ pub(crate) mod tests {
         ];
         if let Some(object) = object {
             cards.push(format!("OBJECT  = '{object:<8}'"));
+        }
+        if let Some(date_obs) = date_obs {
+            cards.push(format!("DATE-OBS= '{date_obs}'"));
         }
         cards.push("END".into());
         let mut out = Vec::new();
@@ -994,6 +1048,300 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Register + PUT one file for `token`; returns (image id, register
+    /// response, asset response).
+    async fn upload_bytes(
+        router: &axum::Router,
+        token: &str,
+        filename: &str,
+        bytes: Vec<u8>,
+        session_log: bool,
+    ) -> (String, serde_json::Value, serde_json::Value) {
+        let hash = hash_of(&bytes);
+        let (status, reg) = register_json(
+            router,
+            token,
+            serde_json::json!({
+                "filename": filename,
+                "content_hash": hash,
+                "session_log": session_log,
+            }),
+        )
+        .await;
+        assert!(status.is_success(), "{reg}");
+        let id = reg["id"].as_str().unwrap().to_string();
+        if reg["assetStatus"] == "present" {
+            return (id, reg, serde_json::Value::Null);
+        }
+        let (status, stored) = send(
+            router,
+            "PUT",
+            &format!("/api/push/images/{id}/asset"),
+            token,
+            bytes,
+            &[(CONTENT_HASH_HEADER, hash.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        (id, reg, stored)
+    }
+
+    /// (name, template, image ids) of every collection `user` owns.
+    fn collections_of(
+        state: &DaemonState,
+        user: &str,
+    ) -> Vec<(String, Option<String>, Vec<String>)> {
+        use crate::db::schema::collection_images;
+        let mut conn = state.db.get().unwrap();
+        let rows: Vec<(String, String, Option<String>)> = collections::table
+            .filter(collections::user_id.eq(user))
+            .order(collections::name.asc())
+            .select((collections::id, collections::name, collections::template))
+            .load(&mut conn)
+            .unwrap();
+        rows.into_iter()
+            .map(|(id, name, template)| {
+                let mut members: Vec<String> = collection_images::table
+                    .filter(collection_images::collection_id.eq(&id))
+                    .select(collection_images::image_id)
+                    .load(&mut conn)
+                    .unwrap();
+                members.sort();
+                (name, template, members)
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_log_files_a_fits_under_its_night_once_the_bytes_land() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+
+        // 04:09 UTC on the 15th is the night of the 14th.
+        let (first, reg, stored) = upload_bytes(
+            &router,
+            &alice,
+            "IC 1848-H.fits",
+            tiny_fits_dated("IC 1848", "2026-12-15T04:09:52.877"),
+            true,
+        )
+        .await;
+        assert!(reg["sessionDate"].is_null(), "no headers at registration");
+        assert_eq!(stored["session_date"], "2026-12-14", "{stored}");
+        assert!(stored["session_collection_id"].is_string(), "{stored}");
+
+        // Same night, later frame: same session, no second collection.
+        let (second, _, stored) = upload_bytes(
+            &router,
+            &alice,
+            "IC 1848-O.fits",
+            tiny_fits_dated("IC 1848", "2026-12-15T05:30:00"),
+            true,
+        )
+        .await;
+        assert_eq!(stored["session_date"], "2026-12-14");
+
+        // Not asked for: stays out of the log. No date: nothing to file.
+        let (_, _, stored) = upload_bytes(
+            &router,
+            &alice,
+            "M42-H.fits",
+            tiny_fits_dated("M42", "2026-12-16T02:00:00"),
+            false,
+        )
+        .await;
+        assert!(stored["session_date"].is_null(), "{stored}");
+        let (_, _, stored) =
+            upload_bytes(&router, &alice, "undated.fit", tiny_fits(Some("M31")), true).await;
+        assert!(stored["session_date"].is_null(), "{stored}");
+
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(
+            collections_of(&state, "alice"),
+            vec![(
+                "2026-12-14".to_string(),
+                Some("astrolog".to_string()),
+                expected
+            )]
+        );
+
+        // The marker never outlives the upload.
+        let (_, image) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{first}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        let metadata = image["metadata"].as_str().unwrap();
+        assert!(!metadata.contains(SESSION_LOG_KEY), "{metadata}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_log_files_known_content_at_registration() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let fits = tiny_fits_dated("NGC 1499", "2026-11-05T05:07:23.371498");
+
+        let (id, _, _) = upload_bytes(&router, &alice, "Stacked.fit", fits.clone(), false).await;
+        assert!(collections_of(&state, "alice").is_empty());
+
+        // Same bytes again, now asking for the log: filed on the spot,
+        // and a third time changes nothing.
+        for _ in 0..2 {
+            let (again, reg, _) =
+                upload_bytes(&router, &alice, "Stacked.fit", fits.clone(), true).await;
+            assert_eq!(again, id);
+            assert_eq!(reg["assetStatus"], "present");
+            assert_eq!(reg["sessionDate"], "2026-11-04", "{reg}");
+        }
+        assert_eq!(
+            collections_of(&state, "alice"),
+            vec![(
+                "2026-11-04".to_string(),
+                Some("astrolog".to_string()),
+                vec![id]
+            )]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_log_request_survives_a_pending_registration() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let fits = tiny_fits_dated("M 33", "2026-11-02T02:58:39");
+        let hash = hash_of(&fits);
+
+        // Registered without the log, bytes never sent …
+        let (status, first) = register_json(
+            &router,
+            &alice,
+            serde_json::json!({ "filename": "M33.fit", "content_hash": hash }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        // … then the retry asks for it: same row, filed when bytes land.
+        let (id, reg, stored) = upload_bytes(&router, &alice, "M33.fit", fits, true).await;
+        assert_eq!(id, first["id"].as_str().unwrap());
+        assert_eq!(reg["created"], false);
+        assert_eq!(stored["session_date"], "2026-11-01", "{stored}");
+        assert_eq!(collections_of(&state, "alice").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_files_unfiled_visible_images_and_is_repeatable() {
+        let (state, _tmp, alice, bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+
+        let (a1, _, _) = upload_bytes(
+            &router,
+            &alice,
+            "a1.fit",
+            tiny_fits_dated("M 31", "2026-11-06T02:10:20"),
+            false,
+        )
+        .await;
+        let (a2, _, _) = upload_bytes(
+            &router,
+            &alice,
+            "a2.fit",
+            tiny_fits_dated("M 45", "2026-11-06T04:27:43"),
+            false,
+        )
+        .await;
+        let (a3, _, _) = upload_bytes(
+            &router,
+            &alice,
+            "a3.fit",
+            tiny_fits_dated("M 42", "2026-11-04T07:40:01"),
+            false,
+        )
+        .await;
+        // Hidden on purpose, undated, and someone else's: all left alone.
+        let (hidden, _, _) = upload_bytes(
+            &router,
+            &alice,
+            "hidden.fit",
+            tiny_fits_dated("M 1", "2026-11-06T03:00:00"),
+            false,
+        )
+        .await;
+        diesel::update(images::table.find(&hidden))
+            .set(images::hidden.eq(true))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+        upload_bytes(&router, &alice, "preview.png", tiny_png(9), false).await;
+        upload_bytes(
+            &router,
+            &bob,
+            "bob.fit",
+            tiny_fits_dated("M 13", "2026-11-06T02:00:00"),
+            false,
+        )
+        .await;
+
+        let backfill = |body: serde_json::Value| {
+            let router = router.clone();
+            let alice = alice.clone();
+            async move {
+                send(
+                    &router,
+                    "POST",
+                    "/api/session-log/backfill",
+                    &alice,
+                    body.to_string().into_bytes(),
+                    &[],
+                )
+                .await
+            }
+        };
+
+        let (status, dry) = backfill(serde_json::json!({ "dry_run": true })).await;
+        assert_eq!(status, StatusCode::OK, "{dry}");
+        assert_eq!(dry["filed"], 3, "{dry}");
+        assert_eq!(dry["withoutDate"], 1, "{dry}");
+        assert_eq!(dry["collectionsCreated"], 2, "{dry}");
+        assert!(
+            collections_of(&state, "alice").is_empty(),
+            "dry run writes nothing"
+        );
+
+        let (status, bad) = backfill(serde_json::json!({ "since": "November" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        let (_, future) = backfill(serde_json::json!({ "since": "2999-01-01" })).await;
+        assert_eq!(future["filed"], 0, "{future}");
+
+        let (status, done) = backfill(serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["filed"], 3, "{done}");
+        assert_eq!(done["collectionsCreated"], 2, "{done}");
+        let mut night = vec![a1, a2];
+        night.sort();
+        assert_eq!(
+            collections_of(&state, "alice"),
+            vec![
+                (
+                    "2026-11-03".to_string(),
+                    Some("astrolog".to_string()),
+                    vec![a3]
+                ),
+                (
+                    "2026-11-05".to_string(),
+                    Some("astrolog".to_string()),
+                    night
+                ),
+            ]
+        );
+        assert!(collections_of(&state, "bob").is_empty());
+
+        let (_, again) = backfill(serde_json::json!({})).await;
+        assert_eq!(again["filed"], 0, "{again}");
+        assert_eq!(collections_of(&state, "alice").len(), 2);
     }
 
     #[test]

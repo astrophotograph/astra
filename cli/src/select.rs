@@ -80,7 +80,9 @@ pub fn is_subframe(path: &Path) -> bool {
 }
 
 /// Stacked output: in a `Stacked/` directory, or `Stack_`/`Stacked_`
-/// prefixed, or "stacked" anywhere in the name. Seestar thumbnails
+/// prefixed, or "stacked" anywhere in the name, or a N.I.N.A. / PINS live
+/// stack (`LiveStack/…/<target>-<filter>.fits`; the frames it is fed from
+/// sit in `LiveStack/temp/` and are not stacks). Seestar thumbnails
 /// (`*_thn.jpg`) are never stacked images.
 pub fn is_stacked(path: &Path) -> bool {
     let p = lower_path(path);
@@ -93,6 +95,16 @@ pub fn is_stacked(path: &Path) -> bool {
         || n.starts_with("stacked")
         || n.contains("stacked")
         || n.contains("_stack.")
+        || is_live_stack(&p)
+}
+
+/// `p` is a lowercased, `/`-separated path under a `LiveStack/` directory
+/// other than its `temp/` working area.
+fn is_live_stack(p: &str) -> bool {
+    match p.rfind("/livestack/") {
+        Some(at) => !p[at + "/livestack/".len()..].starts_with("temp/"),
+        None => false,
+    }
 }
 
 /// What a directory walk keeps: stacked frames, or with `all` any image
@@ -181,6 +193,24 @@ mod tests {
         )));
         assert!(!is_stacked(&p("/data/Dark/Dark_10s.fit")));
         assert!(!is_stacked(&p("/data/notes.txt")));
+    }
+
+    #[test]
+    fn live_stacks_are_stacked_but_their_working_frames_are_not() {
+        assert!(is_stacked(&p("/pins/LiveStack/stacks/IC 1848-H.fits")));
+        assert!(is_stacked(&p("/pins/Livestack/SH2-240-R_OSC.fits")));
+        assert!(wanted(&p("/pins/LiveStack/stacks/IC 1848-H.fits"), FITS));
+        // The composite is a stack too, but not an original.
+        assert!(is_stacked(&p("/pins/LiveStack/stacks/IC 1848-RGB.png")));
+        assert!(!wanted(&p("/pins/LiveStack/stacks/IC 1848-RGB.png"), FITS));
+        // Frames being fed to the stacker, a half-written stack, raw subs.
+        assert!(!is_stacked(&p(
+            "/pins/LiveStack/temp/af60b71e/2026-12-17_20-11-43_H_-10.10_90.00s_Sh2-223_0068.fits"
+        )));
+        assert!(!is_stacked(&p("/pins/LiveStack/stacks/Sh2-223-H.fits.tmp")));
+        assert!(!is_stacked(&p(
+            "/pins/2026-12-17/LIGHT/2026-12-17_22-00-08_H_-9.90_90.00s_IC 444_0105.xisf"
+        )));
     }
 
     #[test]

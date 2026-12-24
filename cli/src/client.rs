@@ -65,6 +65,10 @@ pub struct Register<'a> {
     pub collection_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_path: Option<&'a str>,
+    /// Also file the image into the observation log (the collection of
+    /// the night it was taken). Servers that predate it ignore the field.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub session_log: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,12 +80,36 @@ pub struct Registered {
     pub asset_status: String,
     pub collection_id: Option<String>,
     pub collection_created: bool,
+    /// Night the image was filed under (`YYYY-MM-DD`), when the server
+    /// already held the content and could date it at registration.
+    #[serde(default)]
+    pub session_date: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AssetStored {
     /// "stored" | "skipped"
     pub status: String,
+    /// Night the image was filed under, once its headers were read.
+    #[serde(default)]
+    pub session_date: Option<String>,
+}
+
+/// `POST /api/session-log/backfill` response.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Backfill {
+    pub filed: usize,
+    pub without_date: usize,
+    pub collections_created: usize,
+    pub sessions: Vec<BackfillSession>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BackfillSession {
+    pub date: String,
+    pub created: bool,
+    pub images: usize,
 }
 
 /// An image found by `GET /api/upload/images/by-hash/{hash}`.
@@ -191,6 +219,19 @@ impl Client {
             .send()
             .map_err(|e| anyhow!("{} unreachable: {e}", self.base))?;
         Self::parse(resp, "registering image")
+    }
+
+    /// File images that sit in no observing session into the observation
+    /// log, by the night each was taken.
+    pub fn backfill_session_log(&self, since: Option<&str>, dry_run: bool) -> Result<Backfill> {
+        let resp = self
+            .http
+            .post(self.url("/api/session-log/backfill"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "dry_run": dry_run, "since": since }))
+            .send()
+            .map_err(|e| anyhow!("{} unreachable: {e}", self.base))?;
+        Self::parse(resp, "filing into the observation log")
     }
 
     /// The caller's image whose stored bytes have this blake3, if any.

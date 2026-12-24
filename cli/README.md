@@ -27,8 +27,9 @@ PAT callers, so revoke it from the browser.
 
 Explicit file arguments are always uploaded. Directories are filtered to
 **stacked images** using the desktop importer's rules: files in a
-`Stacked/` directory, `Stack_*` / `Stacked_*` names, or "stacked" in the
-name; `.fit/.fits/.fts/.xisf/.jpg/.png/.tif`. Calibration frames, raw
+`Stacked/` directory, `Stack_*` / `Stacked_*` names, "stacked" in the
+name, or a N.I.N.A. / PINS live stack (anything under `LiveStack/` except
+its `temp/` working frames); `.fit/.fits/.fts/.xisf/.jpg/.png/.tif`. Calibration frames, raw
 subframes (`Light_*`, `frame_*`, Seestar `*_sub/`) and Seestar `_thn.jpg`
 thumbnails are skipped. `--all` widens this to every image that is not a
 calibration frame or subframe.
@@ -44,10 +45,32 @@ Options on `upload` and `watch`:
 | `--visibility` | `private` (default), `unlisted`, `public`. |
 | `--all` | Accept any image file in directories, not only stacked ones. |
 | `--fits-only` | Send only FITS/XISF originals. JPG/PNG/TIFF are skipped everywhere, even when named explicitly, and are not attached as renditions. |
+| `--no-session-log` | Do not file uploads into the Observation Log (see below). |
 | `--no-pair` | Upload a JPG/PNG/TIFF with a same-name FITS beside it as its own image instead of attaching it as that image's processed rendition. |
 | `-n, --dry-run` | List what would be sent. |
 | `--force` | Ignore the local ledger (the server still dedups identical bytes). |
 | `--chunk-mb MIB` | Files larger than this are sent in parts of this size (default 64; `ASTRA_CHUNK_MB`). Keep it under 100 behind Cloudflare, which refuses larger request bodies with 413. `0` disables chunking. |
+
+## Observation Log
+
+Every FITS upload is also filed into the Observation Log: the session
+collection of the night it was taken, named `YYYY-MM-DD` and created on
+first use. The night comes from the `DATE-OBS` header (UTC); a frame
+taken before 12:00 UTC belongs to the previous date, which keeps one
+evening-to-dawn run in the Americas under one date. This is on top of any
+`--collection`, and an image without an observation date (a JPEG, a FITS
+with no `DATE-OBS`) is not filed. `--no-session-log` turns it off.
+
+Images that were uploaded before this existed, or with the flag off, can
+be filed afterwards:
+
+```
+astra-cli backfill-log -n                    # what would be filed
+astra-cli backfill-log --since 2026-11-01    # file them
+```
+
+It files every visible image that has an observation date and is in no
+session yet. Hidden images are left alone, and repeating it is harmless.
 
 ## Idempotence
 

@@ -521,7 +521,8 @@ async fn store_asset(
         // gets what the desktop importer would have recorded; a desktop
         // push already carries the header map and is left alone.
         let enrichment = super::upload::fits_enrichment(&image, &body);
-        let metadata = {
+        let mut wants_session = false;
+        let metadata_value = {
             let mut value = image
                 .metadata
                 .as_deref()
@@ -535,13 +536,17 @@ async fn store_asset(
                     }
                 }
                 obj.remove(super::upload::PENDING_HASH_KEY);
+                wants_session = obj
+                    .remove(super::session_log::SESSION_LOG_KEY)
+                    .is_some_and(|v| v.as_bool() == Some(true));
                 obj.insert(
                     "hoardfs".to_string(),
                     serde_json::json!({ "hfs_path": hfs_path }),
                 );
             }
-            value.to_string()
+            value
         };
+        let metadata = metadata_value.to_string();
         let blank = |s: &Option<String>| s.as_deref().map_or(true, |s| s.trim().is_empty());
         let summary = match &enrichment {
             Some(e) if blank(&image.summary) && e.summary.is_some() => e.summary.clone(),
@@ -563,6 +568,18 @@ async fn store_asset(
             ))
             .execute(&mut conn)
             .map_err(|e| e.to_string())?;
+        // The upload asked for the observation log and the headers are in
+        // hand now: file the image under its night. Never fails the put —
+        // the bytes are stored, and the backfill route can file it later.
+        let session = if wants_session {
+            super::session_log::file_image(&mut conn, &user_id, &image.id, &metadata_value)
+                .unwrap_or_else(|e| {
+                    log::warn!("put_image_asset: session filing for {}: {e}", image.id);
+                    None
+                })
+        } else {
+            None
+        };
         // The put regenerated the renditions of `stored_blob` (a re-push
         // of already-known content rewrites them in place): forget their
         // cached digests so the re-sign below hashes the bytes it has.
@@ -595,6 +612,8 @@ async fn store_asset(
             "status": "stored",
             "blob_id": stored_blob,
             "resigned_collections": resigned,
+            "session_collection_id": session.as_ref().map(|s| s.collection_id.clone()),
+            "session_date": session.as_ref().map(|s| s.date.to_string()),
         }))
         .into_response())
     })

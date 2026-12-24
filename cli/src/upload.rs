@@ -94,6 +94,7 @@ pub fn upload_one(
         collection_id: opts.collection_id.as_deref(),
         collection_name: opts.collection.as_deref(),
         source_path: Some(&source_path),
+        session_log: !opts.no_session_log,
     })?;
 
     let where_ = match (&registered.collection_id, registered.collection_created) {
@@ -107,10 +108,17 @@ pub fn upload_one(
         _ => String::new(),
     };
 
+    let session = |date: &Option<String>| {
+        date.as_deref()
+            .map(|d| format!("  → session {d}"))
+            .unwrap_or_default()
+    };
+
     let status = if registered.asset_status == "present" {
         println!(
-            "= {display}  (server already has it: {}){where_}",
-            registered.id
+            "= {display}  (server already has it: {}){where_}{}",
+            registered.id,
+            session(&registered.session_date)
         );
         Status::Reused
     } else {
@@ -121,8 +129,10 @@ pub fn upload_one(
             "existing"
         };
         println!(
-            "+ {display}  ({} {kind} image {}){where_}",
-            stored.status, registered.id
+            "+ {display}  ({} {kind} image {}){where_}{}",
+            stored.status,
+            registered.id,
+            session(&stored.session_date)
         );
         Status::Uploaded
     };

@@ -49,6 +49,7 @@ pub mod process;
 pub mod records;
 pub mod rendition;
 pub mod session;
+pub mod session_log;
 pub mod signed_edges;
 pub mod social_events;
 pub mod social_routes;
@@ -264,6 +265,12 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         // hash, then PUT the bytes through /push/images/{id}/asset.
         .route("/upload/images", axum::routing::post(upload::create_upload))
         .route("/upload/images/by-hash/{hash}", get(upload::lookup_by_hash))
+        // Observation-log filing for images uploaded before uploads filed
+        // themselves (session_log.rs).
+        .route(
+            "/session-log/backfill",
+            axum::routing::post(session_log::backfill_route),
+        )
         .route("/library/tags", get(api::library_tags))
         .route("/library/cameras", get(api::library_cameras))
         .route("/library/stats", get(api::library_stats))

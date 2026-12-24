@@ -93,6 +93,18 @@ enum Command {
         #[arg(long)]
         tool: Option<String>,
     },
+    /// File images that are in no observing session into the Observation
+    /// Log, by the night each was taken. For images uploaded before
+    /// uploads filed themselves; hidden images and images without an
+    /// observation date are left alone. Safe to repeat.
+    BackfillLog {
+        /// Only images added to the library on or after this date.
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        since: Option<String>,
+        /// Show what would be filed without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Watch a directory and upload stacked images as they appear.
     Watch {
         /// Directory to watch (recursively).
@@ -153,6 +165,12 @@ pub struct UploadOpts {
     /// entirely — not uploaded, and not attached as renditions either.
     #[arg(long)]
     fits_only: bool,
+    /// Do not file uploads into the Observation Log. By default every
+    /// FITS upload is also added to the session collection of the night
+    /// its DATE-OBS falls in (created on first use), on top of any
+    /// --collection.
+    #[arg(long)]
+    no_session_log: bool,
 }
 
 impl UploadOpts {
@@ -253,6 +271,31 @@ fn run() -> Result<()> {
             let client = client::Client::new(&creds);
             let mut ledger = ledger::Ledger::open(&creds.server)?;
             attach::attach(&client, &mut ledger, &file, to.as_deref(), tool.as_deref())
+        }
+        Command::BackfillLog { since, dry_run } => {
+            let creds = config::resolve(&config_path, cli.server, cli.token)?;
+            let report =
+                client::Client::new(&creds).backfill_session_log(since.as_deref(), dry_run)?;
+            for s in &report.sessions {
+                println!(
+                    "{} {}  {} image{}{}",
+                    if dry_run { "?" } else { "+" },
+                    s.date,
+                    s.images,
+                    if s.images == 1 { "" } else { "s" },
+                    if s.created { "  (new session)" } else { "" }
+                );
+            }
+            println!(
+                "{} {} into {} session{} ({} new); {} without an observation date left unfiled",
+                report.filed,
+                if dry_run { "would be filed" } else { "filed" },
+                report.sessions.len(),
+                if report.sessions.len() == 1 { "" } else { "s" },
+                report.collections_created,
+                report.without_date
+            );
+            Ok(())
         }
         Command::Watch {
             dir,
