@@ -476,6 +476,115 @@ pub fn looks_like_fits(bytes: &[u8]) -> bool {
     bytes.len() >= 2880 && bytes.starts_with(b"SIMPLE  =")
 }
 
+/// Why the primary header of a FITS file cannot describe the bytes that
+/// carry it, if it cannot. `None` for bytes that are not FITS and for a
+/// header that is self-consistent.
+///
+/// Checked before an asset is stored: the FITS readers downstream (fitrs,
+/// processinator) panic on some malformed headers, and a file whose header
+/// is wrong cannot be previewed, solved or processed anyway. Seen in the
+/// wild: a live-stack writer that put `NAXIS1 = 12919261629376`,
+/// `NAXIS2 = 0` on a 3008×3008 frame.
+pub fn fits_header_problem(bytes: &[u8]) -> Option<String> {
+    if !looks_like_fits(bytes) {
+        return None;
+    }
+    // Far beyond any real header; keeps a FITS-looking blob without an
+    // END card from being scanned to its last byte.
+    const MAX_CARDS: usize = 36 * 2000;
+
+    let mut bitpix: Option<Result<i64, String>> = None;
+    let mut naxis: Option<Result<i64, String>> = None;
+    let mut axes: HashMap<usize, Result<i64, String>> = HashMap::new();
+    let mut end_card = None;
+    for (index, card) in bytes.chunks_exact(80).take(MAX_CARDS).enumerate() {
+        let key = String::from_utf8_lossy(&card[..8]);
+        let key = key.trim_end();
+        if key == "END" {
+            end_card = Some(index);
+            break;
+        }
+        if &card[8..10] != b"= " {
+            continue;
+        }
+        let integer = || {
+            let text = String::from_utf8_lossy(&card[10..]);
+            let text = text.split('/').next().unwrap_or("").trim().to_string();
+            text.parse::<i64>().map_err(|_| text)
+        };
+        match key {
+            "BITPIX" => bitpix = Some(integer()),
+            "NAXIS" => naxis = Some(integer()),
+            _ => {
+                if let Some(n) = key
+                    .strip_prefix("NAXIS")
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    axes.insert(n, integer());
+                }
+            }
+        }
+    }
+
+    let Some(end_card) = end_card else {
+        return Some("the header has no END card".to_string());
+    };
+    let bitpix = match bitpix {
+        Some(Ok(b)) if [8, 16, 32, 64, -32, -64].contains(&b) => b,
+        Some(Ok(b)) => return Some(format!("BITPIX = {b} is not a FITS pixel type")),
+        Some(Err(raw)) => return Some(format!("BITPIX = {raw} is not an integer")),
+        None => return Some("the header has no BITPIX".to_string()),
+    };
+    let naxis = match naxis {
+        Some(Ok(n)) if (0..=999).contains(&n) => n as usize,
+        Some(Ok(n)) => return Some(format!("NAXIS = {n} is out of range")),
+        Some(Err(raw)) => return Some(format!("NAXIS = {raw} is not an integer")),
+        None => return Some("the header has no NAXIS".to_string()),
+    };
+    let mut lengths = Vec::with_capacity(naxis);
+    for n in 1..=naxis {
+        match axes.get(&n) {
+            Some(Ok(len)) if *len >= 0 => lengths.push(*len as u64),
+            Some(Ok(len)) => return Some(format!("NAXIS{n} = {len} is negative")),
+            Some(Err(raw)) => return Some(format!("NAXIS{n} = {raw} is not an integer")),
+            None => return Some(format!("NAXIS = {naxis} but the header has no NAXIS{n}")),
+        }
+    }
+    // An empty primary HDU (NAXIS = 0, data in extensions) is fine, and so
+    // is the random-groups convention (NAXIS1 = 0). An image with one axis
+    // of length zero beside real ones has no pixels.
+    if lengths.first().is_some_and(|first| *first != 0) {
+        if let Some(n) = lengths.iter().position(|len| *len == 0) {
+            let described = lengths
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(" x ");
+            return Some(format!(
+                "NAXIS{} = 0, so the header describes an image with no pixels ({described})",
+                n + 1
+            ));
+        }
+    }
+    let header_len = ((end_card + 1) * 80).div_ceil(2880) as u64 * 2880;
+    let available = (bytes.len() as u64).saturating_sub(header_len);
+    if naxis == 0 || lengths[0] == 0 {
+        // No primary image to size (random groups are sized by GCOUNT /
+        // PCOUNT, which nothing here reads).
+        return None;
+    }
+    match lengths
+        .iter()
+        .try_fold(bitpix.unsigned_abs() / 8, |acc, len| acc.checked_mul(*len))
+    {
+        None => Some("the header describes more data than any file holds".to_string()),
+        Some(need) if need > available => Some(format!(
+            "the header describes {need} bytes of image data but the file holds {available}"
+        )),
+        Some(_) => None,
+    }
+}
+
 /// Parse the FITS headers of an asset that arrived for `image` and derive
 /// the fields the desktop importer fills. `None` when the bytes are not
 /// FITS or the row already carries headers (a desktop push sends the
@@ -499,10 +608,15 @@ pub fn fits_enrichment(image: &Image, bytes: &[u8]) -> Option<FitsEnrichment> {
         .tempfile()
         .ok()?;
     std::io::Write::write_all(&mut tmp, bytes).ok()?;
-    let parsed = match parse_fits_metadata(tmp.path()) {
-        Ok(m) => m,
-        Err(e) => {
+    // The reader panics on some malformed headers; enrichment is optional.
+    let parsed = match std::panic::catch_unwind(|| parse_fits_metadata(tmp.path())) {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => {
             log::warn!("fits enrichment for {}: {e}", image.id);
+            return None;
+        }
+        Err(_) => {
+            log::warn!("fits enrichment for {}: header parse panicked", image.id);
             return None;
         }
     };
@@ -550,6 +664,28 @@ pub(crate) mod tests {
     /// [`tiny_fits`] with a `DATE-OBS` card.
     pub(crate) fn tiny_fits_dated(object: &str, date_obs: &str) -> Vec<u8> {
         tiny_fits_with(Some(object), Some(date_obs))
+    }
+
+    /// A FITS file with the header a buggy live-stack writer produced:
+    /// real pixel data behind `NAXIS1 = 12919261629376`, `NAXIS2 = 0`.
+    /// fitrs panics on it.
+    pub(crate) fn malformed_fits() -> Vec<u8> {
+        let mut out = Vec::new();
+        for card in [
+            "SIMPLE  =                    T / file does conform to FITS standard",
+            "BITPIX  =                  -32 / number of bits per data pixel",
+            "NAXIS   =                    2 / number of data axes",
+            "NAXIS1  =       12919261629376 / length of data axis 1",
+            "NAXIS2  =                    0 / length of data axis 2",
+            "DATE-OBS= '2026-11-29T03:47:35.705' / Time of observation (UTC)",
+            "OBJECT  = 'SH2-240 '           / Name of the object of interest",
+            "END",
+        ] {
+            out.extend(format!("{card:<80}").into_bytes());
+        }
+        out.resize(2880, b' ');
+        out.resize(2880 * 2, 0);
+        out
     }
 
     fn tiny_fits_with(object: Option<&str>, date_obs: Option<&str>) -> Vec<u8> {
@@ -1342,6 +1478,109 @@ pub(crate) mod tests {
         let (_, again) = backfill(serde_json::json!({})).await;
         assert_eq!(again["filed"], 0, "{again}");
         assert_eq!(collections_of(&state, "alice").len(), 2);
+    }
+
+    #[test]
+    fn fits_header_problem_spots_headers_that_do_not_fit_their_file() {
+        assert_eq!(fits_header_problem(&tiny_fits(Some("M42"))), None);
+        assert_eq!(fits_header_problem(&tiny_png(1)), None, "not FITS");
+
+        let problem = fits_header_problem(&malformed_fits()).unwrap();
+        assert!(problem.contains("NAXIS2 = 0"), "{problem}");
+
+        // A header for a 2000 x 2000 frame on a two-block file.
+        let truncated = String::from_utf8(tiny_fits(Some("M42")))
+            .unwrap()
+            .replace(
+                "NAXIS1  =                    2",
+                "NAXIS1  =                 2000",
+            )
+            .replace(
+                "NAXIS2  =                    2",
+                "NAXIS2  =                 2000",
+            )
+            .into_bytes();
+        let problem = fits_header_problem(&truncated).unwrap();
+        assert!(problem.contains("8000000 bytes"), "{problem}");
+
+        // An empty primary HDU is a normal multi-extension file.
+        let empty_primary = String::from_utf8(tiny_fits(None))
+            .unwrap()
+            .replace(
+                "NAXIS   =                    2",
+                "NAXIS   =                    0",
+            )
+            .into_bytes();
+        assert_eq!(fits_header_problem(&empty_primary), None);
+
+        let mut no_end = b"SIMPLE  =                    T".to_vec();
+        no_end.resize(2880 * 2, b' ');
+        assert_eq!(
+            fits_header_problem(&no_end).as_deref(),
+            Some("the header has no END card")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn malformed_fits_is_refused_and_leaves_storage_usable() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let bad = malformed_fits();
+        let hash = hash_of(&bad);
+
+        let (status, reg) = register_json(
+            &router,
+            &alice,
+            serde_json::json!({
+                "filename": "SH2-240-R_OSC.fits",
+                "content_hash": hash,
+                "session_log": true,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{reg}");
+        let id = reg["id"].as_str().unwrap().to_string();
+
+        let (status, refused) = send(
+            &router,
+            "PUT",
+            &format!("/api/push/images/{id}/asset"),
+            &alice,
+            bad,
+            &[(CONTENT_HASH_HEADER, hash.as_str())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["error"], "malformed FITS");
+        assert!(
+            refused["message"].as_str().unwrap().contains("NAXIS2 = 0"),
+            "{refused}"
+        );
+
+        // The row registered for it is gone, nothing was filed …
+        let (status, _) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(collections_of(&state, "alice").is_empty());
+
+        // … and the next upload goes through: storage is not poisoned.
+        let (_, _, stored) = upload_bytes(
+            &router,
+            &alice,
+            "good.fit",
+            tiny_fits_dated("M 42", "2026-11-29T03:47:35"),
+            true,
+        )
+        .await;
+        assert_eq!(stored["status"], "stored", "{stored}");
+        assert_eq!(stored["session_date"], "2026-11-28");
     }
 
     #[test]

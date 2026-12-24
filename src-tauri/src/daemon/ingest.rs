@@ -487,6 +487,36 @@ async fn store_asset(
                 .into_response());
         };
 
+        // A FITS file whose header does not describe its own bytes is
+        // turned away before it reaches storage: nothing downstream can
+        // read it, and the readers panic on some of these. A row that was
+        // registered only to receive this content goes with it, so a
+        // refused upload leaves no empty image behind.
+        if let Some(problem) = super::upload::fits_header_problem(&body) {
+            let awaiting_this = image.blob_id.is_none()
+                && image
+                    .metadata
+                    .as_deref()
+                    .is_some_and(|m| m.contains(super::upload::PENDING_HASH_KEY));
+            if awaiting_this {
+                crate::db::repository::delete_image(&mut conn, &image.id)
+                    .map_err(|e| e.to_string())?;
+            }
+            log::warn!(
+                "put_image_asset: refused malformed FITS for {} ({}): {problem}",
+                image.id,
+                image.filename
+            );
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "malformed FITS",
+                    "message": format!("malformed FITS header: {problem}"),
+                })),
+            )
+                .into_response());
+        }
+
         // Idempotent re-push: the image already holds exactly this content.
         if image.blob_id.as_deref() == Some(&computed.to_string()) {
             return Ok(Json(serde_json::json!({

@@ -41,6 +41,29 @@ impl VariantGenerator for FitsVariantGenerator {
         _source_type: &str,
         quality: &Quality,
     ) -> HoardResult<Option<VariantOutput>> {
+        // HoardFS runs generators while the caller holds the volume lock.
+        // The FITS reader panics on headers it cannot make sense of (a
+        // writer bug is enough: NAXIS1 = 12919261629376, NAXIS2 = 0), and
+        // a panic here would poison that lock and take storage down for
+        // every user until a restart. A file we cannot render is only a
+        // failed rendition.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.generate_sync(source, quality)
+        }))
+        .unwrap_or_else(|_| {
+            Err(hoardfs_core::HoardError::Backend(
+                "FITS decode panicked (malformed file?)".to_string(),
+            ))
+        })
+    }
+}
+
+impl FitsVariantGenerator {
+    fn generate_sync(
+        &self,
+        source: &[u8],
+        quality: &Quality,
+    ) -> HoardResult<Option<VariantOutput>> {
         // Only generate Thumbnail and Preview
         let max_dim = match quality {
             Quality::Thumbnail => 256u32,
@@ -120,5 +143,21 @@ impl VariantGenerator for FitsVariantGenerator {
             height: out_h,
             metadata: None,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HoardFS calls generators under the volume lock: a reader panic
+    /// must come back as a failed rendition, not unwind through it.
+    #[tokio::test]
+    async fn a_header_the_reader_panics_on_is_an_error_not_a_panic() {
+        let bad = crate::daemon::upload::tests::malformed_fits();
+        let result = FitsVariantGenerator::new()
+            .generate(&bad, "image/fits", &Quality::Preview)
+            .await;
+        assert!(result.is_err(), "malformed FITS must not render");
     }
 }
