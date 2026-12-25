@@ -391,6 +391,11 @@ export const imageApi = {
   getStretchData: (id: string, maxDim?: number, gradient?: boolean) =>
     invoke<ArrayBuffer>("get_stretch_data", { id, maxDim, gradient }),
 
+  /** Web: draw a composite again with this look (a stretchinator view, or
+   *  a palette name) and replace its preview. Answers the image. */
+  renderComposite: (id: string, look: { view?: unknown; palette?: string }) =>
+    invoke<Image>("render_composite", { id, ...look }),
+
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),
 

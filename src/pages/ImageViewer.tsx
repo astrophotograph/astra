@@ -32,6 +32,8 @@ import { isSolveWcs, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
 import { StretchPreview } from "@/components/StretchPreview";
+import { CompositeEditor } from "@/components/CompositeEditor";
+import { compositeView, isComposite } from "@/lib/composites";
 import { useSettings } from "@/hooks/useSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -769,6 +771,27 @@ export default function ImageViewerPage() {
     }
   };
 
+  /** Draw the composite again with the editor's view. True when it did. */
+  const handleRenderComposite = async (view: unknown): Promise<boolean> => {
+    if (!image) return false;
+    setIsRegenerating(true);
+    try {
+      await imageApi.renderComposite(image.id, { view });
+      toast.success("Composite rendered");
+      await reloadServedPreview();
+      return true;
+    } catch (e) {
+      toast.error(
+        e instanceof HttpError && e.status === 429
+          ? "The server is busy with another render of yours; try again in a moment"
+          : "Failed to render the composite: " + (e instanceof Error ? e.message : String(e)),
+      );
+      return false;
+    } finally {
+      setIsRegenerating(false);
+    }
+  };
+
   const handleAttachRendition = async (file: File) => {
     if (!image) return;
     setIsAttaching(true);
@@ -945,6 +968,17 @@ export default function ImageViewerPage() {
               Stretch
             </Button>
           )}
+          {!isTauri() && isComposite(image) && (
+            <Button
+              variant={liveStretch ? "default" : "outline"}
+              size="sm"
+              onClick={() => setLiveStretch((v) => !v)}
+              title="Change the palette, the colour of each channel and its stretch (GPU preview)"
+            >
+              <SlidersHorizontal className="w-4 h-4 mr-2" />
+              Colours
+            </Button>
+          )}
           {!isTauri() && (
             <>
               <input
@@ -1049,7 +1083,21 @@ export default function ImageViewerPage() {
       <div className="grid lg:grid-cols-3 gap-6 relative">
         {/* Image Display */}
         <div className={`${detailsPanelOpen ? "lg:col-span-2" : "lg:col-span-3"} space-y-2 transition-all`}>
-          {liveStretch ? (
+          {liveStretch && isComposite(image) ? (
+            <CompositeEditor
+              imageId={image.id}
+              storedView={compositeView(image.metadata)}
+              isApplying={isRegenerating}
+              onApply={async (view) => {
+                if (await handleRenderComposite(view)) setLiveStretch(false);
+              }}
+              onCancel={() => setLiveStretch(false)}
+              onUnavailable={(reason) => {
+                toast.error(`Composite editor unavailable: ${reason}`);
+                setLiveStretch(false);
+              }}
+            />
+          ) : liveStretch ? (
             <StretchPreview
               imageId={image.id}
               initialBgPercent={lastStretch?.values.bgPercent ?? defaultStretch.bgPercent}

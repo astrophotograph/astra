@@ -50,3 +50,15 @@ export function withoutTucked<T extends Image>(images: readonly T[]): T[] {
     ? [...images]
     : images.filter((img) => !tucked.has(img.id));
 }
+
+/** The look a composite was last rendered with (`metadata.composite.view`,
+ *  a stretchinator view), or undefined when the image has none. */
+export function compositeView(metadata: string | null | undefined): unknown {
+  if (!metadata) return undefined;
+  try {
+    const parsed = JSON.parse(metadata) as { composite?: { view?: unknown } };
+    return parsed.composite?.view ?? undefined;
+  } catch {
+    return undefined;
+  }
+}

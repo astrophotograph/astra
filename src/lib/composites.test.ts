@@ -3,6 +3,7 @@ import type { Image } from "@/lib/tauri/commands";
 import {
   COMPOSITE_CONTENT_TYPE,
   compositeChannels,
+  compositeView,
   isComposite,
   tuckedImageIds,
   withoutTucked,
@@ -104,5 +105,20 @@ describe("composites", () => {
   it("leaves a library from an older server untouched", () => {
     const images = [image("a"), image("b")];
     expect(withoutTucked(images)).toEqual(images);
+  });
+});
+
+describe("compositeView", () => {
+  it("reads the stored look of a composite", () => {
+    const view = { channels: [], linked: false };
+    expect(
+      compositeView(JSON.stringify({ composite: { view, palette: "sho" } })),
+    ).toEqual(view);
+  });
+
+  it("is undefined for an image without one", () => {
+    expect(compositeView(null)).toBeUndefined();
+    expect(compositeView(JSON.stringify({ FILTER: "H" }))).toBeUndefined();
+    expect(compositeView("not json")).toBeUndefined();
   });
 });
