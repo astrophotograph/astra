@@ -110,6 +110,14 @@ describe("ChannelStrip", () => {
     expect(colour("S")).toBe("rgb(255, 0, 0)");
     expect(colour("H")).toBe("rgb(0, 255, 0)");
     expect(colour("O")).toBe("rgb(0, 0, 255)");
+    // The letters stay in the text colour whatever the channel's colour:
+    // blue on the dark panel cannot be read.
+    for (const id of ["S", "H", "O"]) {
+      const label = screen.getByTestId(`channel-label-${id}`);
+      expect(label.textContent).toBe(id);
+      expect(label.style.color).toBe("");
+      expect(label.className).toContain("text-foreground");
+    }
   });
 
   it("falls back to grey without a stored look, and marks a channel that is off", () => {

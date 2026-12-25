@@ -21,8 +21,9 @@ const GREY = "rgb(148, 163, 184)";
 interface ChannelStripProps {
   /** The composite's `components`. */
   components: ImageComponentRef[];
-  /** Its stored look (`metadata.composite.view`): each channel's label
-   *  takes the colour that channel is drawn in. */
+  /** Its stored look (`metadata.composite.view`): each channel's dot
+   *  takes the colour that channel is drawn in. The letter does not: a
+   *  pure blue or a dark custom colour cannot be read on the panel. */
   view?: unknown;
 }
 
@@ -90,7 +91,10 @@ function ChannelTile({
             style={{ backgroundColor: colour ? cssColour(colour) : GREY }}
             data-testid={`channel-colour-${component.channel}`}
           />
-          <span style={{ color: colour ? cssColour(colour) : GREY }}>
+          <span
+            className={colour ? "text-foreground" : "text-muted-foreground"}
+            data-testid={`channel-label-${component.channel}`}
+          >
             {component.channel}
           </span>
           {!colour && (
