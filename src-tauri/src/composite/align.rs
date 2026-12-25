@@ -35,7 +35,7 @@
 //! brightest stars, measured separately, give (-1.39, +0.73) for S. Each
 //! measurement takes about 20 ms.
 
-use super::manifest::Transform;
+use super::manifest::{Crop, Transform};
 use super::render::ChannelPlane;
 
 /// The largest shift measured or applied, in pixels, on either axis: what
@@ -372,6 +372,80 @@ pub(crate) fn correlate(
     })
 }
 
+/// How far a plane must have been moved, along either axis, before the
+/// composite is cropped for it. The usual pixel or two between the stacks of a night is
+/// not worth giving every composite a size of its own.
+pub const MIN_CROP: u32 = 4;
+
+/// The rectangle of a `width` x `height` grid that every plane covers once
+/// each is moved by its transform, or `None` when no plane was moved by
+/// [`MIN_CROP`] pixels or more along either axis.
+///
+/// A plane moved by `(dx, dy)` shows `data(x + dx, y + dy)` at `(x, y)`,
+/// so it has nothing for `x < -dx` or `x > width - 1 - dx`. A whole-pixel
+/// move (as [`shift`] counts them) loses exactly that many; one between
+/// pixels reads the neighbour as well, and loses the next whole number.
+pub fn common_area(width: usize, height: usize, transforms: &[Transform]) -> Option<Crop> {
+    let lost = |v: f64| {
+        if v <= 0.0 {
+            0
+        } else if (v - v.round()).abs() < WHOLE_PIXEL_TOLERANCE {
+            v.round() as u32
+        } else {
+            v.ceil() as u32
+        }
+    };
+    let (mut left, mut right, mut top, mut bottom) = (0u32, 0u32, 0u32, 0u32);
+    let mut furthest = 0.0f64;
+    for transform in transforms {
+        if let Transform::Translate { dx, dy } = *transform {
+            furthest = furthest.max(dx.abs()).max(dy.abs());
+            left = left.max(lost(-dx));
+            right = right.max(lost(dx));
+            top = top.max(lost(-dy));
+            bottom = bottom.max(lost(dy));
+        }
+    }
+    if furthest < f64::from(MIN_CROP) {
+        return None;
+    }
+    let (w, h) = (width as u32, height as u32);
+    if left + right >= w || top + bottom >= h {
+        return None;
+    }
+    Some(Crop {
+        x: left,
+        y: top,
+        width: w - left - right,
+        height: h - top - bottom,
+    })
+}
+
+/// Cut `plane` down to `area`. An area that does not lie inside the plane
+/// is refused: it was made for other planes.
+pub fn crop(plane: &mut ChannelPlane, area: Crop) -> Result<(), String> {
+    let (x, y, w, h) = (
+        area.x as usize,
+        area.y as usize,
+        area.width as usize,
+        area.height as usize,
+    );
+    if w == 0 || h == 0 || x + w > plane.width || y + h > plane.height {
+        return Err(format!(
+            "a crop of {w} x {h} at ({x}, {y}) does not fit a {} x {} plane",
+            plane.width, plane.height
+        ));
+    }
+    let mut data = Vec::with_capacity(w * h);
+    for row in y..y + h {
+        data.extend_from_slice(&plane.data[row * plane.width + x..][..w]);
+    }
+    plane.data = data;
+    plane.width = w;
+    plane.height = h;
+    Ok(())
+}
+
 /// The transform that lines `other` up with `reference`: a translation
 /// when one can be measured and is worth applying, identity otherwise.
 /// Recorded to a hundredth of a pixel.
@@ -530,9 +604,19 @@ pub(crate) mod tests {
     /// that star.
     pub(crate) fn centroid(data: &[f64], width: usize, radius: usize) -> (f64, f64) {
         let height = data.len() / width;
+        centroid_at(data, width, (width / 2, height / 2), radius)
+    }
+
+    /// The same around `(cx, cy)`: for a plane cut out of the field, where
+    /// the star is no longer in the middle.
+    pub(crate) fn centroid_at(
+        data: &[f64],
+        width: usize,
+        (cx, cy): (usize, usize),
+        radius: usize,
+    ) -> (f64, f64) {
         let mut sorted = data.to_vec();
         let sky = median(&mut sorted);
-        let (cx, cy) = (width / 2, height / 2);
         let (mut sum, mut sx, mut sy) = (0.0, 0.0, 0.0);
         for y in cy - radius..=cy + radius {
             for x in cx - radius..=cx + radius {
@@ -792,6 +876,134 @@ pub(crate) mod tests {
         assert!(strip.iter().all(|v| *v == strip[0]), "flat");
         assert!((strip[0] - 0.05).abs() < 0.01, "sky level, {}", strip[0]);
         assert_eq!(other.data[3 * BW + 100], strip[0]);
+    }
+
+    #[test]
+    fn the_shared_area_is_what_every_moved_plane_covers() {
+        let moved = |dx, dy| Transform::Translate { dx, dy };
+        let area = |x, y, width, height| {
+            Some(Crop {
+                x,
+                y,
+                width,
+                height,
+            })
+        };
+        // Nothing moved, or by less than is worth a crop
+        assert_eq!(common_area(720, 600, &[Transform::Identity]), None);
+        assert_eq!(
+            common_area(720, 600, &[Transform::Identity, moved(-1.46, 0.66)]),
+            None
+        );
+        assert_eq!(
+            common_area(720, 600, &[moved(3.0, -3.0), moved(-3.0, 3.0)]),
+            None
+        );
+        // Read 58 to the left and 10 further down: nothing for the left
+        // 58 columns or the bottom 10 rows
+        assert_eq!(
+            common_area(720, 600, &[Transform::Identity, moved(-58.0, 10.0)]),
+            area(58, 0, 662, 590)
+        );
+        // A whole-pixel move (to a quarter) loses that many; one between
+        // pixels the next whole number
+        assert_eq!(
+            common_area(720, 600, &[Transform::Identity, moved(-58.08, 9.62)]),
+            area(58, 0, 662, 590)
+        );
+        assert_eq!(
+            common_area(720, 600, &[Transform::Identity, moved(-58.4, 0.0)]),
+            area(59, 0, 661, 600)
+        );
+        // Just under four pixels is still the whole frame
+        assert_eq!(common_area(720, 600, &[moved(-3.9, 3.02)]), None);
+        // Two planes moved opposite ways trim both edges; one edge past
+        // the threshold takes the small ones with it
+        assert_eq!(
+            common_area(720, 600, &[moved(20.0, 0.0), moved(-30.0, 2.0)]),
+            area(30, 0, 670, 598)
+        );
+        assert_eq!(
+            common_area(720, 600, &[moved(0.0, -12.5)]),
+            area(0, 13, 720, 587)
+        );
+        // Planes that do not overlap at all share nothing to crop to
+        assert_eq!(
+            common_area(100, 100, &[moved(60.0, 0.0), moved(-60.0, 0.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plane_is_cut_down_to_an_area_inside_it() {
+        // 4 x 3, value = 10 * y + x
+        let plane = || ChannelPlane {
+            channel: "X".to_string(),
+            width: 4,
+            height: 3,
+            data: (0..12).map(|i| (10 * (i / 4) + i % 4) as f64).collect(),
+        };
+        let area = |x, y, width, height| Crop {
+            x,
+            y,
+            width,
+            height,
+        };
+        let mut cut = plane();
+        crop(&mut cut, area(1, 1, 2, 2)).unwrap();
+        assert_eq!((cut.width, cut.height), (2, 2));
+        assert_eq!(cut.data, vec![11.0, 12.0, 21.0, 22.0]);
+        let mut whole = plane();
+        crop(&mut whole, area(0, 0, 4, 3)).unwrap();
+        assert_eq!(whole.data, plane().data);
+        // An area made for other planes is refused, and the plane kept
+        for outside in [area(2, 0, 3, 3), area(0, 2, 4, 2), area(0, 0, 0, 3)] {
+            let mut kept = plane();
+            assert!(crop(&mut kept, outside).is_err(), "{outside:?}");
+            assert_eq!((kept.width, kept.data.len()), (4, 12));
+        }
+    }
+
+    #[test]
+    fn a_far_shift_cropped_leaves_no_band_without_data() {
+        let plane = |seed, shift| ChannelPlane {
+            channel: "X".to_string(),
+            width: BW,
+            height: BH,
+            data: star_field(BW, BH, 7, seed, shift, 300),
+        };
+        let (mut reference, mut other) = (plane(1, (0.0, 0.0)), plane(2, (58.0, -10.0)));
+        let transform = measure(&reference, &other);
+        apply(&mut other, transform);
+        let area = common_area(BW, BH, &[Transform::Identity, transform]).expect("worth a crop");
+        crop(&mut reference, area).unwrap();
+        crop(&mut other, area).unwrap();
+        assert_eq!(
+            (other.width, other.height),
+            (area.width as usize, area.height as usize)
+        );
+        // No column or row of the moved plane is the flat fill any more
+        let (w, h) = (other.width, other.height);
+        let flat = |values: Vec<f64>| values.iter().all(|v| *v == values[0]);
+        for x in [0, w - 1] {
+            assert!(
+                !flat((0..h).map(|y| other.data[y * w + x]).collect()),
+                "column {x}"
+            );
+        }
+        for y in [0, h - 1] {
+            assert!(!flat(other.data[y * w..(y + 1) * w].to_vec()), "row {y}");
+        }
+        // And the two still coincide, on the star in the middle of the field
+        let star = (BW / 2 - area.x as usize, BH / 2 - area.y as usize);
+        let (a, b) = (
+            centroid_at(&reference.data, w, star, 8),
+            centroid_at(&other.data, w, star, 8),
+        );
+        assert!(
+            (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3,
+            "{a:?} {b:?}"
+        );
     }
 
     #[test]

@@ -288,6 +288,28 @@ and renders it: its components, look and preparation stay, and it is not
 marked as edited. Answers 200 with the image, 404 when the id is not the
 caller's composite, 429 when a run is in flight.
 
+**Cropped to what the channels share.** A channel that was moved has
+nothing for a band along two edges. When any channel was moved four
+pixels or more along either axis (`align::MIN_CROP`), the composite is
+the rectangle every channel covers and nothing else: the manifest
+records it as `crop: {x, y, width, height}` in pixels of the components'
+frame, next to the transforms and measured with them, and renders and
+stretch-data cut the planes to it after moving them and before
+preparing them, so neither the gradient fit nor the stretch sees a band
+of fill. Under four pixels there is no `crop` and the composite is the
+whole frame, as are manifests written before this. A cropped composite
+says its size wherever a size is read: `NAXIS1`/`NAXIS2` in its
+metadata are the crop's (numbers), `metadata.composite.crop` repeats the
+rectangle, stretch-data's `fullWidth`/`fullHeight` follow the planes,
+and the plate solution it takes from a component is fitted to the
+smaller picture (`image_width`/`image_height`, the field, `wcs.crpix`
+moved by the crop's corner, the centre moved to the crop's middle
+through the WCS; without a WCS the centre is left, at most half the crop
+off). A composite cropped once and measured again with smaller offsets
+goes back to the whole frame. The NGC 1499 composite above is 6166 x
+4158 of its stacks' 6224 x 4168. The crop takes off what the alignment
+uncovered, not a stack's own ragged border: that is still the stack's.
+
 **Preparing channels.** Each channel can be given steps of its own before
 the mix, kept under `metadata.composite.prep` by channel id and written
 as processinator recipe steps:
@@ -333,7 +355,8 @@ sub-exposure of each stack, added up) and their plate solution
 composite is made, or from the first of its stacks that is solved later,
 never over a solution the composite already has. (Components share the
 composite's pixel grid to within the pixel or two that lining up takes
-out, so the solution is the same.) Per-target totals
+out, so the solution is the same; a cropped composite gets it fitted to
+the crop, see above.) Per-target totals
 in the web app count stacks, not composites.
 
 ## Plate solving (tetra3)

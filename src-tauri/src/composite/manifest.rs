@@ -27,6 +27,12 @@
 //! registration. And a channel is fed by exactly one plane today;
 //! combining several nights means letting several sources feed one
 //! channel. Both are additions to this document, not a new one.
+//!
+//! `crop`, when there is one, is the part of the common grid the composite
+//! is: the rectangle every source covers once each is moved by its
+//! transform (`composite::align::common_area`). It is left out when the
+//! sources cover the whole frame, to within a few pixels, so a manifest
+//! without it is the whole frame.
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +48,17 @@ pub enum Transform {
     /// The source is read `dx`, `dy` pixels along: the composite's pixel
     /// `(x, y)` is the source's `(x + dx, y + dy)`.
     Translate { dx: f64, dy: f64 },
+}
+
+/// A rectangle of the common pixel grid, in its pixels: the top left
+/// corner and the size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// One plane of a source feeding one channel of the composite.
@@ -74,6 +91,9 @@ pub struct Manifest {
     pub version: u32,
     pub composite_id: String,
     pub sources: Vec<SourceRef>,
+    /// The part of the common grid the composite is; absent for all of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +108,8 @@ pub enum ManifestError {
     /// A translation that is not a number, or further than one is ever
     /// measured; names the source.
     BadTransform(String),
+    /// A crop with no area.
+    BadCrop,
     Json(String),
 }
 
@@ -104,6 +126,7 @@ impl std::fmt::Display for ManifestError {
                 "source {id} has a translation that is not within {} pixels",
                 super::align::MAX_SHIFT
             ),
+            Self::BadCrop => write!(f, "the crop has no area"),
             Self::Json(e) => write!(f, "manifest is not valid JSON: {e}"),
         }
     }
@@ -117,7 +140,14 @@ impl Manifest {
             version: MANIFEST_VERSION,
             composite_id: composite_id.into(),
             sources,
+            crop: None,
         }
+    }
+
+    /// The same, of `crop` only.
+    pub fn cropped(mut self, crop: Option<Crop>) -> Self {
+        self.crop = crop;
+        self
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
@@ -126,6 +156,11 @@ impl Manifest {
         }
         if self.sources.is_empty() {
             return Err(ManifestError::NoSources);
+        }
+        // Whether it lies inside the frame is checked where the frame is
+        // known, when it is applied (`composite::align::crop`).
+        if self.crop.is_some_and(|c| c.width == 0 || c.height == 0) {
+            return Err(ManifestError::BadCrop);
         }
         let mut seen: Vec<&str> = Vec::new();
         for source in &self.sources {
@@ -254,6 +289,46 @@ mod tests {
             dy: -limit,
         };
         assert_eq!(edge.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_crop_is_optional_and_must_have_an_area() {
+        // A manifest written before there were crops is the whole frame
+        let bytes = br#"{"version":1,"compositeId":"c","sources":[
+            {"imageId":"a","blobId":"blake3:a","planes":[{"plane":"L","channel":"H"}]}]}"#;
+        let old = Manifest::from_bytes(bytes).unwrap();
+        assert_eq!(old.crop, None);
+        // …and one without a crop is still written that way, byte for byte
+        let plain = Manifest::new("c", vec![source("a", "L", "H")]);
+        assert!(!String::from_utf8(plain.to_bytes())
+            .unwrap()
+            .contains("crop"));
+
+        let crop = Crop {
+            x: 58,
+            y: 0,
+            width: 662,
+            height: 590,
+        };
+        let cropped = plain.clone().cropped(Some(crop));
+        assert_eq!(cropped.validate(), Ok(()));
+        let written: serde_json::Value = serde_json::from_slice(&cropped.to_bytes()).unwrap();
+        assert_eq!(
+            written["crop"],
+            serde_json::json!({ "x": 58, "y": 0, "width": 662, "height": 590 })
+        );
+        assert_eq!(Manifest::from_bytes(&cropped.to_bytes()).unwrap(), cropped);
+        // Another crop is another document: the previews hang off its hash
+        assert_ne!(cropped.to_bytes(), plain.to_bytes());
+
+        for (width, height) in [(0, 590), (662, 0)] {
+            let empty = plain.clone().cropped(Some(Crop {
+                width,
+                height,
+                ..crop
+            }));
+            assert_eq!(empty.validate(), Err(ManifestError::BadCrop));
+        }
     }
 
     #[test]

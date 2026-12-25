@@ -2007,7 +2007,7 @@ pub(crate) mod tests {
     }
 
     // ---- channel alignment (composite::align) ----
-    use crate::composite::align::tests::{centroid, star_field};
+    use crate::composite::align::tests::{centroid, centroid_at, star_field};
     use crate::composite::manifest::{Manifest, Transform};
 
     const STARS: usize = 160;
@@ -2080,6 +2080,19 @@ pub(crate) mod tests {
         composite: &str,
         query: &str,
     ) -> (String, Vec<(String, Vec<f64>)>) {
+        let (etag, size, planes) = editor_payload(router, token, composite, query).await;
+        assert_eq!(size, (STARS, STARS), "sent at full size");
+        (etag, planes)
+    }
+
+    /// The live editor's payload read: its ETag, the size of its planes
+    /// and the planes by channel id.
+    async fn editor_payload(
+        router: &axum::Router,
+        token: &str,
+        composite: &str,
+        query: &str,
+    ) -> (String, (usize, usize), Vec<(String, Vec<f64>)>) {
         let resp = router
             .clone()
             .oneshot(
@@ -2101,7 +2114,11 @@ pub(crate) mod tests {
             header["width"].as_u64().unwrap() as usize,
             header["height"].as_u64().unwrap() as usize,
         );
-        assert_eq!((width, height), (STARS, STARS), "sent at full size");
+        assert_eq!(
+            (header["fullWidth"].as_u64(), header["fullHeight"].as_u64()),
+            (Some(width as u64), Some(height as u64)),
+            "small enough to be sent whole"
+        );
         let bins = header["histBins"].as_u64().unwrap() as usize;
         let pixels = &payload[payload.len() - rest + ids.len() * bins * 4..];
         let planes = ids
@@ -2115,22 +2132,36 @@ pub(crate) mod tests {
                 (id, plane)
             })
             .collect();
-        (etag, planes)
+        (etag, (width, height), planes)
     }
 
     /// Where the star in the middle of the field sits in each plane the
-    /// live editor is sent, by channel id.
+    /// live editor is sent, by channel id. A composite cropped to what
+    /// its channels share has the star that much nearer its corner.
     async fn star_in_planes(
+        state: &DaemonState,
         router: &axum::Router,
         token: &str,
         composite: &str,
     ) -> Vec<(String, (f64, f64))> {
-        editor_planes(router, token, composite)
-            .await
-            .1
+        let crop = settings_of(&image_row(state, composite).unwrap())
+            .unwrap()
+            .crop;
+        let (_, (width, height), planes) = editor_payload(router, token, composite, "").await;
+        let (x, y) = match crop {
+            Some(crop) => {
+                assert_eq!((width, height), (crop.width as usize, crop.height as usize));
+                (crop.x as usize, crop.y as usize)
+            }
+            None => {
+                assert_eq!((width, height), (STARS, STARS), "sent at full size");
+                (0, 0)
+            }
+        };
+        planes
             .into_iter()
             .map(|(id, plane)| {
-                let at = centroid(&plane, STARS, 8);
+                let at = centroid_at(&plane, width, (STARS / 2 - x, STARS / 2 - y), 8);
                 (id, at)
             })
             .collect()
@@ -2185,9 +2216,14 @@ pub(crate) mod tests {
         assert_eq!(transform_of(&manifest, &h), Transform::Identity);
         assert_translate(transform_of(&manifest, &o), (2.0, 1.0), "O");
         assert_translate(transform_of(&manifest, &s), (-3.0, 2.0), "S");
+        // A few pixels are not worth a size of its own: the whole frame
+        assert_eq!(manifest.crop, None);
+        let row = image_row(&state, &id).unwrap();
+        assert_eq!(settings_of(&row).unwrap().crop, None);
+        assert!(!row.metadata.unwrap().contains("\"crop\""));
 
         // The planes the live editor gets are in place…
-        let stars = star_in_planes(&router, &alice, &id).await;
+        let stars = star_in_planes(&state, &router, &alice, &id).await;
         assert_eq!(
             stars.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
             ["S", "H", "O"]
@@ -2230,7 +2266,7 @@ pub(crate) mod tests {
         // Rendering again measured nothing and moved nothing.
         assert_eq!(manifest_of(&state, "alice", &id).await, manifest);
         assert_together(
-            &star_in_planes(&router, &alice, &id).await,
+            &star_in_planes(&state, &router, &alice, &id).await,
             "after a render",
         );
     }
@@ -2274,6 +2310,35 @@ pub(crate) mod tests {
         )
         .await
         .0;
+        // Hydrogen is plate solved, over its whole frame.
+        let solution = serde_json::json!({
+            "center_ra": 60.0, "center_dec": 36.0, "pixel_scale": 3.6, "rotation": 0.0,
+            "width_deg": WIDE as f64 * 0.001, "height_deg": TALL as f64 * 0.001,
+            "image_width": WIDE, "image_height": TALL,
+            "wcs": {
+                "crpix": [WIDE as f64 / 2.0, TALL as f64 / 2.0], "crval": [60.0, 36.0],
+                "cd": [[-0.001, 0.0], [0.0, -0.001]], "pixel_origin": "top-left"
+            }
+        });
+        let h_row = {
+            let row = image_row(&state, &h).unwrap();
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            metadata["plate_solve"] = solution.clone();
+            let mut conn = state.db.get().unwrap();
+            diesel::update(images::table.find(&h))
+                .set(images::metadata.eq(Some(metadata.to_string())))
+                .execute(&mut conn)
+                .unwrap();
+            images::table.find(&h).first::<Image>(&mut conn).unwrap()
+        };
+        let solution_of = |id: &str| -> serde_json::Value {
+            let row = image_row(&state, id).unwrap();
+            let metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            metadata["plate_solve"].clone()
+        };
+
         let (status, made) = create(
             &router,
             &alice,
@@ -2286,6 +2351,59 @@ pub(crate) mod tests {
         assert_eq!(transform_of(&manifest, &h), Transform::Identity);
         assert_translate(transform_of(&manifest, &s), (-58.0, 10.0), "S");
 
+        // S has nothing for the left 58 columns or the bottom 10 rows:
+        // the composite is the rest, and says so wherever its size is.
+        let crop = manifest.crop.expect("cropped to what both cover");
+        assert!((58..=59).contains(&crop.x) && crop.y == 0, "{crop:?}");
+        assert_eq!(crop.width, WIDE as u32 - crop.x);
+        assert!((589..=590).contains(&crop.height), "{crop:?}");
+        let size = (crop.width as usize, crop.height as usize);
+        let row = image_row(&state, &id).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["NAXIS1"], crop.width);
+        assert_eq!(metadata["NAXIS2"], crop.height);
+        assert_eq!(settings_of(&row).unwrap().crop, Some(crop));
+        // Its plate solution is hydrogen's, fitted to the smaller picture:
+        // the same sky at the same scale, the reference pixel nearer the
+        // left edge by what was cut off.
+        let fitted = solution_of(&id);
+        assert_eq!(fitted["image_width"], crop.width);
+        assert_eq!(fitted["image_height"], crop.height);
+        assert_eq!(
+            fitted["wcs"]["crpix"],
+            serde_json::json!([WIDE as f64 / 2.0 - f64::from(crop.x), TALL as f64 / 2.0])
+        );
+        assert_eq!(fitted["wcs"]["crval"], solution["wcs"]["crval"]);
+        assert!(
+            fitted["center_ra"].as_f64().unwrap() < 60.0,
+            "the middle moved west"
+        );
+        assert_eq!(solution_of(&h), solution, "hydrogen's own is untouched");
+        let (_, sent, planes) = editor_payload(&router, &alice, &id, "").await;
+        assert_eq!(sent, size, "the editor gets the cropped planes");
+        // No edge of either plane is a band of fill, and the star in the
+        // middle of the field is in the same place in both.
+        let flat = |values: Vec<f64>| values.iter().all(|v| *v == values[0]);
+        for (channel, plane) in &planes {
+            for x in [0, size.0 - 1] {
+                let column = (0..size.1).map(|y| plane[y * size.0 + x]).collect();
+                assert!(!flat(column), "{channel} column {x}");
+            }
+            for y in [0, size.1 - 1] {
+                let row = plane[y * size.0..(y + 1) * size.0].to_vec();
+                assert!(!flat(row), "{channel} row {y}");
+            }
+        }
+        let star = (WIDE / 2 - crop.x as usize, TALL / 2 - crop.y as usize);
+        let stars: Vec<(f64, f64)> = planes
+            .iter()
+            .map(|(_, plane)| centroid_at(plane, size.0, star, 8))
+            .collect();
+        assert!(
+            (stars[0].0 - stars[1].0).abs() < 0.3 && (stars[0].1 - stars[1].1).abs() < 0.3,
+            "{stars:?}"
+        );
         // Measuring again gives the same, and is not an edit.
         let uri = format!("/api/composites/{id}/align");
         let before = image_row(&state, &id).unwrap();
@@ -2313,6 +2431,44 @@ pub(crate) mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
         assert!(state.processing.try_acquire("alice").is_some());
+
+        // A render that changes only the look keeps the crop.
+        let render = format!("/api/composites/{id}/render");
+        let (status, _) = send(
+            &router,
+            "POST",
+            &render,
+            &alice,
+            br#"{"palette":"bicolour"}"#.to_vec(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(manifest_of(&state, "alice", &id).await, manifest);
+        assert_eq!(
+            settings_of(&image_row(&state, &id).unwrap()).unwrap().crop,
+            Some(crop)
+        );
+        assert_eq!(editor_payload(&router, &alice, &id, "").await.1, size);
+        assert_eq!(solution_of(&id), fitted, "and its plate solution");
+
+        // A solution that arrives after the composite was made is fitted
+        // the same way.
+        {
+            let row = image_row(&state, &id).unwrap();
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            metadata.as_object_mut().unwrap().remove("plate_solve");
+            diesel::update(images::table.find(&id))
+                .set(images::metadata.eq(Some(metadata.to_string())))
+                .execute(&mut state.db.get().unwrap())
+                .unwrap();
+        }
+        let shared =
+            crate::composite::store::share_plate_solve(&mut state.db.get().unwrap(), &h_row)
+                .unwrap();
+        assert_eq!(shared, 1);
+        assert_eq!(solution_of(&id), fitted);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2354,7 +2510,16 @@ pub(crate) mod tests {
             (&o, (5.0, -1.0))
         };
         assert_translate(transform_of(&manifest, moved), by, "the other channel");
-        assert_together(&star_in_planes(&router, &alice, &id).await, "two channels");
+        // Five pixels apart: cropped to what the two share
+        let crop = manifest.crop.expect("five pixels is worth a crop");
+        assert_eq!(
+            (crop.width, crop.height),
+            (STARS as u32 - 5, STARS as u32 - 1)
+        );
+        assert_together(
+            &star_in_planes(&state, &router, &alice, &id).await,
+            "two channels",
+        );
 
         // Hydrogen arrives: it becomes the reference, and both are
         // measured against it.
@@ -2368,8 +2533,17 @@ pub(crate) mod tests {
         assert_eq!(transform_of(&manifest, &h), Transform::Identity);
         assert_translate(transform_of(&manifest, &o), (2.0, 1.0), "O");
         assert_translate(transform_of(&manifest, &s), (-3.0, 2.0), "S");
+        // Against hydrogen neither is four pixels off: the whole frame
+        // again, and the size on the row says so.
+        assert_eq!(manifest.crop, None);
+        let row = image_row(&state, &id).unwrap();
+        assert_eq!(settings_of(&row).unwrap().crop, None);
+        let metadata: serde_json::Value =
+            serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["NAXIS1"], STARS);
+        assert_eq!(metadata["NAXIS2"], STARS);
         assert_together(
-            &star_in_planes(&router, &alice, &id).await,
+            &star_in_planes(&state, &router, &alice, &id).await,
             "three channels",
         );
     }

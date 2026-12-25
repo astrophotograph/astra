@@ -24,7 +24,7 @@ use processinator::{Recipe, StepOp, View, RECIPE_VERSION};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
-use super::manifest::{Manifest, SourcePlane, SourceRef, Transform};
+use super::manifest::{Crop, Manifest, SourcePlane, SourceRef, Transform};
 use super::palette::{self, Palette};
 use super::prep::{self, Prep};
 use super::render::{self, ChannelPlane};
@@ -121,6 +121,11 @@ pub struct Settings {
     /// loaded.
     #[serde(default, skip_serializing_if = "Prep::is_empty")]
     pub prep: Prep,
+    /// The part of its components' frame the composite is, when it is not
+    /// all of it. The manifest's `crop`, repeated here for what has the
+    /// row and not the file (a plate solution arriving from a component).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_at: Option<String>,
 }
@@ -348,13 +353,18 @@ fn load_sources(
 }
 
 /// Measure how each plane sits against the reference channel's, record
-/// it on its source and move the plane into place.
+/// it on its source, move the plane into place, and cut every plane down
+/// to the area they all cover when a move left a band without data
+/// ([`align::common_area`]). Returns that area.
 ///
 /// Stacks of one night are registered to within a pixel or two; this
 /// takes out the rest, which would otherwise be a colour fringe on every
 /// star. A plane with nothing to measure by stays where it is. Planes of
 /// one file (the R, G, B of a colour stack) are in place by construction.
-fn align_planes(sources: &mut [Source], planes: &mut [ChannelPlane]) -> Result<(), CompositeError> {
+fn align_planes(
+    sources: &mut [Source],
+    planes: &mut [ChannelPlane],
+) -> Result<Option<Crop>, CompositeError> {
     let anchor = sources.iter().position(|s| s.channel == "H").unwrap_or(0);
     let anchor_image = sources[anchor].image.id.clone();
     for index in 0..sources.len() {
@@ -375,15 +385,30 @@ fn align_planes(sources: &mut [Source], planes: &mut [ChannelPlane]) -> Result<(
         }
         sources[index].transform = transform;
     }
-    place_planes(sources, planes)
+    let transforms: Vec<Transform> = sources.iter().map(|s| s.transform).collect();
+    let crop = planes
+        .first()
+        .and_then(|plane| align::common_area(plane.width, plane.height, &transforms));
+    if let Some(crop) = crop {
+        log::info!("composite: cropped to the area its channels share, {crop:?}");
+    }
+    place_planes(sources, planes, crop)?;
+    Ok(crop)
 }
 
-/// Move each plane by its source's transform.
-fn place_planes(sources: &[Source], planes: &mut [ChannelPlane]) -> Result<(), CompositeError> {
+/// Move each plane by its source's transform, then cut it down to `crop`.
+fn place_planes(
+    sources: &[Source],
+    planes: &mut [ChannelPlane],
+    crop: Option<Crop>,
+) -> Result<(), CompositeError> {
     for (source, plane) in sources.iter().zip(planes.iter_mut()) {
         let transform = source.transform;
         catch_unwind(AssertUnwindSafe(|| align::apply(plane, transform)))
             .map_err(|_| internal("aligning a channel panicked"))?;
+        if let Some(crop) = crop {
+            align::crop(plane, crop).map_err(CompositeError::Invalid)?;
+        }
     }
     Ok(())
 }
@@ -424,8 +449,9 @@ pub fn read_manifest(
 }
 
 /// Give each source the transform the composite's manifest records for
-/// it. They are measured when the components are set and kept after that:
-/// a re-render, by a person or by the live editor, moves nothing.
+/// it, and return the crop it records. They are measured when the
+/// components are set and kept after that: a re-render, by a person or by
+/// the live editor, moves nothing.
 ///
 /// A source whose file has changed since (another blob) is not the plane
 /// that was measured, and reads as identity; so does everything when the
@@ -437,12 +463,12 @@ fn stored_transforms(
     user_id: &str,
     hfs_path: &str,
     sources: &mut [Source],
-) {
+) -> Option<Crop> {
     let manifest = match read_manifest(state, rt, user_id, hfs_path) {
         Ok(manifest) => manifest,
         Err(e) => {
             log::warn!("composite {hfs_path}: rendering without its transforms: {e}");
-            return;
+            return None;
         }
     };
     for source in sources {
@@ -457,6 +483,7 @@ fn stored_transforms(
             .map(|m| m.transform)
             .unwrap_or_default();
     }
+    manifest.crop
 }
 
 /// The planes of a composite, read from its components at full size, each
@@ -496,11 +523,10 @@ pub fn load_planes(
         }
         None => settings_of(&image).map(|s| s.prep).unwrap_or_default(),
     };
-    if let Some(hfs_path) = resolve_hfs_path(&image) {
-        stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
-    }
+    let crop = resolve_hfs_path(&image)
+        .and_then(|hfs_path| stored_transforms(state, rt, user_id, &hfs_path, &mut sources));
     let mut planes = load_sources(state, rt, user_id, &sources)?;
-    place_planes(&sources, &mut planes)?;
+    place_planes(&sources, &mut planes, crop)?;
     prepare_planes(&mut planes, &prep)?;
     Ok(planes)
 }
@@ -616,10 +642,11 @@ fn integration_seconds(sources: &[Source]) -> Option<f64> {
 const PLATE_SOLVE_KEY: &str = "plate_solve";
 
 /// The plate solution a composite can take over from its components: the
-/// reference component's, else the first there is. With identity
-/// transforms a composite has the pixel grid of its components, so their
-/// solution is its own; without one the sky map would lose a target the
-/// moment its stacks are tucked under the composite.
+/// reference component's, else the first there is. A composite has the
+/// pixel grid of its components (a cropped one a part of it: see
+/// [`cropped_plate_solve`]), so their solution is its own; without one
+/// the sky map would lose a target the moment its stacks are tucked under
+/// the composite.
 fn plate_solve_of(sources: &[Source]) -> Option<(serde_json::Value, Option<String>)> {
     let from = reference(sources);
     std::iter::once(from)
@@ -656,7 +683,8 @@ pub fn share_plate_solve(conn: &mut SqliteConnection, component: &Image) -> Quer
         if obj.get(PLATE_SOLVE_KEY).is_some_and(|v| !v.is_null()) {
             continue;
         }
-        obj.insert(PLATE_SOLVE_KEY.to_string(), solve.clone());
+        let crop = settings_of(&composite).and_then(|s| s.crop);
+        obj.insert(PLATE_SOLVE_KEY.to_string(), solve_for(solve.clone(), crop));
         diesel::update(images::table.find(&composite_id))
             .set((
                 images::metadata.eq(Some(metadata.to_string())),
@@ -669,7 +697,7 @@ pub fn share_plate_solve(conn: &mut SqliteConnection, component: &Image) -> Quer
     Ok(shared)
 }
 
-fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
+fn manifest_for(composite_id: &str, sources: &[Source], crop: Option<Crop>) -> Manifest {
     Manifest::new(
         composite_id,
         sources
@@ -685,6 +713,115 @@ fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
             })
             .collect(),
     )
+    .cropped(crop)
+}
+
+/// The size of the planes a composite is drawn from.
+fn frame_of(planes: &[ChannelPlane]) -> (usize, usize) {
+    planes
+        .first()
+        .map(|plane| (plane.width, plane.height))
+        .unwrap_or_default()
+}
+
+/// Record the size of a composite's frame where a FITS header would have
+/// it. A composite inherits these two from its reference component, which
+/// is right until it is cropped.
+fn set_frame_size(
+    metadata: &mut serde_json::Map<String, serde_json::Value>,
+    planes: (usize, usize),
+) {
+    metadata.insert("NAXIS1".to_string(), serde_json::json!(planes.0));
+    metadata.insert("NAXIS2".to_string(), serde_json::json!(planes.1));
+}
+
+/// A component's plate solution as the solution of the composite cropped
+/// out of its frame: the same sky, a smaller picture.
+///
+/// The frame size and field are the crop's. With a WCS the reference
+/// pixel moves by the crop's corner (the WCS then holds for the cropped
+/// picture exactly) and the centre is where the WCS puts the crop's
+/// middle; without one the centre is left, at most half the crop off.
+pub fn cropped_plate_solve(solve: &serde_json::Value, crop: Crop) -> serde_json::Value {
+    let mut out = solve.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    let number = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_f64());
+    let full = (
+        number(obj.get("image_width")),
+        number(obj.get("image_height")),
+    );
+    let (w, h) = (f64::from(crop.width), f64::from(crop.height));
+    // The field: by the pixel scale when there is one, else in proportion
+    let scale = number(obj.get("pixel_scale")).filter(|s| *s > 0.0);
+    for (key, size, whole) in [("width_deg", w, full.0), ("height_deg", h, full.1)] {
+        let field = match (scale, number(obj.get(key)), whole) {
+            (Some(scale), _, _) => Some(size * scale / 3600.0),
+            (None, Some(field), Some(whole)) if whole > 0.0 => Some(field * size / whole),
+            _ => None,
+        };
+        if let Some(field) = field {
+            obj.insert(key.to_string(), serde_json::json!(field));
+        }
+    }
+    obj.insert("image_width".to_string(), serde_json::json!(crop.width));
+    obj.insert("image_height".to_string(), serde_json::json!(crop.height));
+
+    // The crop's corner and middle in the WCS's pixel frame: rows count
+    // from the top in the pictures drawn here, from the bottom in a FITS
+    // file's own WCS.
+    let top_left = obj
+        .get("wcs")
+        .and_then(|wcs| wcs.get("pixel_origin"))
+        .and_then(|v| v.as_str())
+        == Some("top-left");
+    let corner_y = if top_left {
+        Some(f64::from(crop.y))
+    } else {
+        full.1.map(|height| height - f64::from(crop.y) - h)
+    };
+    let pair = |v: Option<&serde_json::Value>| -> Option<(f64, f64)> {
+        let list = v?.as_array()?;
+        Some((list.first()?.as_f64()?, list.get(1)?.as_f64()?))
+    };
+    let wcs = obj.get("wcs").cloned().unwrap_or_default();
+    let (Some(crpix), Some(corner_y)) = (pair(wcs.get("crpix")), corner_y) else {
+        return out;
+    };
+    let corner = (f64::from(crop.x), corner_y);
+    let moved = (crpix.0 - corner.0, crpix.1 - corner.1);
+    if let Some(wcs) = obj.get_mut("wcs").and_then(|v| v.as_object_mut()) {
+        wcs.insert("crpix".to_string(), serde_json::json!([moved.0, moved.1]));
+    }
+    let cd = wcs.get("cd").and_then(|cd| {
+        let rows = cd.as_array()?;
+        Some((pair(rows.first())?, pair(rows.get(1))?))
+    });
+    if let (Some(crval), Some(cd)) = (pair(wcs.get("crval")), cd) {
+        // The middle of the cropped picture, from the reference pixel, on
+        // the tangent plane (degrees east and north), then onto the sky.
+        let (dx, dy) = (w / 2.0 - moved.0, h / 2.0 - moved.1);
+        let xi = (cd.0 .0 * dx + cd.0 .1 * dy).to_radians();
+        let eta = (cd.1 .0 * dx + cd.1 .1 * dy).to_radians();
+        let (ra0, dec0) = (crval.0.to_radians(), crval.1.to_radians());
+        let along = dec0.cos() - eta * dec0.sin();
+        let ra = (ra0 + xi.atan2(along)).to_degrees().rem_euclid(360.0);
+        let dec = (dec0.sin() + eta * dec0.cos())
+            .atan2(along.hypot(xi))
+            .to_degrees();
+        obj.insert("center_ra".to_string(), serde_json::json!(ra));
+        obj.insert("center_dec".to_string(), serde_json::json!(dec));
+    }
+    out
+}
+
+/// A component's plate solution as its composite's: as it is, or cropped.
+fn solve_for(solve: serde_json::Value, crop: Option<Crop>) -> serde_json::Value {
+    match crop {
+        Some(crop) => cropped_plate_solve(&solve, crop),
+        None => solve,
+    }
 }
 
 /// A composite's title parts: the target's name, and the letters of its
@@ -789,7 +926,8 @@ pub fn create(
     };
 
     let mut planes = load_sources(state, rt, user_id, &sources)?;
-    align_planes(&mut sources, &mut planes)?;
+    let crop = align_planes(&mut sources, &mut planes)?;
+    let frame = frame_of(&planes);
     prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
 
@@ -803,7 +941,7 @@ pub fn create(
         chrono::Utc::now().format("%Y-%m"),
         path_segment(&title)
     );
-    let manifest = manifest_for(&id, &sources);
+    let manifest = manifest_for(&id, &sources, crop);
     manifest
         .validate()
         .map_err(|e| CompositeError::Invalid(e.to_string()))?;
@@ -828,12 +966,15 @@ pub fn create(
         "hoardfs".to_string(),
         serde_json::json!({ "hfs_path": hfs_path }),
     );
+    if crop.is_some() {
+        set_frame_size(&mut metadata, frame);
+    }
     if let Some(seconds) = integration_seconds(&sources) {
         metadata.insert(INTEGRATION_KEY.to_string(), serde_json::json!(seconds));
     }
     let solved = plate_solve_of(&sources);
     if let Some((solve, _)) = &solved {
-        metadata.insert(PLATE_SOLVE_KEY.to_string(), solve.clone());
+        metadata.insert(PLATE_SOLVE_KEY.to_string(), solve_for(solve.clone(), crop));
     }
     let settings = Settings {
         palette: Some(palette),
@@ -842,6 +983,7 @@ pub fn create(
         auto: opts.auto,
         edited: false,
         prep,
+        crop,
         rendered_at: Some(now_rfc3339()),
     };
     metadata.insert(
@@ -957,10 +1099,11 @@ pub fn rerender(
         None => stored.as_ref().map(|s| s.prep.clone()).unwrap_or_default(),
     };
 
-    // The manifest is not rewritten here, so the planes go where it says.
-    stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
+    // The manifest is not rewritten here, so the planes go where it says
+    // and are cut as it says.
+    let crop = stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
     let mut planes = load_sources(state, rt, user_id, &sources)?;
-    place_planes(&sources, &mut planes)?;
+    place_planes(&sources, &mut planes, crop)?;
     prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
     let blob_id = write_files(state, rt, user_id, &hfs_path, None, &jpegs)?;
@@ -972,6 +1115,7 @@ pub fn rerender(
         auto: stored.as_ref().is_some_and(|s| s.auto),
         edited: edited || stored.as_ref().is_some_and(|s| s.edited),
         prep,
+        crop,
         rendered_at: Some(now_rfc3339()),
     };
     let mut metadata = metadata_of(&image);
@@ -1069,10 +1213,11 @@ pub fn set_components(
     // one that changed, and a measurement repeated on unchanged planes
     // gives what it gave.
     let mut planes = load_sources(state, rt, user_id, &sources)?;
-    align_planes(&mut sources, &mut planes)?;
+    let crop = align_planes(&mut sources, &mut planes)?;
+    let frame = frame_of(&planes);
     prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
-    let manifest = manifest_for(composite_id, &sources);
+    let manifest = manifest_for(composite_id, &sources, crop);
     manifest
         .validate()
         .map_err(|e| CompositeError::Invalid(e.to_string()))?;
@@ -1103,14 +1248,27 @@ pub fn set_components(
         auto: stored.as_ref().is_some_and(|s| s.auto),
         edited: stored.as_ref().is_some_and(|s| s.edited),
         prep,
+        crop,
         rendered_at: Some(now_rfc3339()),
     };
+    let cropped_before = stored.as_ref().and_then(|s| s.crop);
     let mut metadata = metadata_of(&image);
     if let Some(obj) = metadata.as_object_mut() {
         obj.insert(
             SETTINGS_KEY.to_string(),
             serde_json::to_value(&settings).map_err(internal)?,
         );
+        // The frame is another size than it was, or was already not its
+        // components': say what it is now, and fit the plate solution to
+        // it again from a component's.
+        if crop.is_some() || cropped_before.is_some() {
+            set_frame_size(obj, frame);
+        }
+        if crop != cropped_before {
+            if let Some((solve, _)) = plate_solve_of(&sources) {
+                obj.insert(PLATE_SOLVE_KEY.to_string(), solve_for(solve, crop));
+            }
+        }
         match integration_seconds(&sources) {
             Some(seconds) => obj.insert(INTEGRATION_KEY.to_string(), serde_json::json!(seconds)),
             None => obj.remove(INTEGRATION_KEY),
@@ -1173,4 +1331,107 @@ pub fn realign(
             .collect()
     };
     set_components(state, rt, permit, user_id, composite_id, &specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64, within: f64) -> bool {
+        (a - b).abs() < within
+    }
+
+    /// A 6000 x 4000 frame at 3.6 arcsec a pixel (0.001 degrees), north
+    /// up and east left, in the top-left pixel frame the daemon's solver
+    /// writes.
+    fn solve() -> serde_json::Value {
+        serde_json::json!({
+            "success": true,
+            "center_ra": 60.0,
+            "center_dec": 36.0,
+            "pixel_scale": 3.6,
+            "rotation": 0.0,
+            "width_deg": 6.0,
+            "height_deg": 4.0,
+            "image_width": 6000,
+            "image_height": 4000,
+            "solver": "tetra3",
+            "wcs": {
+                "crpix": [3000.0, 2000.0],
+                "crval": [60.0, 36.0],
+                "cd": [[-0.001, 0.0], [0.0, -0.001]],
+                "pixel_origin": "top-left"
+            }
+        })
+    }
+
+    #[test]
+    fn a_cropped_composite_keeps_the_sky_of_its_component() {
+        // The left 58 columns and bottom 10 rows gone
+        let crop = Crop {
+            x: 58,
+            y: 0,
+            width: 5942,
+            height: 3990,
+        };
+        let cropped = cropped_plate_solve(&solve(), crop);
+        assert_eq!(cropped["image_width"], 5942);
+        assert_eq!(cropped["image_height"], 3990);
+        assert!(close(cropped["width_deg"].as_f64().unwrap(), 5.942, 1e-9));
+        assert!(close(cropped["height_deg"].as_f64().unwrap(), 3.990, 1e-9));
+        // The same pixel of sky is the reference, 58 columns nearer the edge
+        assert_eq!(cropped["wcs"]["crpix"], serde_json::json!([2942.0, 2000.0]));
+        assert_eq!(cropped["wcs"]["crval"], solve()["wcs"]["crval"]);
+        assert_eq!(cropped["wcs"]["cd"], solve()["wcs"]["cd"]);
+        // The middle moved 29 px right (west: RA falls) and 5 px up (north)
+        let (ra, dec) = (
+            cropped["center_ra"].as_f64().unwrap(),
+            cropped["center_dec"].as_f64().unwrap(),
+        );
+        let west = 29.0 * 0.001 / 36f64.to_radians().cos();
+        assert!(close(ra, 60.0 - west, 1e-4), "{ra}");
+        assert!(close(dec, 36.0 + 0.005, 1e-4), "{dec}");
+        // What it does not touch is as it was
+        for key in ["pixel_scale", "rotation", "solver", "success"] {
+            assert_eq!(cropped[key], solve()[key], "{key}");
+        }
+    }
+
+    #[test]
+    fn a_solution_in_a_fits_frame_counts_rows_from_the_bottom() {
+        let mut fits = solve();
+        fits["wcs"].as_object_mut().unwrap().remove("pixel_origin");
+        // The bottom 10 rows gone: in a frame counted from the bottom the
+        // reference pixel is 10 rows lower
+        let crop = Crop {
+            x: 0,
+            y: 0,
+            width: 6000,
+            height: 3990,
+        };
+        let cropped = cropped_plate_solve(&fits, crop);
+        assert_eq!(cropped["wcs"]["crpix"], serde_json::json!([3000.0, 1990.0]));
+    }
+
+    #[test]
+    fn a_solution_without_a_wcs_gets_the_size_and_field_only() {
+        let mut bare = solve();
+        bare.as_object_mut().unwrap().remove("wcs");
+        let crop = Crop {
+            x: 58,
+            y: 0,
+            width: 5942,
+            height: 3990,
+        };
+        let cropped = cropped_plate_solve(&bare, crop);
+        assert_eq!(cropped["image_width"], 5942);
+        assert!(close(cropped["width_deg"].as_f64().unwrap(), 5.942, 1e-9));
+        assert_eq!(cropped["center_ra"], 60.0);
+        assert_eq!(cropped["center_dec"], 36.0);
+        // Without a pixel scale the field shrinks in proportion
+        bare.as_object_mut().unwrap().remove("pixel_scale");
+        let cropped = cropped_plate_solve(&bare, crop);
+        assert!(close(cropped["width_deg"].as_f64().unwrap(), 5.942, 1e-9));
+        assert!(close(cropped["height_deg"].as_f64().unwrap(), 3.990, 1e-9));
+    }
 }

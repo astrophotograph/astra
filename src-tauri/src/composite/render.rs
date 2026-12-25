@@ -441,8 +441,33 @@ mod tests {
             view.saturation = v;
         }
         println!("loaded {} planes in {:?}", planes.len(), started.elapsed());
-        // ASTRA_COMPOSITE_PREP: JSON steps run on every channel first
+        // Lined up and cropped as `store` does it: against H, else the first
         let mut planes = planes;
+        {
+            use crate::composite::align;
+            let anchor = channels.iter().position(|c| c == "H").unwrap_or(0);
+            let reference = planes[anchor].clone();
+            let transforms: Vec<_> = planes
+                .iter()
+                .enumerate()
+                .map(|(index, plane)| {
+                    if index == anchor {
+                        Default::default()
+                    } else {
+                        align::measure(&reference, plane)
+                    }
+                })
+                .collect();
+            let area = align::common_area(reference.width, reference.height, &transforms);
+            println!("transforms {transforms:?}, crop {area:?}");
+            for (plane, transform) in planes.iter_mut().zip(&transforms) {
+                align::apply(plane, *transform);
+                if let Some(area) = area {
+                    align::crop(plane, area).unwrap();
+                }
+            }
+        }
+        // ASTRA_COMPOSITE_PREP: JSON steps run on every channel first
         if let Ok(steps) = std::env::var("ASTRA_COMPOSITE_PREP") {
             let steps: Vec<processinator::Step> = serde_json::from_str(&steps).expect("steps");
             let prep: crate::composite::prep::Prep = channels
