@@ -105,6 +105,16 @@ enum Command {
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
+    /// Make the colour composites the library lacks: filter stacks of one
+    /// target and night (H, O, S; or the R, G, B planes of a colour
+    /// camera) that were loaded before composites were made as images
+    /// arrive. Sets that have their composite, and sets whose composite
+    /// you deleted, are left alone. Safe to repeat.
+    BackfillComposites {
+        /// Show what would be made without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Watch a directory and upload stacked images as they appear.
     Watch {
         /// Directory to watch (recursively).
@@ -297,6 +307,60 @@ fn run() -> Result<()> {
             );
             Ok(())
         }
+        Command::BackfillComposites { dry_run } => {
+            let creds = config::resolve(&config_path, cli.server, cli.token)?;
+            let client = client::Client::new(&creds);
+            // The plan first; then one request per composite, so a long
+            // run shows its progress and no request outlives a proxy.
+            let plan = client.backfill_composites(true, None)?.planned;
+            let (mut made, mut failed) = (0usize, 0usize);
+            for set in &plan {
+                let line = composite_line(set);
+                if dry_run {
+                    println!("? {line}");
+                    continue;
+                }
+                match client.backfill_composites(false, Some(std::slice::from_ref(&set.key))) {
+                    Ok(report) if report.created + report.updated > 0 => {
+                        made += 1;
+                        println!("+ {line}");
+                    }
+                    Ok(report) => match report.failed.first() {
+                        Some(failure) => {
+                            failed += 1;
+                            println!("! {line}  {}", failure.error);
+                        }
+                        // Made meanwhile by an upload's own pass.
+                        None => println!("= {line}"),
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        println!("! {line}  {e:#}");
+                    }
+                }
+            }
+            if dry_run {
+                println!(
+                    "{} composite{} would be made",
+                    plan.len(),
+                    if plan.len() == 1 { "" } else { "s" }
+                );
+                return Ok(());
+            }
+            println!(
+                "{made} composite{} made{}",
+                if made == 1 { "" } else { "s" },
+                if failed > 0 {
+                    format!("; {failed} failed")
+                } else {
+                    String::new()
+                }
+            );
+            if failed > 0 {
+                bail!("{failed} composite{} failed", if failed == 1 { "" } else { "s" });
+            }
+            Ok(())
+        }
         Command::Watch {
             dir,
             opts,
@@ -334,4 +398,63 @@ fn read_line(prompt: &str) -> Result<String> {
         .read_line(&mut line)
         .context("reading token from stdin")?;
     Ok(line)
+}
+
+/// One set of a composite backfill, as a line: night, target, what it
+/// becomes. `2026-12-17  IC 1848  SHO (H, O, S)`.
+fn composite_line(set: &client::PlannedComposite) -> String {
+    let palette = match set.palette.as_str() {
+        // A palette of two filters is named by them; "bicolour" says less.
+        "bicolour" | "mono" => set.channels.join("+"),
+        other => other.to_uppercase(),
+    };
+    format!(
+        "{}  {}  {} ({}){}",
+        set.session_date,
+        set.target_name,
+        palette,
+        set.channels.join(", "),
+        if set.action == "update" {
+            "  (adds to its composite)"
+        } else {
+            ""
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn planned(palette: &str, channels: &[&str], action: &str) -> client::PlannedComposite {
+        client::PlannedComposite {
+            key: "k".to_string(),
+            action: action.to_string(),
+            palette: palette.to_string(),
+            target_name: "IC 1848".to_string(),
+            session_date: "2026-12-17".to_string(),
+            channels: channels.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_backfilled_set_reads_as_night_target_and_palette() {
+        assert_eq!(
+            composite_line(&planned("sho", &["H", "O", "S"], "create")),
+            "2026-12-17  IC 1848  SHO (H, O, S)"
+        );
+        assert_eq!(
+            composite_line(&planned("bicolour", &["H", "S"], "update")),
+            "2026-12-17  IC 1848  H+S (H, S)  (adds to its composite)"
+        );
+    }
+
+    #[test]
+    fn backfill_composites_parses() {
+        let cli = Cli::try_parse_from(["astra-cli", "backfill-composites", "-n"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::BackfillComposites { dry_run: true }
+        ));
+    }
 }

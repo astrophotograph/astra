@@ -95,6 +95,36 @@ pub struct AssetStored {
     pub session_date: Option<String>,
 }
 
+/// `POST /api/composites/backfill` response.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositeBackfill {
+    pub planned: Vec<PlannedComposite>,
+    pub created: usize,
+    pub updated: usize,
+    #[serde(default)]
+    pub failed: Vec<FailedComposite>,
+}
+
+/// A set of filter stacks whose composite is missing or incomplete.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlannedComposite {
+    /// Names the set in a later request.
+    pub key: String,
+    /// `create` or `update`.
+    pub action: String,
+    pub palette: String,
+    pub target_name: String,
+    pub session_date: String,
+    pub channels: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FailedComposite {
+    pub error: String,
+}
+
 /// `POST /api/session-log/backfill` response.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +262,24 @@ impl Client {
             .send()
             .map_err(|e| anyhow!("{} unreachable: {e}", self.base))?;
         Self::parse(resp, "filing into the observation log")
+    }
+
+    /// Make the composites the library lacks: sets of filter stacks of one
+    /// target and night that were loaded before composites were made
+    /// automatically. `only` limits a run to the sets with these keys.
+    pub fn backfill_composites(
+        &self,
+        dry_run: bool,
+        only: Option<&[String]>,
+    ) -> Result<CompositeBackfill> {
+        let resp = self
+            .http
+            .post(self.url("/api/composites/backfill"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "dry_run": dry_run, "only": only }))
+            .send()
+            .map_err(|e| anyhow!("{} unreachable: {e}", self.base))?;
+        Self::parse(resp, "making composites")
     }
 
     /// The caller's image whose stored bytes have this blake3, if any.

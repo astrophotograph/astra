@@ -72,6 +72,34 @@ astra-cli backfill-log --since 2026-11-01    # file them
 It files every visible image that has an observation date and is in no
 session yet. Hidden images are left alone, and repeating it is harmless.
 
+## Composites of filter stacks
+
+The server makes a colour composite when the second filter of a target
+arrives: mono H, O and S stacks of one night become one picture (SHO for
+three, HOO or a two-colour mix for two), and the R, G and B plane files of
+a colour camera's live stack become its RGB picture. The stacks stay in
+the library, tucked under the composite.
+
+Stacks that were loaded before that existed, or whose automatic pass was
+skipped, get theirs with:
+
+```
+astra-cli backfill-composites -n    # what would be made
+astra-cli backfill-composites       # make them
+```
+
+```
++ 2026-12-17  IC 1848  SHO (H, O, S)
++ 2026-12-18  LBN 950  HOO (H, O)
+! 2026-12-18  M42  SHO (H, O, S)  source_unavailable: …
+2 composites made; 1 failed
+```
+
+One request per composite, so a long run shows its progress. Sets that
+have their composite are skipped, as are sets whose automatic composite you
+deleted, so repeating it is harmless; a failed set is tried again by the
+next run (exit status 1 when any failed).
+
 ## Idempotence
 
 Two layers keep repeats harmless:

@@ -279,6 +279,10 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             axum::routing::post(composite::create_composite),
         )
         .route(
+            "/composites/backfill",
+            axum::routing::post(composite::backfill_composites),
+        )
+        .route(
             "/composites/{id}/render",
             axum::routing::post(composite::render_composite),
         )

@@ -420,6 +420,88 @@ pub fn run(
     }
 }
 
+/// What a backfill pass would do about one set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlannedAction {
+    /// The set has no automatic composite.
+    Create,
+    /// Its composite is behind the set (a channel or a newer stack missing).
+    Update,
+}
+
+/// A set whose automatic composite is missing or behind.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Planned {
+    /// Names the set in a request: the id of one of its component images.
+    pub key: String,
+    pub action: PlannedAction,
+    /// The palette the composite gets (or keeps being offered) by default.
+    pub palette: super::Palette,
+    #[serde(flatten)]
+    pub set: PlannedSet,
+}
+
+/// Every set of a library that a backfill would act on, oldest night
+/// first: sets without their automatic composite, and sets whose composite
+/// lacks a channel or a newer stack. Sets a user dismissed are left out.
+pub fn plan(conn: &mut SqliteConnection, user_id: &str) -> Result<Vec<Planned>, String> {
+    let mut planned = Vec::new();
+    for set in sets(conn, user_id).map_err(|e| e.to_string())? {
+        let action = match need_of(conn, user_id, &set)? {
+            Need::Create => PlannedAction::Create,
+            Need::Update(_) => PlannedAction::Update,
+            Need::Nothing(_) | Need::Dismissed => continue,
+        };
+        let Some(key) = set.components.first().map(|c| c.image_id.clone()) else {
+            continue;
+        };
+        planned.push(Planned {
+            key,
+            action,
+            palette: super::palette::default_palette(&set.channels),
+            set,
+        });
+    }
+    planned.sort_by(|a, b| {
+        (a.set.session_date, &a.set.target_key, &a.key).cmp(&(
+            b.set.session_date,
+            &b.set.target_key,
+            &b.key,
+        ))
+    });
+    Ok(planned)
+}
+
+/// Bring one planned set up to date, off the async thread: waits up to
+/// `wait` for the user's processing slot, holds it for this one composite
+/// only, and turns a panic in the render into an error.
+pub async fn apply_planned(
+    state: &Arc<DaemonState>,
+    user_id: &str,
+    set: PlannedSet,
+    wait: Duration,
+) -> Result<Outcome, String> {
+    let Some(permit) = wait_for_slot(state, user_id, wait).await else {
+        return Err("processing already in progress; try again".to_string());
+    };
+    let rt = Handle::current();
+    let (state, user_id) = (state.clone(), user_id.to_string());
+    let done = tokio::task::spawn_blocking(move || {
+        catch_unwind(AssertUnwindSafe(|| {
+            apply(&state, &rt, &permit, &user_id, &set)
+        }))
+    })
+    .await;
+    match done {
+        Ok(Ok(Ok(outcome))) => Ok(outcome),
+        Ok(Ok(Err(e))) => Err(e.to_string()),
+        Ok(Err(_)) => Err("render panicked".to_string()),
+        Err(e) => Err(format!("render task: {e}")),
+    }
+}
+
 /// Whether a stored image calls for a render at all: the cheap question,
 /// asked before a slot is waited for.
 fn wants_render(state: &DaemonState, user_id: &str, image_id: &str) -> Result<bool, String> {
@@ -433,8 +515,12 @@ fn wants_render(state: &DaemonState, user_id: &str, image_id: &str) -> Result<bo
     ))
 }
 
-async fn wait_for_slot(state: &DaemonState, user_id: &str) -> Option<ProcessingPermit> {
-    let deadline = tokio::time::Instant::now() + SLOT_WAIT;
+async fn wait_for_slot(
+    state: &DaemonState,
+    user_id: &str,
+    wait: Duration,
+) -> Option<ProcessingPermit> {
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Some(permit) = state.processing.try_acquire(user_id) {
             return Some(permit);
@@ -473,7 +559,7 @@ pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, ima
                 return;
             }
         }
-        let Some(permit) = wait_for_slot(&state, &user_id).await else {
+        let Some(permit) = wait_for_slot(&state, &user_id, SLOT_WAIT).await else {
             log::warn!(
                 "auto composite for image {image_id}: processing slot of {user_id} stayed busy; left for the backfill"
             );

@@ -8,6 +8,9 @@
 //!   over a palette name; neither means "as stored"). The composite is
 //!   marked as edited by a person. Answers 200 with the image.
 //!
+//! - `POST /api/composites/backfill` makes the automatic composites the
+//!   caller's library lacks: `{ "dry_run"?, "only"?: [key] }`.
+//!
 //! A composite is deleted like any image (`DELETE /api/images/{id}`); its
 //! components are released, not deleted.
 //!
@@ -26,6 +29,7 @@ use serde::Deserialize;
 use super::api::{image_out_linked, internal, not_found};
 use super::auth::AuthedUser;
 use super::DaemonState;
+use crate::composite::auto::{self, Outcome, Planned};
 use crate::composite::store::{self, ComponentSpec, CompositeError, CreateOpts, Look};
 use crate::composite::Palette;
 
@@ -153,6 +157,111 @@ pub async fn render_composite(
         Ok(Err(e)) => error_response("render composite", e),
         Err(e) => internal("render composite task", e.to_string()),
     }
+}
+
+/// How long a backfill waits for the caller's processing slot before each
+/// composite (an upload's own automatic pass may hold it for a moment).
+const BACKFILL_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BackfillBody {
+    /// Report what would be made without writing.
+    #[serde(default)]
+    dry_run: bool,
+    /// Only the planned sets with these keys (as a dry run lists them).
+    /// Lets a client work through a long plan one request per composite.
+    only: Option<Vec<String>>,
+}
+
+/// `POST /api/composites/backfill` — make or complete the automatic
+/// composites of sets that are already in the caller's library: images
+/// loaded before composites existed, and sets whose automatic pass was
+/// skipped. Safe to repeat: a set that has its composite is not planned.
+///
+/// The request holds the caller's processing slot for one composite at a
+/// time, not for the run, and a set that fails is reported and does not
+/// stop the others.
+pub async fn backfill_composites(
+    State(state): State<Arc<DaemonState>>,
+    user: AuthedUser,
+    body: axum::body::Bytes,
+) -> Response {
+    let body: BackfillBody =
+        if body.iter().all(u8::is_ascii_whitespace) {
+            BackfillBody::default()
+        } else {
+            match serde_json::from_slice(&body) {
+                Ok(body) => body,
+                Err(e) => return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "invalid body", "message": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        };
+    let db = state.db.clone();
+    let user_id = user.user_id.clone();
+    let planned = tokio::task::spawn_blocking(move || -> Result<Vec<Planned>, String> {
+        let mut conn = db.get().map_err(|e| e.to_string())?;
+        auto::plan(&mut conn, &user_id)
+    })
+    .await;
+    let mut planned = match planned {
+        Ok(Ok(planned)) => planned,
+        Ok(Err(e)) => return internal("composite backfill plan", e),
+        Err(e) => return internal("composite backfill plan task", e.to_string()),
+    };
+    if let Some(only) = &body.only {
+        planned.retain(|p| only.contains(&p.key));
+    }
+
+    let (mut created, mut updated) = (0usize, 0usize);
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    if !body.dry_run {
+        for item in &planned {
+            let outcome =
+                auto::apply_planned(&state, &user.user_id, item.set.clone(), BACKFILL_SLOT_WAIT)
+                    .await;
+            match outcome {
+                Ok(Outcome::Created(id)) => {
+                    created += 1;
+                    done.push(serde_json::json!({ "key": item.key, "compositeId": id }));
+                }
+                Ok(Outcome::Updated(id)) => {
+                    updated += 1;
+                    done.push(serde_json::json!({ "key": item.key, "compositeId": id }));
+                }
+                // Brought up to date by an upload's own pass meanwhile, or
+                // dismissed since the plan was made: nothing to report.
+                Ok(Outcome::UpToDate(_) | Outcome::Dismissed | Outcome::NoSet) => {}
+                Err(error) => {
+                    log::warn!(
+                        "composite backfill for {}: {} {}: {error}",
+                        user.user_id,
+                        item.set.session_date,
+                        item.set.target_name
+                    );
+                    failed.push(serde_json::json!({
+                        "key": item.key,
+                        "targetKey": item.set.target_key,
+                        "targetName": item.set.target_name,
+                        "sessionDate": item.set.session_date,
+                        "error": error,
+                    }));
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({
+        "dryRun": body.dry_run,
+        "planned": planned,
+        "created": created,
+        "updated": updated,
+        "done": done,
+        "failed": failed,
+    }))
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1549,5 +1658,284 @@ pub(crate) mod tests {
             image_row(&state, &second).unwrap().location.as_deref(),
             Some("RA: 44")
         );
+    }
+
+    // ---- backfill ----
+
+    /// A stack that was in the library before composites existed: stored
+    /// without a filter (so nothing was combined when it arrived), then
+    /// given one.
+    async fn old_stack(
+        state: &Arc<DaemonState>,
+        router: &axum::Router,
+        token: &str,
+        object: &str,
+        filter: &str,
+        date_obs: &str,
+        seed: u64,
+    ) -> String {
+        let id = upload_stack(
+            router,
+            token,
+            &format!("{object} {filter}.fits"),
+            object,
+            None,
+            date_obs,
+            32,
+            seed,
+            true,
+        )
+        .await;
+        let row = image_row(state, &id).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        metadata["FILTER"] = serde_json::json!(filter);
+        diesel::update(images::table.find(&id))
+            .set(images::metadata.eq(Some(metadata.to_string())))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+        id
+    }
+
+    async fn backfill(
+        router: &axum::Router,
+        token: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let (status, report) = send(
+            router,
+            "POST",
+            "/api/composites/backfill",
+            token,
+            body.to_string().into_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        report
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_makes_the_composites_a_library_lacks() {
+        let (state, _tmp, alice, bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        const LATER: &str = "2026-12-19T03:10:00";
+        // Two sets from before the feature, on two nights…
+        let h = old_stack(&state, &router, &alice, "IC 1848", "H", NIGHT, 1).await;
+        let o = old_stack(&state, &router, &alice, "IC 1848", "O", NIGHT, 2).await;
+        let s = old_stack(&state, &router, &alice, "IC 1848", "S", NIGHT, 3).await;
+        old_stack(&state, &router, &alice, "M 42", "H", LATER, 4).await;
+        old_stack(&state, &router, &alice, "M 42", "O", LATER, 5).await;
+        // …a lone stack, and a set that got its composite as it arrived.
+        old_stack(&state, &router, &alice, "NGC 1499", "H", LATER, 6).await;
+        upload_stack(
+            &router,
+            &alice,
+            "R-H.fits",
+            "Rosette",
+            Some("H"),
+            LATER,
+            32,
+            7,
+            true,
+        )
+        .await;
+        let last = upload_stack(
+            &router,
+            &alice,
+            "R-O.fits",
+            "Rosette",
+            Some("O"),
+            LATER,
+            32,
+            8,
+            true,
+        )
+        .await;
+        auto_now(&state, "alice", &last).await;
+        assert_eq!(composites(&state, "alice").len(), 1);
+
+        // A dry run lists the two and writes nothing.
+        let dry = backfill(&router, &alice, serde_json::json!({ "dry_run": true })).await;
+        assert_eq!(dry["dryRun"], true);
+        let planned = dry["planned"].as_array().unwrap();
+        assert_eq!(planned.len(), 2, "{dry}");
+        assert_eq!(planned[0]["targetName"], "IC 1848");
+        assert_eq!(planned[0]["sessionDate"], "2026-12-17");
+        assert_eq!(planned[0]["channels"], serde_json::json!(["H", "O", "S"]));
+        assert_eq!(planned[0]["palette"], "sho");
+        assert_eq!(planned[0]["action"], "create");
+        assert_eq!(planned[0]["components"].as_array().unwrap().len(), 3);
+        assert_eq!(planned[1]["targetName"], "M 42");
+        assert_eq!(planned[1]["palette"], "hoo");
+        assert_eq!(dry["created"], 0);
+        assert_eq!(composites(&state, "alice").len(), 1);
+
+        // Someone else's library has nothing to do.
+        let other = backfill(&router, &bob, serde_json::json!({})).await;
+        assert_eq!(other["planned"], serde_json::json!([]));
+
+        // One set by key, as the CLI works through a plan.
+        let key = planned[1]["key"].as_str().unwrap();
+        let one = backfill(&router, &alice, serde_json::json!({ "only": [key] })).await;
+        assert_eq!(one["created"], 1, "{one}");
+        assert_eq!(one["planned"].as_array().unwrap().len(), 1);
+        assert_eq!(composites(&state, "alice").len(), 2);
+
+        // The rest, with an empty body.
+        let (status, rest) = send(
+            &router,
+            "POST",
+            "/api/composites/backfill",
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rest}");
+        assert_eq!(rest["created"], 1, "{rest}");
+        assert_eq!(rest["failed"], serde_json::json!([]));
+        let made = rest["done"][0]["compositeId"].as_str().unwrap();
+        assert_eq!(channels_of(&state, made), ["S", "H", "O"]);
+        let row = image_row(&state, made).unwrap();
+        assert!(settings_of(&row).unwrap().auto);
+        // Filed into the night's session beside its stacks.
+        let mut conn = state.db.get().unwrap();
+        let session = repository::get_image_collection_ids(&mut conn, &h)
+            .unwrap()
+            .remove(0);
+        assert!(repository::is_image_in_collection(&mut conn, &session, made).unwrap());
+        drop(conn);
+        let _ = (&o, &s);
+
+        // Again: nothing left.
+        let again = backfill(&router, &alice, serde_json::json!({})).await;
+        assert_eq!(again["planned"], serde_json::json!([]));
+        assert_eq!(again["created"], 0);
+        assert_eq!(composites(&state, "alice").len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_reports_a_set_that_fails_and_makes_the_others() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        const LATER: &str = "2026-12-19T03:10:00";
+        let broken = old_stack(&state, &router, &alice, "IC 1848", "H", NIGHT, 1).await;
+        old_stack(&state, &router, &alice, "IC 1848", "O", NIGHT, 2).await;
+        old_stack(&state, &router, &alice, "M 42", "H", LATER, 4).await;
+        old_stack(&state, &router, &alice, "M 42", "O", LATER, 5).await;
+        // The first set's H stack points at bytes that are not there.
+        let row = image_row(&state, &broken).unwrap();
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        metadata["hoardfs"]["hfs_path"] = serde_json::json!("/2026-12/gone.fits");
+        diesel::update(images::table.find(&broken))
+            .set(images::metadata.eq(Some(metadata.to_string())))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+
+        let report = backfill(&router, &alice, serde_json::json!({})).await;
+        assert_eq!(report["planned"].as_array().unwrap().len(), 2, "{report}");
+        assert_eq!(report["created"], 1, "{report}");
+        let failed = report["failed"].as_array().unwrap();
+        assert_eq!(failed.len(), 1, "{report}");
+        assert_eq!(failed[0]["targetName"], "IC 1848");
+        assert_eq!(failed[0]["sessionDate"], "2026-12-17");
+        assert!(!failed[0]["error"].as_str().unwrap().is_empty());
+        let made = composites(&state, "alice");
+        assert_eq!(made.len(), 1);
+        assert_eq!(made[0].summary.as_deref(), Some("M 42"));
+        // The slot is free again after a failure.
+        assert!(state.processing.try_acquire("alice").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn backfill_completes_a_composite_that_is_behind_and_respects_a_dismissal() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        const LATER: &str = "2026-12-19T03:10:00";
+        // H+O composited as they arrived; S was in the library unlabelled.
+        upload_stack(
+            &router,
+            &alice,
+            "W-H.fits",
+            "W",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            true,
+        )
+        .await;
+        let o = upload_stack(
+            &router,
+            &alice,
+            "W-O.fits",
+            "W",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            true,
+        )
+        .await;
+        auto_now(&state, "alice", &o).await;
+        let id = composites(&state, "alice").remove(0).id;
+        assert_eq!(channels_of(&state, &id), ["H", "O"]);
+        old_stack(&state, &router, &alice, "W", "S", NIGHT, 3).await;
+        // A set whose automatic composite its owner deleted.
+        upload_stack(
+            &router,
+            &alice,
+            "X-H.fits",
+            "X",
+            Some("H"),
+            LATER,
+            32,
+            4,
+            true,
+        )
+        .await;
+        let x = upload_stack(
+            &router,
+            &alice,
+            "X-O.fits",
+            "X",
+            Some("O"),
+            LATER,
+            32,
+            5,
+            true,
+        )
+        .await;
+        auto_now(&state, "alice", &x).await;
+        let unwanted = composites(&state, "alice")
+            .into_iter()
+            .find(|c| c.summary.as_deref() == Some("X"))
+            .unwrap()
+            .id;
+        let (status, _) = send(
+            &router,
+            "DELETE",
+            &format!("/api/images/{unwanted}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert!(status.is_success());
+
+        let dry = backfill(&router, &alice, serde_json::json!({ "dry_run": true })).await;
+        let planned = dry["planned"].as_array().unwrap();
+        assert_eq!(planned.len(), 1, "{dry}");
+        assert_eq!(planned[0]["action"], "update");
+        assert_eq!(planned[0]["targetName"], "W");
+
+        let report = backfill(&router, &alice, serde_json::json!({})).await;
+        assert_eq!(report["updated"], 1, "{report}");
+        assert_eq!(report["created"], 0);
+        assert_eq!(report["done"][0]["compositeId"], id.as_str());
+        assert_eq!(channels_of(&state, &id), ["S", "H", "O"]);
+        assert_eq!(composites(&state, "alice").len(), 1);
     }
 }
