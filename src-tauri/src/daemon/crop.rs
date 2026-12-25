@@ -25,6 +25,10 @@
 //! - not at all when the preview was attached from outside Astra
 //!   (`rendition`): that picture is the owner's own file. The crop is
 //!   stored and applies to what is run here later.
+//!
+//! A composite is drawn from its components with the look it has
+//! (`composite::store::set_crop`); its rectangle is in its own frame,
+//! which is its components' after the automatic crop.
 
 use std::sync::Arc;
 
@@ -168,6 +172,7 @@ fn redraw(
 fn apply(
     state: &DaemonState,
     rt: &tokio::runtime::Handle,
+    permit: &super::process::ProcessingPermit,
     user_id: &str,
     id: &str,
     wanted: Option<CropRect>,
@@ -182,10 +187,29 @@ fn apply(
         return Ok(image);
     }
 
-    // A composite is drawn from its components (it stores the rectangle
-    // only, for now); an attached rendition is the owner's own picture.
-    let redrawn = !crate::composite::is_composite(&image)
-        && !super::rendition::is_externally_processed(&image);
+    // A composite is drawn from its components, by the code that draws
+    // it every other time; it stores the crop with the picture.
+    if crate::composite::is_composite(&image) {
+        use crate::composite::store::CompositeError;
+        let image = crate::composite::store::set_crop(state, rt, permit, user_id, id, crop)
+            .map_err(|e| match e {
+                CompositeError::NotFound => Refusal::NotFound,
+                CompositeError::SourceUnavailable(_) => Refusal::SourceUnavailable,
+                CompositeError::Invalid(m) | CompositeError::InvalidPrep(m) => Refusal::Invalid(m),
+                CompositeError::Internal(m) => Refusal::Internal(m),
+            })?;
+        log::info!(
+            "crop of composite {id} for {user_id}: {}",
+            crop.map_or("cleared".to_string(), |c| format!(
+                "{} x {} at ({}, {})",
+                c.w, c.h, c.x, c.y
+            ))
+        );
+        return Ok(image);
+    }
+
+    // An attached rendition is the owner's own picture: not redrawn.
+    let redrawn = !super::rendition::is_externally_processed(&image);
     if redrawn {
         redraw(state, rt, user_id, &image, crop)?;
     }
@@ -274,8 +298,8 @@ pub async fn set_crop(
     let user_id = user.user_id.clone();
     let done = tokio::task::spawn_blocking(move || {
         // The slot is held until the picture is stored
-        let _permit = permit;
-        apply(&task_state, &rt, &user_id, &id, wanted)
+        let permit = permit;
+        apply(&task_state, &rt, &permit, &user_id, &id, wanted)
     })
     .await;
     match done {

@@ -3079,4 +3079,208 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(fresh.unwrap(), etag);
     }
+
+    // ---- the owner's crop of a composite (`crate::crop`) ----
+
+    /// An H+O composite of 96 px stacks; returns ([h, o], composite id).
+    async fn hoo_96(router: &axum::Router, token: &str) -> ([String; 2], String) {
+        let h = upload_filter(router, token, "IC 1848", "H", 96).await;
+        let o = upload_filter(router, token, "IC 1848", "O", 96).await;
+        let (status, made) = create(
+            router,
+            token,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]), "palette": "hoo" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        ([h, o], made["id"].as_str().unwrap().to_string())
+    }
+
+    async fn set_crop(
+        router: &axum::Router,
+        token: &str,
+        id: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        send(
+            router,
+            "POST",
+            &format!("/api/images/{id}/crop"),
+            token,
+            body.to_string().into_bytes(),
+            &[],
+        )
+        .await
+    }
+
+    async fn preview_size(router: &axum::Router, token: &str, id: &str) -> (u32, u32) {
+        let (status, _, bytes) =
+            get_bytes(router, &format!("/api/images/{id}/preview"), token).await;
+        assert_eq!(status, StatusCode::OK);
+        let picture = image::load_from_memory(&bytes).unwrap();
+        (picture.width(), picture.height())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_can_crop_a_composite_and_take_the_crop_off_again() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let (_, id) = hoo_96(&router, &alice).await;
+        let (whole_etag, whole_size, whole_planes) = editor_payload(&router, &alice, &id, "").await;
+        assert_eq!(whole_size, (96, 96));
+        assert_eq!(preview_size(&router, &alice, &id).await, (96, 96));
+
+        let (status, image) = set_crop(
+            &router,
+            &alice,
+            &id,
+            serde_json::json!({ "x": 8, "y": 4, "w": 80, "h": 70 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{image}");
+        assert_eq!(image["crop_rect"], r#"{"x":8,"y":4,"w":80,"h":70}"#);
+        assert_eq!(preview_size(&router, &alice, &id).await, (80, 70));
+        let (etag, size, planes) = editor_payload(&router, &alice, &id, "").await;
+        assert_eq!(size, (80, 70));
+        assert!(etag.ends_with("-c8.4.80.70\""), "{etag}");
+        assert_ne!(etag, whole_etag);
+        assert_eq!(planes.len(), whole_planes.len());
+
+        let row = image_row(&state, &id).unwrap();
+        // Its frame is what it was: the crop is beside it
+        assert_eq!(crate::crop::frame_of(&row), Some((96, 96)));
+        // Cropping is not a choice of look
+        let settings = settings_of(&row).unwrap();
+        assert!(!settings.edited);
+        assert_eq!(settings.crop, None, "no automatic crop was made of it");
+
+        // A render with a view keeps the crop
+        let view = serde_json::to_value(&settings.view).unwrap();
+        let (status, rendered) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/render"),
+            &alice,
+            serde_json::json!({ "view": view }).to_string().into_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        assert_eq!(rendered["crop_rect"], r#"{"x":8,"y":4,"w":80,"h":70}"#);
+        assert_eq!(preview_size(&router, &alice, &id).await, (80, 70));
+
+        // A rectangle of the stacks' frame that is not inside the
+        // composite's is refused
+        let (status, answer) = set_crop(
+            &router,
+            &alice,
+            &id,
+            serde_json::json!({ "x": 40, "y": 0, "w": 80, "h": 70 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(answer["error"], "invalid_crop");
+
+        let (status, image) = set_crop(&router, &alice, &id, serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{image}");
+        assert!(image["crop_rect"].is_null());
+        assert_eq!(preview_size(&router, &alice, &id).await, (96, 96));
+        let (etag, size, planes) = editor_payload(&router, &alice, &id, "").await;
+        assert_eq!(size, (96, 96));
+        assert_eq!(etag, whole_etag);
+        assert_eq!(planes, whole_planes);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stacks_own_crop_is_not_its_composites() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let ([h, _o], id) = hoo_96(&router, &alice).await;
+        let (_, size, before) = editor_payload(&router, &alice, &id, "").await;
+
+        // The H stack cropped as a picture of its own
+        let (status, image) = set_crop(
+            &router,
+            &alice,
+            &h,
+            serde_json::json!({ "x": 10, "y": 10, "w": 64, "h": 64 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{image}");
+        assert!(image_row(&state, &h).unwrap().crop_rect.is_some());
+
+        // The composite reads it whole: same size, same planes, and it can
+        // still be measured and drawn again
+        let (_, after_size, after) = editor_payload(&router, &alice, &id, "").await;
+        assert_eq!(after_size, size);
+        assert_eq!(after, before);
+        let (status, aligned) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/align"),
+            &alice,
+            Vec::new(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{aligned}");
+        assert_eq!(preview_size(&router, &alice, &id).await, (96, 96));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_composites_crop_lasts_as_long_as_its_frame() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let (_, id) = hoo_96(&router, &alice).await;
+        let (status, _) = set_crop(
+            &router,
+            &alice,
+            &id,
+            serde_json::json!({ "x": 8, "y": 4, "w": 80, "h": 70 }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Measured again: the same stacks, the same frame, the crop stays
+        let (status, aligned) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/align"),
+            &alice,
+            Vec::new(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{aligned}");
+        assert_eq!(aligned["crop_rect"], r#"{"x":8,"y":4,"w":80,"h":70}"#);
+        assert_eq!(preview_size(&router, &alice, &id).await, (80, 70));
+        assert_eq!(editor_payload(&router, &alice, &id, "").await.1, (80, 70));
+
+        // Given stacks of another size, its frame is another one: the
+        // rectangle was chosen on pixels that are gone
+        let h = upload_filter(&router, &alice, "M 1", "H", 80).await;
+        let o = upload_filter(&router, &alice, "M 1", "O", 80).await;
+        let permit = loop {
+            if let Some(permit) = state.processing.try_acquire("alice") {
+                break permit;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let rt = tokio::runtime::Handle::current();
+        let (task_state, task_id) = (state.clone(), id.clone());
+        let updated = tokio::task::spawn_blocking(move || {
+            let specs = [(h, "H"), (o, "O")].map(|(image_id, channel)| ComponentSpec {
+                image_id,
+                channel: channel.to_string(),
+                source_plane: "L".to_string(),
+            });
+            store::set_components(&task_state, &rt, &permit, "alice", &task_id, &specs)
+        })
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(updated.crop_rect, None);
+        assert_eq!(preview_size(&router, &alice, &id).await, (80, 80));
+        assert_eq!(editor_payload(&router, &alice, &id, "").await.1, (80, 80));
+    }
 }

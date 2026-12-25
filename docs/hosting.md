@@ -415,8 +415,26 @@ recipe sent back runs on the image's crop as it is then.
 
 Not cut: plate solving (the solution stays that of the whole frame), a
 composite's reading of its stacks (a stack's crop is the stack's
-picture, not the composite's), and the desktop app. A composite stores
-its rectangle and is not drawn with it yet.
+picture, not the composite's: the components must stay the same size as
+each other), and the desktop app.
+
+**A composite's crop** is a rectangle of the composite's own frame: its
+components' after the automatic crop above, which is what `NAXIS1` x
+`NAXIS2` on its row say. The planes are cut to it after they are moved
+and automatically cropped and before each is prepared, for renders and
+for the editor's data alike (the composite's stretch-data ETag gains the
+same `-c{x}.{y}.{w}.{h}`). The crop route draws it again with the look
+and preparation it has (`composite::store::set_crop`) and does not mark
+it as edited. `NAXIS1`/`NAXIS2` and the plate solution on the row stay
+those of the composite's frame; the rectangle is in `crop_rect`.
+
+The crop lasts as long as the frame it was chosen on. A render or
+`POST /api/composites/{id}/align` that leaves the frame as it was keeps
+it. When the components change so that the frame is another size or is
+cut out of them at another place, it is dropped (and logged): the
+rectangle would name other pixels. This removes what the automatic crop
+cannot, a stack's own ragged border (the few pixels left down the left
+edge of the 2026-12-14 NGC 1499 composite).
 
 ## Plate solving (tetra3)
 

@@ -31,6 +31,7 @@ use super::render::{self, ChannelPlane};
 use super::{align, grouping, is_composite, CONTENT_TYPE};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::fetch_owned_image;
+use crate::crop::CropRect;
 use crate::daemon::process::ProcessingPermit;
 use crate::daemon::DaemonState;
 use crate::db::models::{Image, ImageComponent, NewImage, NewImageComponent};
@@ -413,6 +414,33 @@ fn place_planes(
     Ok(())
 }
 
+/// Cut the placed planes to the owner's crop of the composite
+/// (`crate::crop`, the composite row's `crop_rect`): a rectangle of the
+/// composite's own frame, which is its components' after [`place_planes`]
+/// has cut them to what they share. Before [`prepare_planes`], so the
+/// gradient fit and everything after see only what was kept.
+///
+/// This is the composite's crop. A component's own crop is its picture
+/// as a single stack and is not read here: the components must stay the
+/// same size as each other.
+fn crop_planes(planes: &mut [ChannelPlane], crop: Option<CropRect>) -> Result<(), CompositeError> {
+    let Some(crop) = crop else {
+        return Ok(());
+    };
+    let area = Crop {
+        x: crop.x,
+        y: crop.y,
+        width: crop.w,
+        height: crop.h,
+    };
+    for plane in planes.iter_mut() {
+        align::crop(plane, area).map_err(|problem| {
+            CompositeError::Invalid(format!("the composite's crop no longer fits: {problem}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// Run each plane's own steps on it (gradient removal, denoise): the last
 /// thing done to a plane before it is mixed or sent to the editor.
 fn prepare_planes(planes: &mut [ChannelPlane], prep: &Prep) -> Result<(), CompositeError> {
@@ -527,6 +555,7 @@ pub fn load_planes(
         .and_then(|hfs_path| stored_transforms(state, rt, user_id, &hfs_path, &mut sources));
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     place_planes(&sources, &mut planes, crop)?;
+    crop_planes(&mut planes, CropRect::of(&image))?;
     prepare_planes(&mut planes, &prep)?;
     Ok(planes)
 }
@@ -1056,12 +1085,68 @@ pub enum Look {
 pub fn rerender(
     state: &DaemonState,
     rt: &Handle,
+    permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+    look: Look,
+    prep: Option<Prep>,
+    edited: bool,
+) -> Result<Image, CompositeError> {
+    rerender_with(
+        state,
+        rt,
+        permit,
+        user_id,
+        composite_id,
+        look,
+        prep,
+        edited,
+        None,
+    )
+}
+
+/// Set or clear the owner's crop of a composite (`crate::crop`) and draw
+/// it again with the look and preparation it has. `crop` is in the
+/// composite's own frame and already checked against it
+/// (`crate::crop::frame_of`); `None` clears. Cropping is not a choice of
+/// look: the composite is not marked as edited by it. The picture is
+/// drawn before anything is stored. The caller holds the user's
+/// processing slot.
+pub fn set_crop(
+    state: &DaemonState,
+    rt: &Handle,
+    permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+    crop: Option<CropRect>,
+) -> Result<Image, CompositeError> {
+    rerender_with(
+        state,
+        rt,
+        permit,
+        user_id,
+        composite_id,
+        Look::Stored,
+        None,
+        false,
+        Some(crop),
+    )
+}
+
+/// [`rerender`], drawn with the owner's crop `new_crop` and storing it
+/// when one is given (`Some(None)` clears it), else with the crop the
+/// composite has.
+#[allow(clippy::too_many_arguments)]
+fn rerender_with(
+    state: &DaemonState,
+    rt: &Handle,
     _permit: &ProcessingPermit,
     user_id: &str,
     composite_id: &str,
     look: Look,
     prep: Option<Prep>,
     edited: bool,
+    new_crop: Option<Option<CropRect>>,
 ) -> Result<Image, CompositeError> {
     let (image, mut sources) = {
         let mut conn = state.db.get().map_err(internal)?;
@@ -1102,8 +1187,10 @@ pub fn rerender(
     // The manifest is not rewritten here, so the planes go where it says
     // and are cut as it says.
     let crop = stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
+    let owner_crop = new_crop.unwrap_or_else(|| CropRect::of(&image));
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     place_planes(&sources, &mut planes, crop)?;
+    crop_planes(&mut planes, owner_crop)?;
     prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
     let blob_id = write_files(state, rt, user_id, &hfs_path, None, &jpegs)?;
@@ -1134,6 +1221,8 @@ pub fn rerender(
             .set((
                 images::metadata.eq(Some(metadata.to_string())),
                 images::blob_id.eq(Some(&blob_id)),
+                // What the picture was just drawn with
+                images::crop_rect.eq(owner_crop.map(CropRect::to_stored)),
                 images::updated_at.eq(chrono::Utc::now().naive_utc()),
             ))
             .execute(&mut conn)
@@ -1215,6 +1304,22 @@ pub fn set_components(
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     let crop = align_planes(&mut sources, &mut planes)?;
     let frame = frame_of(&planes);
+    // The owner's crop is a rectangle of the composite's frame. While
+    // that frame is the one it was chosen on (the same size, cut out of
+    // the components at the same place) it still means the same pixels
+    // and is kept; on any other frame it is dropped, not guessed at.
+    let owner_crop = CropRect::of(&image).filter(|_| {
+        crop == stored.as_ref().and_then(|s| s.crop)
+            && crate::crop::frame_of(&image) == Some((frame.0 as u32, frame.1 as u32))
+    });
+    if owner_crop.is_none() && image.crop_rect.is_some() {
+        log::info!(
+            "composite {composite_id}: its frame changed ({} x {} now), the owner's crop is dropped",
+            frame.0,
+            frame.1
+        );
+    }
+    crop_planes(&mut planes, owner_crop)?;
     prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
     let manifest = manifest_for(composite_id, &sources, crop);
@@ -1290,6 +1395,7 @@ pub fn set_components(
                     images::blob_id.eq(Some(&blob_id)),
                     images::filename.eq(&filename),
                     images::description.eq(&description),
+                    images::crop_rect.eq(owner_crop.map(CropRect::to_stored)),
                     images::updated_at.eq(chrono::Utc::now().naive_utc()),
                 ))
                 .execute(conn)?;

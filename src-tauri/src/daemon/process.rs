@@ -665,6 +665,9 @@ pub async fn stretch_data(
     // is part of the key: a trial equal to what is stored is the same
     // payload. The gradient switch of the request is not: it has no
     // effect on a composite.
+    let crop_key = crop
+        .map(|c| format!("-c{}.{}.{}.{}", c.x, c.y, c.w, c.h))
+        .unwrap_or_default();
     let etag = image.blob_id.as_deref().map(|blob| {
         if composite {
             let prep = trial_prep.clone().unwrap_or_else(|| {
@@ -673,10 +676,12 @@ pub async fn stretch_data(
                     .unwrap_or_default()
             });
             let prep = serde_json::to_vec(&prep).unwrap_or_default();
+            // ... and so does the owner's crop, which is on the row
             format!(
-                "\"sd{}-c-{blob}-{max_dim}-p{}\"",
+                "\"sd{}-c-{blob}-{max_dim}-p{}{}\"",
                 crate::stretch::display::PAYLOAD_VERSION,
-                &blake3::hash(&prep).to_hex()[..12]
+                &blake3::hash(&prep).to_hex()[..12],
+                crop_key
             )
         } else {
             // The owner's crop changes the planes and is not in the blob
@@ -684,8 +689,7 @@ pub async fn stretch_data(
                 "\"sd{}-{blob}-{max_dim}{}{}\"",
                 crate::stretch::display::PAYLOAD_VERSION,
                 if gradient { "" } else { "-g0" },
-                crop.map(|c| format!("-c{}.{}.{}.{}", c.x, c.y, c.w, c.h))
-                    .unwrap_or_default()
+                crop_key
             )
         }
     });
