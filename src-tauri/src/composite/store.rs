@@ -425,6 +425,52 @@ fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
     )
 }
 
+/// A composite's title parts: the target's name, and the letters of its
+/// palette (`SHO`) or, for hand-set colours, of its channels.
+fn title_of(sources: &[Source], palette: Option<Palette>, channels: &[String]) -> (String, String) {
+    let from = reference(sources);
+    let name = grouping::target_name(&from.image.filename, &metadata_of(&from.image));
+    let label = match palette {
+        Some(palette) => palette.label(channels),
+        None => channels.concat(),
+    };
+    (name, label)
+}
+
+fn describe(label: &str, channels: &[String]) -> String {
+    format!("{label} composite of {}", channels.join(", "))
+}
+
+fn links_for(composite_id: &str, sources: &[Source]) -> Vec<NewImageComponent> {
+    sources
+        .iter()
+        .enumerate()
+        .map(|(position, s)| NewImageComponent {
+            id: uuid::Uuid::new_v4().to_string(),
+            composite_id: composite_id.to_string(),
+            component_id: s.image.id.clone(),
+            channel: s.channel.clone(),
+            source_plane: s.source_plane.clone(),
+            position: position as i32,
+        })
+        .collect()
+}
+
+/// The renditions of a composite were rewritten: cached digests are stale
+/// and any signed record that references them must follow the bytes. Best
+/// effort, as on the single-image processing path.
+fn after_write(state: &DaemonState, composite_id: &str, blob_id: &str) {
+    if let Err(e) = crate::share::records::on_variant_written(
+        &state.db,
+        &state.hoardfs,
+        state.signer.as_deref(),
+        blob_id,
+        &crate::share::records::PUBLIC_RENDITIONS,
+    ) {
+        log::warn!("composite {composite_id}: digest invalidation after render failed: {e}");
+    }
+}
+
 /// A name that is safe as one path segment.
 fn path_segment(name: &str) -> String {
     let cleaned: String = name
@@ -481,8 +527,7 @@ pub fn create(
     let id = uuid::Uuid::new_v4().to_string();
     let from = reference(&sources);
     let from_metadata = metadata_of(&from.image);
-    let label = palette.label(&channels);
-    let name = grouping::target_name(&from.image.filename, &from_metadata);
+    let (name, label) = title_of(&sources, Some(palette), &order);
     let title = format!("{name} {label}");
     let hfs_path = format!(
         "/{}/{}__{id}.composite.json",
@@ -539,7 +584,7 @@ pub fn create(
             .clone()
             .filter(|s| !s.trim().is_empty())
             .or(Some(name)),
-        description: Some(format!("{label} composite of {}", order.join(", "))),
+        description: Some(describe(&label, &order)),
         content_type: Some(CONTENT_TYPE.to_string()),
         favorite: false,
         tags: from.image.tags.clone(),
@@ -551,18 +596,7 @@ pub fn create(
         fits_url: None,
         blob_id: Some(blob_id),
     };
-    let links: Vec<NewImageComponent> = sources
-        .iter()
-        .enumerate()
-        .map(|(position, s)| NewImageComponent {
-            id: uuid::Uuid::new_v4().to_string(),
-            composite_id: id.clone(),
-            component_id: s.image.id.clone(),
-            channel: s.channel.clone(),
-            source_plane: s.source_plane.clone(),
-            position: position as i32,
-        })
-        .collect();
+    let links = links_for(&id, &sources);
 
     let mut conn = state.db.get().map_err(internal)?;
     conn.transaction::<Image, diesel::result::Error, _>(|conn| {
@@ -673,17 +707,127 @@ pub fn rerender(
             .map_err(internal)?
     };
 
-    // The renditions were rewritten: cached digests are stale and any
-    // signed record that references them must follow the bytes. Best
-    // effort, as on the single-image processing path.
-    if let Err(e) = crate::share::records::on_variant_written(
-        &state.db,
-        &state.hoardfs,
-        state.signer.as_deref(),
-        &blob_id,
-        &crate::share::records::PUBLIC_RENDITIONS,
-    ) {
-        log::warn!("composite {composite_id}: digest invalidation after re-render failed: {e}");
+    after_write(state, composite_id, &blob_id);
+    Ok(updated)
+}
+
+/// Give an existing composite a new set of components and render it.
+///
+/// This is how automation extends a composite when another filter of the
+/// same target arrives, or swaps in a newer stack of a filter it already
+/// has. What happens to the look depends on who set it:
+///
+/// - Nobody has edited it: it gets the default palette and view of its
+///   new channel set (an HOO that gains S becomes an SHO).
+/// - A person has: their view is kept as it is. A channel that is new is
+///   added with its default colour; nothing they set is touched.
+///
+/// The manifest changes, so the composite's content hash does. The caller
+/// holds the user's processing slot.
+pub fn set_components(
+    state: &DaemonState,
+    rt: &Handle,
+    _permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+    specs: &[ComponentSpec],
+) -> Result<Image, CompositeError> {
+    let (image, mut sources) = {
+        let mut conn = state.db.get().map_err(internal)?;
+        let image = fetch_owned_image(&mut conn, user_id, composite_id)
+            .map_err(internal)?
+            .filter(is_composite)
+            .ok_or(CompositeError::NotFound)?;
+        let sources = resolve_specs(&mut conn, user_id, specs)?;
+        (image, sources)
+    };
+    let hfs_path = resolve_hfs_path(&image)
+        .ok_or_else(|| internal(format!("composite {composite_id} has no stored file")))?;
+    let channels: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
+    let stored = settings_of(&image);
+    let fresh = palette::default_palette(&channels);
+
+    let (view, palette) = match &stored {
+        Some(settings) if settings.edited => {
+            let mut view = settings.view.clone();
+            view.channels.retain(|c| channels.contains(&c.id));
+            for (index, id) in palette::ordered(&channels, fresh).iter().enumerate() {
+                if !view.channels.iter().any(|c| c.id == *id) {
+                    view.channels.push(palette::channel_view(fresh, id, index));
+                }
+            }
+            let palette = palette::matching(&view, &channels);
+            (view, palette)
+        }
+        _ => (palette::default_view(&channels, fresh), Some(fresh)),
+    };
+    // Components in the order the view lists its channels.
+    sources.sort_by_key(|s| view.channels.iter().position(|c| c.id == s.channel));
+    let order: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
+
+    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+    let manifest = manifest_for(composite_id, &sources);
+    manifest
+        .validate()
+        .map_err(|e| CompositeError::Invalid(e.to_string()))?;
+    let blob_id = write_files(
+        state,
+        rt,
+        user_id,
+        &hfs_path,
+        Some(&manifest.to_bytes()),
+        &jpegs,
+    )?;
+
+    let (name, label) = title_of(&sources, palette, &order);
+    let filename = format!(
+        "{}.composite.json",
+        path_segment(&format!("{name} {label}"))
+    );
+    // The description is the owner's to edit: replace it only while it is
+    // still the one written here.
+    let description = match image.description.as_deref() {
+        Some(text) if !text.contains(" composite of ") => image.description.clone(),
+        _ => Some(describe(&label, &order)),
+    };
+    let settings = Settings {
+        palette,
+        view,
+        channels: order,
+        auto: stored.as_ref().is_some_and(|s| s.auto),
+        edited: stored.as_ref().is_some_and(|s| s.edited),
+        rendered_at: Some(now_rfc3339()),
+    };
+    let mut metadata = metadata_of(&image);
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.insert(
+            SETTINGS_KEY.to_string(),
+            serde_json::to_value(&settings).map_err(internal)?,
+        );
     }
+    let links = links_for(composite_id, &sources);
+
+    let updated = {
+        use crate::db::schema::images;
+        let mut conn = state.db.get().map_err(internal)?;
+        conn.transaction::<Image, diesel::result::Error, _>(|conn| {
+            repository::clear_image_components(conn, composite_id)?;
+            for link in &links {
+                repository::add_image_component(conn, link)?;
+            }
+            diesel::update(images::table.find(composite_id))
+                .set((
+                    images::metadata.eq(Some(metadata.to_string())),
+                    images::blob_id.eq(Some(&blob_id)),
+                    images::filename.eq(&filename),
+                    images::description.eq(&description),
+                    images::updated_at.eq(chrono::Utc::now().naive_utc()),
+                ))
+                .execute(conn)?;
+            images::table.find(composite_id).first::<Image>(conn)
+        })
+        .map_err(internal)?
+    };
+    after_write(state, composite_id, &blob_id);
     Ok(updated)
 }

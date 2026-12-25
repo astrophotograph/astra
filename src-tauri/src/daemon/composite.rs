@@ -171,6 +171,10 @@ pub(crate) mod tests {
     const NIGHT: &str = "2026-12-18T03:10:00";
 
     /// Upload one filter stack of `object` for `token`; returns its id.
+    ///
+    /// Each filter gets a night of its own, so these stacks are never a
+    /// set and automation leaves them alone: the tests that use this are
+    /// about composites made by hand. (H keeps [`NIGHT`].)
     pub(crate) async fn upload_filter(
         router: &axum::Router,
         token: &str,
@@ -179,7 +183,11 @@ pub(crate) mod tests {
         size: usize,
     ) -> String {
         let seed = filter.bytes().map(u64::from).sum::<u64>() + object.len() as u64;
-        let bytes = filter_fits(object, Some(filter), NIGHT, size, seed);
+        let night = match filter {
+            "H" => NIGHT.to_string(),
+            other => format!("2026-12-{:02}T03:10:00", 20 + other.as_bytes()[0] % 8),
+        };
+        let bytes = filter_fits(object, Some(filter), &night, size, seed);
         upload_bytes(
             router,
             token,
@@ -189,6 +197,71 @@ pub(crate) mod tests {
         )
         .await
         .0
+    }
+
+    /// Upload one stack with everything chosen; returns its id.
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_stack(
+        router: &axum::Router,
+        token: &str,
+        filename: &str,
+        object: &str,
+        filter: Option<&str>,
+        date_obs: &str,
+        size: usize,
+        seed: u64,
+        session_log: bool,
+    ) -> String {
+        let bytes = filter_fits(object, filter, date_obs, size, seed);
+        upload_bytes(router, token, filename, bytes, session_log)
+            .await
+            .0
+    }
+
+    /// The user's composites, oldest first.
+    fn composites(state: &DaemonState, user: &str) -> Vec<Image> {
+        let mut all: Vec<Image> =
+            repository::get_images_by_user(&mut state.db.get().unwrap(), user)
+                .unwrap()
+                .into_iter()
+                .filter(crate::composite::is_composite)
+                .collect();
+        all.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        all
+    }
+
+    /// Poll until `check` holds (automation runs after the upload returns).
+    async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    /// Run the automatic pass for `image` here and now, once the user's
+    /// slot is free. Whatever a queued background pass does before or
+    /// after, it decides the same way, so this is the settled answer.
+    async fn auto_now(
+        state: &Arc<DaemonState>,
+        user: &str,
+        image: &str,
+    ) -> crate::composite::auto::Outcome {
+        let permit = loop {
+            if let Some(permit) = state.processing.try_acquire(user) {
+                break permit;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let rt = tokio::runtime::Handle::current();
+        let (state, user, image) = (state.clone(), user.to_string(), image.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::composite::auto::run(&state, &rt, &permit, &user, &image).unwrap()
+        })
+        .await
+        .unwrap()
     }
 
     fn image_row(state: &DaemonState, id: &str) -> Option<Image> {
@@ -700,5 +773,561 @@ pub(crate) mod tests {
             .as_str()
             .unwrap()
             .contains("no components left"));
+    }
+
+    // ---- automatic composites (composite::auto) ----
+
+    use crate::composite::auto::{self, Outcome};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_filter_makes_a_composite_and_a_third_extends_it() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let up = |name: &'static str, filter: &'static str, seed: u64| {
+            let (router, alice) = (router.clone(), alice.clone());
+            async move {
+                upload_stack(
+                    &router,
+                    &alice,
+                    name,
+                    "IC 1848",
+                    Some(filter),
+                    NIGHT,
+                    32,
+                    seed,
+                    true,
+                )
+                .await
+            }
+        };
+
+        let h = up("IC 1848-H.fits", "H", 1).await;
+        assert_eq!(auto_now(&state, "alice", &h).await, Outcome::NoSet);
+        assert!(composites(&state, "alice").is_empty());
+
+        let o = up("IC 1848-O.fits", "O", 2).await;
+        eventually("a composite of H and O", || {
+            composites(&state, "alice").len() == 1
+        })
+        .await;
+        let made = composites(&state, "alice").remove(0);
+        let settings = settings_of(&made).unwrap();
+        assert!(settings.auto && !settings.edited);
+        assert_eq!(settings.palette, Some(Palette::Hoo));
+        assert_eq!(channels_of(&state, &made.id), ["H", "O"]);
+        assert_eq!(made.filename, "IC 1848 HOO.composite.json");
+        assert_eq!(
+            auto_now(&state, "alice", &o).await,
+            Outcome::UpToDate(made.id.clone())
+        );
+
+        // Filed in the night's session beside its stacks.
+        let session_of = |image: &str| {
+            let mut conn = state.db.get().unwrap();
+            repository::get_image_collection_ids(&mut conn, image).unwrap()
+        };
+        assert_eq!(session_of(&h).len(), 1);
+        assert_eq!(session_of(&made.id), session_of(&h));
+
+        let blob_before = made.blob_id.clone();
+        up("IC 1848-S.fits", "S", 3).await;
+        eventually("S joins the composite", || {
+            channels_of(&state, &made.id).len() == 3
+        })
+        .await;
+        assert_eq!(
+            composites(&state, "alice").len(),
+            1,
+            "extended, not a second one"
+        );
+        let extended = image_row(&state, &made.id).unwrap();
+        assert_eq!(channels_of(&state, &made.id), ["S", "H", "O"]);
+        assert_eq!(settings_of(&extended).unwrap().palette, Some(Palette::Sho));
+        assert_eq!(extended.filename, "IC 1848 SHO.composite.json");
+        assert_eq!(
+            extended.description.as_deref(),
+            Some("SHO composite of S, H, O")
+        );
+        assert_ne!(extended.blob_id, blob_before, "the manifest changed");
+        assert_eq!(session_of(&made.id).len(), 1);
+        let (status, _, bytes) =
+            get_bytes(&router, &format!("/api/images/{}/preview", made.id), &alice).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(image::load_from_memory(&bytes).is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_answered_before_its_composite_is_rendered() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // Someone is processing: the slot is taken for the whole upload.
+        let held = state.processing.try_acquire("alice").unwrap();
+        upload_stack(
+            &router,
+            &alice,
+            "M 42-H.fits",
+            "M 42",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        upload_stack(
+            &router,
+            &alice,
+            "M 42-O.fits",
+            "M 42",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            false,
+        )
+        .await;
+        // Both puts returned (upload_stack asserts 200) and nothing was rendered.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(composites(&state, "alice").is_empty());
+        drop(held);
+        eventually("the queued composite", || {
+            composites(&state, "alice").len() == 1
+        })
+        .await;
+        // Uploaded without the session log: the composite is in no collection either.
+        let made = composites(&state, "alice").remove(0);
+        assert!(
+            repository::get_image_collection_ids(&mut state.db.get().unwrap(), &made.id)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edited_composite_keeps_its_look_when_a_channel_arrives() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        upload_stack(
+            &router,
+            &alice,
+            "X-H.fits",
+            "X",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        upload_stack(
+            &router,
+            &alice,
+            "X-O.fits",
+            "X",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            false,
+        )
+        .await;
+        eventually("the composite", || composites(&state, "alice").len() == 1).await;
+        let id = composites(&state, "alice").remove(0).id;
+
+        // The owner sets the look by hand.
+        let mut view = settings_of(&image_row(&state, &id).unwrap()).unwrap().view;
+        view.channels[0].auto = false;
+        view.channels[0].mid = 0.2;
+        view.channels[1].color = [0.1, 0.9, 1.0];
+        view.saturation = 1.3;
+        let body = serde_json::json!({ "view": view }).to_string().into_bytes();
+        let uri = format!("/api/composites/{id}/render");
+        for _ in 0..200 {
+            let (status, _) = send(&router, "POST", &uri, &alice, body.clone(), &[]).await;
+            if status == StatusCode::OK {
+                break;
+            }
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let edited = settings_of(&image_row(&state, &id).unwrap()).unwrap();
+        assert!(edited.edited);
+
+        upload_stack(
+            &router,
+            &alice,
+            "X-S.fits",
+            "X",
+            Some("S"),
+            NIGHT,
+            32,
+            3,
+            false,
+        )
+        .await;
+        eventually("S joins", || channels_of(&state, &id).len() == 3).await;
+        let after = settings_of(&image_row(&state, &id).unwrap()).unwrap();
+        assert!(after.edited && after.auto);
+        // What was set is untouched; S is added after it, in its default colour.
+        assert_eq!(after.view.channels[..2], edited.view.channels[..]);
+        assert_eq!(after.view.saturation, 1.3);
+        assert_eq!(after.view.channels[2].id, "S");
+        assert_eq!(after.view.channels[2].color, [1.0, 0.0, 0.0]);
+        assert!(after.view.channels[2].enabled);
+        assert_eq!(channels_of(&state, &id), ["H", "O", "S"]);
+        assert_eq!(after.palette, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_automatic_composite_is_not_made_again() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let h = upload_stack(
+            &router,
+            &alice,
+            "Y-H.fits",
+            "Y",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        upload_stack(
+            &router,
+            &alice,
+            "Y-O.fits",
+            "Y",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            false,
+        )
+        .await;
+        eventually("the composite", || composites(&state, "alice").len() == 1).await;
+        let id = composites(&state, "alice").remove(0).id;
+
+        let (status, _) = send(
+            &router,
+            "DELETE",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert!(status.is_success());
+        assert_eq!(auto_now(&state, "alice", &h).await, Outcome::Dismissed);
+
+        let s = upload_stack(
+            &router,
+            &alice,
+            "Y-S.fits",
+            "Y",
+            Some("S"),
+            NIGHT,
+            32,
+            3,
+            false,
+        )
+        .await;
+        assert_eq!(auto_now(&state, "alice", &s).await, Outcome::Dismissed);
+        assert!(composites(&state, "alice").is_empty());
+
+        // Making one by hand is still the owner's to do, and deleting that
+        // one marks nothing.
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&s, "S")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        assert_eq!(
+            settings_of(&image_row(&state, made["id"].as_str().unwrap()).unwrap())
+                .unwrap()
+                .auto,
+            false
+        );
+
+        // Another target is unaffected by the dismissal.
+        upload_stack(
+            &router,
+            &alice,
+            "Z-H.fits",
+            "Z",
+            Some("H"),
+            NIGHT,
+            32,
+            4,
+            false,
+        )
+        .await;
+        let z = upload_stack(
+            &router,
+            &alice,
+            "Z-O.fits",
+            "Z",
+            Some("O"),
+            NIGHT,
+            32,
+            5,
+            false,
+        )
+        .await;
+        assert!(matches!(
+            auto_now(&state, "alice", &z).await,
+            Outcome::Created(_) | Outcome::UpToDate(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_stacks_of_one_target_night_and_size_are_combined() {
+        let (state, _tmp, alice, bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let h = upload_stack(
+            &router,
+            &alice,
+            "T-H.fits",
+            "T",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        // Next night (after local noon), another size, another target,
+        // no filter role, someone else's library: none of them joins H.
+        let others = [
+            (
+                "T-O.fits",
+                "T",
+                Some("O"),
+                "2026-12-19T03:10:00",
+                32,
+                &alice,
+            ),
+            ("T-S.fits", "T", Some("S"), NIGHT, 16, &alice),
+            ("U-O.fits", "U", Some("O"), NIGHT, 32, &alice),
+            (
+                "Stacked_30_T_10.0s_IRCUT.fit",
+                "T",
+                Some("IRCUT"),
+                NIGHT,
+                32,
+                &alice,
+            ),
+            ("T-L.fits", "T", Some("L"), NIGHT, 32, &alice),
+            ("T-nofilter.fits", "T", None, NIGHT, 32, &alice),
+            ("T-O.fits", "T", Some("O"), NIGHT, 32, &bob),
+        ];
+        for (i, (name, object, filter, date, size, token)) in others.into_iter().enumerate() {
+            upload_stack(
+                &router,
+                token,
+                name,
+                object,
+                filter,
+                date,
+                size,
+                10 + i as u64,
+                false,
+            )
+            .await;
+        }
+        assert_eq!(auto_now(&state, "alice", &h).await, Outcome::NoSet);
+        assert!(auto::sets(&mut state.db.get().unwrap(), "alice")
+            .unwrap()
+            .is_empty());
+        assert!(composites(&state, "alice").is_empty());
+        assert!(composites(&state, "bob").is_empty());
+
+        // A hidden stack is out of it too.
+        let o = upload_stack(
+            &router,
+            &alice,
+            "T-O2.fits",
+            "T",
+            Some("O"),
+            NIGHT,
+            32,
+            30,
+            false,
+        )
+        .await;
+        eventually("H and O combine", || composites(&state, "alice").len() == 1).await;
+        let id = composites(&state, "alice").remove(0).id;
+        send(
+            &router,
+            "DELETE",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        {
+            use crate::db::schema::images;
+            use diesel::prelude::*;
+            let mut conn = state.db.get().unwrap();
+            // Clear the dismissal to isolate what hiding does.
+            for image in [&h, &o] {
+                let row = repository::get_image_by_id(&mut conn, image)
+                    .unwrap()
+                    .unwrap();
+                let mut metadata: serde_json::Value =
+                    serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+                metadata
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(auto::DISMISSED_KEY);
+                diesel::update(images::table.find(image))
+                    .set(images::metadata.eq(Some(metadata.to_string())))
+                    .execute(&mut conn)
+                    .unwrap();
+            }
+            diesel::update(images::table.find(&o))
+                .set(images::hidden.eq(true))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        assert_eq!(auto_now(&state, "alice", &h).await, Outcome::NoSet);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_newer_stack_of_a_filter_replaces_the_older_one() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let h1 = upload_stack(
+            &router,
+            &alice,
+            "V-H.fits",
+            "V",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        upload_stack(
+            &router,
+            &alice,
+            "V-O.fits",
+            "V",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            false,
+        )
+        .await;
+        eventually("the composite", || composites(&state, "alice").len() == 1).await;
+        let id = composites(&state, "alice").remove(0).id;
+        let h_of = |state: &DaemonState| {
+            repository::components_of(&mut state.db.get().unwrap(), &id)
+                .unwrap()
+                .into_iter()
+                .find(|c| c.channel == "H")
+                .unwrap()
+                .component_id
+        };
+        assert_eq!(h_of(&state), h1);
+
+        // The live stack grew and was uploaded again: new content, new row.
+        // created_at has one-second resolution, so step past it.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let h2 = upload_stack(
+            &router,
+            &alice,
+            "V-H.fits",
+            "V",
+            Some("H"),
+            NIGHT,
+            32,
+            9,
+            false,
+        )
+        .await;
+        assert_ne!(h1, h2);
+        eventually("the newer H is used", || h_of(&state) == h2).await;
+        assert_eq!(composites(&state, "alice").len(), 1);
+        assert_eq!(channels_of(&state, &id), ["H", "O"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn osc_plane_files_combine_only_as_a_full_triple() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // No FILTER card on these: the role is in the name.
+        let r = upload_stack(
+            &router,
+            &alice,
+            "SH2-240-R_OSC.fits",
+            "SH2-240",
+            None,
+            NIGHT,
+            32,
+            1,
+            false,
+        )
+        .await;
+        let g = upload_stack(
+            &router,
+            &alice,
+            "SH2-240-G_OSC.fits",
+            "SH2-240",
+            None,
+            NIGHT,
+            32,
+            2,
+            false,
+        )
+        .await;
+        assert_eq!(auto_now(&state, "alice", &g).await, Outcome::NoSet);
+        upload_stack(
+            &router,
+            &alice,
+            "SH2-240-B_OSC.fits",
+            "SH2-240",
+            None,
+            NIGHT,
+            32,
+            3,
+            false,
+        )
+        .await;
+        eventually("the RGB composite", || {
+            composites(&state, "alice").len() == 1
+        })
+        .await;
+        let made = composites(&state, "alice").remove(0);
+        let settings = settings_of(&made).unwrap();
+        assert_eq!(settings.palette, Some(Palette::Rgb));
+        assert!(settings.view.linked);
+        assert_eq!(channels_of(&state, &made.id), ["R", "G", "B"]);
+        assert_eq!(made.filename, "SH2-240 RGB.composite.json");
+
+        // A narrowband stack of the same target and night is another family.
+        let h = upload_stack(
+            &router,
+            &alice,
+            "SH2-240-H.fits",
+            "SH2-240",
+            Some("H"),
+            NIGHT,
+            32,
+            4,
+            false,
+        )
+        .await;
+        assert_eq!(auto_now(&state, "alice", &h).await, Outcome::NoSet);
+        assert_eq!(
+            auto_now(&state, "alice", &r).await,
+            Outcome::UpToDate(made.id.clone())
+        );
     }
 }

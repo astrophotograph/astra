@@ -166,9 +166,12 @@ pub fn update_image_core(
 pub fn delete_image_core(db: &DbPool, user_id: &str, id: &str) -> Result<bool, String> {
     let mut conn = db.get().map_err(|e| e.to_string())?;
 
-    if fetch_owned_image(&mut conn, user_id, id)?.is_none() {
+    let Some(image) = fetch_owned_image(&mut conn, user_id, id)? else {
         return Ok(false);
-    }
+    };
+    // Deleting an automatic composite is a decision about its stacks:
+    // remember it, so automation does not make the composite again.
+    crate::composite::auto::remember_dismissal(&mut conn, &image).map_err(|e| e.to_string())?;
 
     repository::delete_image(&mut conn, id)
         .map(|count| count > 0)
