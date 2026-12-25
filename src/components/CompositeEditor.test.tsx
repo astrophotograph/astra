@@ -17,7 +17,15 @@ import { matchingPalette } from "@/lib/stretch/palettes";
 // this tests. The stand-in canvas records the view it was asked to draw.
 const { drawn, getStretchData } = vi.hoisted(() => ({
   drawn: { view: null as unknown, planes: [] as string[] },
-  getStretchData: vi.fn<(id: string) => Promise<ArrayBuffer>>(),
+  getStretchData:
+    vi.fn<
+      (
+        id: string,
+        maxDim?: number,
+        gradient?: boolean,
+        prep?: unknown,
+      ) => Promise<ArrayBuffer>
+    >(),
 }));
 vi.mock("stretchinator/react", async (original) => {
   const actual = await original<typeof import("stretchinator/react")>();
@@ -40,10 +48,12 @@ vi.mock("@/lib/tauri/commands", () => ({
   imageApi: { getStretchData },
 }));
 
-/** A display payload as the daemon writes it: 2x2 planes, 16 bins. */
+/** A display payload as the daemon writes it: 2x2 planes, 16 bins.
+ *  `level` scales the statistics (other planes, other numbers). */
 function payload(
   ids: string[] | null,
   channels = ids?.length ?? 3,
+  level = 0.05,
 ): ArrayBuffer {
   const bins = 16;
   const stat = (median: number) => ({
@@ -61,9 +71,9 @@ function payload(
     fullHeight: 2,
     histBins: bins,
     pixelFormat: "f32",
-    stats: Array.from({ length: channels }, (_, c) => stat(0.05 * (c + 1))),
+    stats: Array.from({ length: channels }, (_, c) => stat(level * (c + 1))),
     linkedStats: Array.from({ length: channels }, (_, c) =>
-      stat(0.05 * (c + 1)),
+      stat(level * (c + 1)),
     ),
     refChannel: 1,
     greenRemoval: 0.5,
@@ -86,15 +96,16 @@ function payload(
   return buf;
 }
 
-const onApply = vi.fn<(view: View) => void>();
+const onApply = vi.fn<(view: View, prep?: unknown) => void>();
 const onCancel = vi.fn();
 const onUnavailable = vi.fn<(reason: string) => void>();
 
-function mount(storedView?: unknown) {
+function mount(storedView?: unknown, storedPrep?: unknown) {
   return render(
     <CompositeEditor
       imageId="comp-1"
       storedView={storedView}
+      storedPrep={storedPrep}
       isApplying={false}
       onApply={onApply}
       onCancel={onCancel}
@@ -109,6 +120,23 @@ const pressed = (name: string) =>
 const tab = (id: string) =>
   screen.getByRole("button", { name: new RegExp(`^${id} channel`) });
 const drawnView = () => drawn.view as View;
+const on = (name: string) =>
+  screen.getByRole("switch", { name }).getAttribute("aria-checked") === "true";
+const apply = () => screen.getByRole("button", { name: /Apply/ });
+/** Prep steps as the daemon stores them. */
+const gradient = (order: number, sigma = 2.5) => ({
+  op: "gradient",
+  order,
+  sigma,
+});
+const denoise = (scales: number, threshold: number) => ({
+  op: "denoise",
+  scales,
+  threshold,
+  mode: "hard",
+});
+/** Long enough for the controls to rest and the planes to be asked for. */
+const SOON = { timeout: 3000 };
 const enabled = () =>
   Object.fromEntries(drawnView().channels.map((ch) => [ch.id, ch.enabled]));
 
@@ -193,6 +221,8 @@ describe("CompositeEditor", () => {
     expect(onApply).toHaveBeenCalledTimes(1);
     const sent = onApply.mock.calls[0][0];
     expect(sent).toEqual(drawnView());
+    // The preparation was not touched, so it is not sent
+    expect(onApply.mock.calls[0][1]).toBeUndefined();
     expect(parseView(sent)).not.toBeNull();
     expect(sent.channels.map((ch) => ch.id)).toEqual(["H", "O"]);
 
@@ -204,6 +234,154 @@ describe("CompositeEditor", () => {
     }
     expect(screen.getByText("Every channel is off.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Apply/ })).toBeDisabled();
+  });
+
+  it("shows what each channel is prepared with", async () => {
+    getStretchData.mockResolvedValue(payload(["H", "O"]));
+    mount(undefined, {
+      H: [gradient(1)],
+      O: [gradient(2), denoise(4, 3)],
+    });
+    await screen.findByTestId("canvas");
+
+    // Every channel at once: what they share, and where they differ
+    expect(on("Remove the gradient from every channel")).toBe(false);
+    expect(on("Denoise every channel")).toBe(false);
+    expect(screen.getAllByText("differs by channel")).toHaveLength(2);
+
+    fireEvent.click(tab("H"));
+    expect(on("Remove the gradient from the H channel")).toBe(true);
+    expect(pressed("Gradient order 1")).toBe(true);
+    expect(on("Denoise the H channel")).toBe(false);
+    expect(pressed("Medium denoise")).toBe(false);
+
+    fireEvent.click(tab("O"));
+    expect(pressed("Gradient order 2")).toBe(true);
+    expect(on("Denoise the O channel")).toBe(true);
+    expect(pressed("Medium denoise")).toBe(true);
+    // Looking is not changing: the planes were fetched once
+    expect(getStretchData).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches the planes prepared another way, keeps the stretch, and applies that preparation", async () => {
+    getStretchData.mockResolvedValueOnce(payload(["H", "O"]));
+    let land: (buf: ArrayBuffer) => void = () => {};
+    getStretchData.mockImplementationOnce(
+      () => new Promise<ArrayBuffer>((resolve) => (land = resolve)),
+    );
+    mount(undefined, { H: [gradient(1)], O: [gradient(1)] });
+    await screen.findByTestId("canvas");
+    const before = structuredClone(drawnView());
+
+    fireEvent.click(tab("H"));
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Denoise the H channel" }),
+    );
+    expect(on("Denoise the H channel")).toBe(true);
+    // The picture is behind the controls until the planes come
+    expect(apply()).toBeDisabled();
+    await waitFor(() => expect(getStretchData).toHaveBeenCalledTimes(2), SOON);
+    const wanted = {
+      H: [gradient(1), denoise(4, 3)],
+      O: [gradient(1)],
+    };
+    expect(getStretchData).toHaveBeenLastCalledWith(
+      "comp-1",
+      undefined,
+      undefined,
+      wanted,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing");
+    expect(apply()).toBeDisabled();
+
+    // Other planes, with other statistics: the stretch stays as it was set
+    land(payload(["H", "O"], 2, 0.01));
+    await waitFor(() => expect(apply()).toBeEnabled());
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(drawnView()).toEqual(before);
+
+    fireEvent.click(apply());
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply.mock.calls[0][0]).toEqual(before);
+    expect(onApply.mock.calls[0][1]).toEqual(wanted);
+    // Nothing more was asked for
+    expect(getStretchData).toHaveBeenCalledTimes(2);
+  });
+
+  it("sets every channel at once from the first tab", async () => {
+    getStretchData.mockResolvedValue(payload(["S", "H", "O"]));
+    mount(undefined, { S: [gradient(1)], H: [gradient(1)], O: [gradient(1)] });
+    await screen.findByTestId("canvas");
+
+    fireEvent.click(screen.getByRole("button", { name: "Gradient order 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Light denoise" }));
+    await waitFor(() => expect(getStretchData).toHaveBeenCalledTimes(2), SOON);
+    const each = [gradient(2), denoise(3, 2)];
+    expect(getStretchData.mock.calls[1][3]).toEqual({
+      S: each,
+      H: each,
+      O: each,
+    });
+  });
+
+  it("leaves custom steps as they came unless that channel's controls are used", async () => {
+    getStretchData.mockResolvedValue(payload(["H", "O"]));
+    const custom = [gradient(1, 4), gradient(2, 4)];
+    mount(undefined, { H: [gradient(1)], O: custom });
+    await screen.findByTestId("canvas");
+    expect(screen.getByText(/O keeps its custom steps/)).toBeInTheDocument();
+
+    fireEvent.click(tab("O"));
+    expect(screen.getByText(/Custom steps/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Denoise the O channel" }),
+    ).not.toBeInTheDocument();
+
+    // Hydrogen changes; oxygen goes back untouched
+    fireEvent.click(tab("H"));
+    fireEvent.click(screen.getByRole("button", { name: "Gradient order 3" }));
+    await waitFor(() => expect(getStretchData).toHaveBeenCalledTimes(2), SOON);
+    expect(getStretchData.mock.calls[1][3]).toEqual({
+      H: [gradient(3)],
+      O: custom,
+    });
+    await waitFor(() => expect(apply()).toBeEnabled());
+    fireEvent.click(apply());
+    expect(onApply.mock.calls[0][1]).toEqual({ H: [gradient(3)], O: custom });
+
+    // Asked to, the controls take oxygen over, from the default
+    fireEvent.click(tab("O"));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Use the controls instead" }),
+    );
+    expect(on("Remove the gradient from the O channel")).toBe(true);
+    expect(pressed("Gradient order 1")).toBe(true);
+    await waitFor(() => expect(getStretchData).toHaveBeenCalledTimes(3), SOON);
+    expect(getStretchData.mock.calls[2][3]).toEqual({
+      H: [gradient(3)],
+      O: [gradient(1)],
+    });
+  });
+
+  it("goes back to what the picture shows when the planes cannot be prepared", async () => {
+    getStretchData.mockResolvedValueOnce(payload(["H", "O"]));
+    getStretchData.mockRejectedValueOnce(new Error("HTTP 429"));
+    mount(undefined, { H: [gradient(1)], O: [gradient(1)] });
+    await screen.findByTestId("canvas");
+
+    fireEvent.click(
+      screen.getByRole("switch", { name: "Denoise every channel" }),
+    );
+    const alert = await screen.findByRole("alert", {}, SOON);
+    expect(alert).toHaveTextContent("HTTP 429");
+    expect(on("Denoise every channel")).toBe(false);
+    expect(onUnavailable).not.toHaveBeenCalled();
+    expect(screen.getByTestId("canvas")).toBeInTheDocument();
+    // Nothing is retried on its own, and nothing changed to apply
+    expect(getStretchData).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(apply()).toBeEnabled());
+    fireEvent.click(apply());
+    expect(onApply.mock.calls[0][1]).toBeUndefined();
   });
 
   it("says so when the payload does not name its planes", async () => {

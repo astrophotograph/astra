@@ -387,14 +387,23 @@ export const imageApi = {
     invoke<AttachRenditionResult>("revert_rendition", { id }),
 
   /** Binary payload for the WebGL live-stretch preview. Desktop reads the
-   *  local FITS; web fetches the daemon's `/stretch-data` endpoint. */
-  getStretchData: (id: string, maxDim?: number, gradient?: boolean) =>
-    invoke<ArrayBuffer>("get_stretch_data", { id, maxDim, gradient }),
+   *  local FITS; web fetches the daemon's `/stretch-data` endpoint. `prep`
+   *  (web, a composite only) prepares the channels that way for this
+   *  payload instead of as stored; nothing is saved. */
+  getStretchData: (
+    id: string,
+    maxDim?: number,
+    gradient?: boolean,
+    prep?: unknown,
+  ) => invoke<ArrayBuffer>("get_stretch_data", { id, maxDim, gradient, prep }),
 
   /** Web: draw a composite again with this look (a stretchinator view, or
-   *  a palette name) and replace its preview. Answers the image. */
-  renderComposite: (id: string, look: { view?: unknown; palette?: string }) =>
-    invoke<Image>("render_composite", { id, ...look }),
+   *  a palette name) and replace its preview. `prep` sets what each
+   *  channel is prepared with; left out, that stays. Answers the image. */
+  renderComposite: (
+    id: string,
+    look: { view?: unknown; palette?: string; prep?: unknown },
+  ) => invoke<Image>("render_composite", { id, ...look }),
 
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),

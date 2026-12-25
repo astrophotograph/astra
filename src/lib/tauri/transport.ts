@@ -356,10 +356,12 @@ const WEB_ROUTES = {
   // ---- live stretch (WebGL preview fed by the daemon) --------------------
   get_stretch_data: (a: Args) => {
     // gradient=0 is another payload (and another ETag): the steps before
-    // the stretch without gradient removal
+    // the stretch without gradient removal. prep is a composite's channels
+    // prepared another way than stored, for the editor to try.
     const params = [
       a.maxDim ? `maxDim=${encodeURIComponent(String(a.maxDim))}` : "",
       a.gradient === false ? "gradient=0" : "",
+      a.prep ? `prep=${encodeURIComponent(JSON.stringify(a.prep))}` : "",
     ].filter(Boolean);
     const q = params.length ? `?${params.join("&")}` : "";
     return bytes(`/api/images/${a.id}/stretch-data${q}`);
@@ -368,10 +370,12 @@ const WEB_ROUTES = {
   // Draws a composite again with the look the editor made and replaces its
   // preview and thumbnail; answers the image row (its updated_at busts the
   // cached renditions). The daemon marks the composite as edited by hand.
+  // Without `prep` each channel stays prepared as it was.
   render_composite: (a: Args) =>
     json<Image>("POST", `/api/composites/${a.id}/render`, {
       view: a.view,
       palette: a.palette,
+      prep: a.prep,
     }).then(webThumbnail),
   regenerate_preview: async (a: Args) => {
     // Desktop Apply runs the MTF pipeline locally; on web the daemon runs

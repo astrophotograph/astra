@@ -461,8 +461,10 @@ fn stored_transforms(
 
 /// The planes of a composite, read from its components at full size, each
 /// normalised on its own range, brought onto the composite's grid and
-/// prepared with its stored steps: what a render mixes, and what the live
-/// editor is sent. Blocking; the
+/// prepared: what a render mixes, and what the live editor is sent.
+/// Prepared with `trial_prep` when one is given (the editor trying
+/// settings before they are stored; refused as [`CompositeError::InvalidPrep`]
+/// when it cannot be run), else with the stored steps. Blocking; the
 /// caller holds the user's processing slot. HoardFS is locked only while
 /// each file is fetched.
 pub fn load_planes(
@@ -471,6 +473,7 @@ pub fn load_planes(
     _permit: &ProcessingPermit,
     user_id: &str,
     composite_id: &str,
+    trial_prep: Option<Prep>,
 ) -> Result<Vec<ChannelPlane>, CompositeError> {
     let (image, mut sources) = {
         let mut conn = state.db.get().map_err(internal)?;
@@ -482,14 +485,23 @@ pub fn load_planes(
         (image, resolve_links(&mut conn, user_id, &links)?)
     };
     check_same_size(&sources)?;
+    // Before any file is read: a trial that cannot be run costs nothing.
+    let prep = match trial_prep {
+        Some(prep) => {
+            let channels: Vec<String> = sources
+                .iter()
+                .map(|source| source.channel.clone())
+                .collect();
+            checked_prep(prep, &channels)?
+        }
+        None => settings_of(&image).map(|s| s.prep).unwrap_or_default(),
+    };
     if let Some(hfs_path) = resolve_hfs_path(&image) {
         stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
     }
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     place_planes(&sources, &mut planes)?;
-    if let Some(settings) = settings_of(&image) {
-        prepare_planes(&mut planes, &settings.prep)?;
-    }
+    prepare_planes(&mut planes, &prep)?;
     Ok(planes)
 }
 

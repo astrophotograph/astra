@@ -34,7 +34,7 @@ import { ProcessingDialog } from "@/components/ProcessingDialog";
 import { StretchPreview } from "@/components/StretchPreview";
 import { CompositeEditor } from "@/components/CompositeEditor";
 import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
-import { compositeView, isComposite } from "@/lib/composites";
+import { compositePrep, compositeView, isComposite } from "@/lib/composites";
 import { useSettings } from "@/hooks/useSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -772,12 +772,17 @@ export default function ImageViewerPage() {
     }
   };
 
-  /** Draw the composite again with the editor's view. True when it did. */
-  const handleRenderComposite = async (view: unknown): Promise<boolean> => {
+  /** Draw the composite again with the editor's view, and with its
+   *  channels prepared as `prep` says when the editor changed that. True
+   *  when it did. */
+  const handleRenderComposite = async (
+    view: unknown,
+    prep?: unknown,
+  ): Promise<boolean> => {
     if (!image) return false;
     setIsRegenerating(true);
     try {
-      await imageApi.renderComposite(image.id, { view });
+      await imageApi.renderComposite(image.id, { view, prep });
       toast.success("Composite rendered");
       await reloadServedPreview();
       return true;
@@ -1088,9 +1093,11 @@ export default function ImageViewerPage() {
             <CompositeEditor
               imageId={image.id}
               storedView={compositeView(image.metadata)}
+              storedPrep={compositePrep(image.metadata)}
               isApplying={isRegenerating}
-              onApply={async (view) => {
-                if (await handleRenderComposite(view)) setLiveStretch(false);
+              onApply={async (view, prep) => {
+                if (await handleRenderComposite(view, prep))
+                  setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}
               onUnavailable={(reason) => {

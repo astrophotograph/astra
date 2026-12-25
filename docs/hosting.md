@@ -308,8 +308,23 @@ throughout. Denoise lowers the noise an automatic stretch measures, so a
 channel stretched automatically comes out stretched harder with it on (a
 set stretch is not affected). On 6248 x 4176 planes gradient removal
 takes about a quarter of a second per channel and denoise about one, on
-a fast many-core machine. There is no control for `prep` in the web
-editor yet; it is set through the render route.
+a fast many-core machine.
+
+The web editor has two controls for it, for one channel on its tab and
+for every channel at once on the first tab: a gradient switch with the
+order, and a denoise switch with a strength (light, medium, strong: 3, 4
+and 5 scales at thresholds 2, 3 and 4). To show a change before it is
+stored the editor asks for the planes again with
+`GET /api/images/{id}/stretch-data?prep=<the same JSON, URL-encoded>`:
+that payload is prepared with the given steps in place of the stored
+ones, nothing is written, and its ETag is keyed on the steps given (a
+trial equal to what is stored is the stored payload). Steps that cannot
+be run answer 422 `invalid_prep`; on an image that is not a composite
+the parameter is ignored. The editor keeps each channel's stretch
+numbers when the planes change, and sends `prep` with the render only
+when it was changed. Steps the two controls cannot say (another sigma,
+several gradients, a step switched off) are shown as custom and go back
+as they came.
 
 So that the composite can stand for its stacks, it carries their total
 exposure (`metadata.total_integration_time`, seconds: frames x

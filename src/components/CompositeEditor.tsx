@@ -8,11 +8,21 @@
  * palette, a colour per channel, channels switched on and off. Each channel
  * has its own stretch and curve.
  *
- * Apply hands the caller the view; the daemon draws it at full resolution
+ * Each channel is also prepared before the mix: its gradient taken out,
+ * its noise reduced. Those run on the daemon, on the full planes, so a
+ * change of them fetches the planes again, prepared that way
+ * (`get_stretch_data` with `prep`); nothing is stored until Apply. The
+ * stretch numbers stay as they are when the planes change: a denoised
+ * plane measures less noise, and solving the stretch again from that
+ * would stretch it much harder.
+ *
+ * Apply hands the caller the view, and the preparation when it changed;
+ * the daemon draws it at full resolution
  * (`POST /api/composites/{id}/render`) with the arithmetic the shader used.
  *
  * The state and its changes are plain functions in
- * `@/lib/stretch/composite-state`, `palettes` and `view-state`.
+ * `@/lib/stretch/composite-state`, `composite-prep`, `palettes` and
+ * `view-state`.
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -28,6 +38,20 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { imageApi } from "@/lib/tauri/commands";
+import {
+  customChannels,
+  DENOISE,
+  DENOISE_STRENGTHS,
+  GRADIENT_ORDERS,
+  prepKey,
+  readChannel,
+  setChannelPrep,
+  setEveryChannelPrep,
+  shared,
+  startPrep,
+  type ChannelPrep,
+  type Prep,
+} from "@/lib/stretch/composite-prep";
 import {
   canApply,
   isNamedPayload,
@@ -59,9 +83,12 @@ interface CompositeEditorProps {
   /** The look the composite was last rendered with
    *  (`metadata.composite.view`); the editor opens on it. */
   storedView?: unknown;
+  /** What its channels are prepared with (`metadata.composite.prep`). */
+  storedPrep?: unknown;
   /** Apply is running (disables controls, shows a spinner). */
   isApplying: boolean;
-  onApply: (view: View) => void;
+  /** `prep` is given only when the editor changed it. */
+  onApply: (view: View, prep?: Prep) => void;
   onCancel: () => void;
   /** The payload could not be fetched, or WebGL2 is not available. */
   onUnavailable: (reason: string) => void;
@@ -73,9 +100,14 @@ type Selected = "master" | string;
 const MASTER_STROKE = "#e5e7eb";
 const WEIGHTS = ["Red", "Green", "Blue"] as const;
 
+/** How long the preparation controls must rest before the planes are
+ *  fetched again: each fetch is seconds of work on the daemon. */
+export const PREP_DELAY_MS = 500;
+
 export function CompositeEditor({
   imageId,
   storedView,
+  storedPrep,
   isApplying,
   onApply,
   onCancel,
@@ -84,17 +116,34 @@ export function CompositeEditor({
   const [payload, setPayload] = useState<NamedPayload | null>(null);
   const [state, setState] = useState<LiveState | null>(null);
   const [selected, setSelected] = useState<Selected>("master");
+  // What each channel is to be prepared with, what the planes on screen
+  // were prepared with, and what the composite has stored.
+  const [prep, setPrep] = useState<Prep | null>(null);
+  const [shownPrep, setShownPrep] = useState<Prep | null>(null);
+  const [startKey, setStartKey] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  const [prepError, setPrepError] = useState<string | null>(null);
 
   // Read once, when the payload arrives: later changes of these props must
   // not refetch or reset the editor
   const storedRef = useRef(storedView);
+  const storedPrepRef = useRef(storedPrep);
   const onUnavailableRef = useRef(onUnavailable);
   onUnavailableRef.current = onUnavailable;
+  // The image the editor is showing: a fetch that comes back for another
+  // one, or after the editor closed, is dropped
+  const showing = useRef<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    showing.current = imageId;
     setPayload(null);
     setState(null);
+    setPrep(null);
+    setShownPrep(null);
+    setStartKey(null);
+    setPreparing(false);
+    setPrepError(null);
     imageApi
       .getStretchData(imageId)
       .then((buf) => {
@@ -103,7 +152,12 @@ export function CompositeEditor({
         if (!isNamedPayload(parsed)) {
           throw new Error("the server did not name this composite's channels");
         }
+        // These planes are prepared as stored
+        const stored = startPrep(storedPrepRef.current, parsed.channelIds);
         setState(startComposite(parsed, storedRef.current));
+        setPrep(stored);
+        setShownPrep(stored);
+        setStartKey(prepKey(stored, parsed.channelIds));
         setPayload(parsed);
       })
       .catch((err) => {
@@ -111,12 +165,62 @@ export function CompositeEditor({
       });
     return () => {
       cancelled = true;
+      showing.current = null;
     };
   }, [imageId]);
 
+  const ids = payload?.channelIds;
+  const wantedKey = prep && ids ? prepKey(prep, ids) : null;
+  const shownKey = shownPrep && ids ? prepKey(shownPrep, ids) : null;
+  // The planes on screen are not prepared the way the controls say
+  const behind = wantedKey !== shownKey;
+
+  // The planes again, prepared the way the controls now say. One fetch at
+  // a time (the daemon runs one job per user): a change made while one is
+  // out is picked up when it lands.
+  useEffect(() => {
+    if (!prep || !ids || !behind || preparing) return;
+    const wanted = prep;
+    const timer = setTimeout(() => {
+      setPreparing(true);
+      setPrepError(null);
+      imageApi
+        .getStretchData(imageId, undefined, undefined, wanted)
+        .then((buf) => {
+          if (showing.current !== imageId) return;
+          const parsed = parseDisplayPayload(buf);
+          if (!isNamedPayload(parsed)) {
+            throw new Error("the server did not name the channels");
+          }
+          setPayload(parsed);
+          setShownPrep(wanted);
+        })
+        .catch((err) => {
+          if (showing.current !== imageId) return;
+          // Back to what the picture shows
+          setPrepError(err instanceof Error ? err.message : String(err));
+          setPrep((current) => (current === wanted ? shownPrep : current));
+        })
+        .finally(() => {
+          if (showing.current === imageId) setPreparing(false);
+        });
+    }, PREP_DELAY_MS);
+    return () => clearTimeout(timer);
+    // `shownPrep` is read when a fetch fails, and changes only with `behind`
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prep, ids, behind, preparing, imageId]);
+
   const planes = useMemo(
     () =>
-      payload ? planesFromPayload(payload, imageId, payload.channelIds) : {},
+      payload
+        ? // Another preparation is other pixels: the canvas must load them
+          planesFromPayload(
+            payload,
+            `${imageId}:${shownKey ?? ""}`,
+            payload.channelIds,
+          )
+        : {},
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [payload, imageId],
   );
   const palettes = useMemo(
@@ -146,6 +250,31 @@ export function CompositeEditor({
   const update = (change: (s: LiveState) => LiveState) =>
     setState((s) => (s ? change(s) : s));
 
+  // The preparation controls: one channel's on its tab, every channel's
+  // at once on the first tab
+  const everyId = ids ?? [];
+  const prepOf = (key: keyof ChannelPrep) => {
+    if (!prep) return null;
+    if (!channel) return shared(prep, everyId, key);
+    const read = readChannel(prep[channel.id]);
+    return read === "custom" ? null : read[key];
+  };
+  const changePrep = (change: Partial<ChannelPrep>) => {
+    setPrepError(null);
+    setPrep((p) =>
+      !p
+        ? p
+        : channel
+          ? setChannelPrep(p, channel.id, change)
+          : setEveryChannelPrep(p, everyId, change),
+    );
+  };
+  const custom = prep ? customChannels(prep, everyId) : [];
+  const isCustom = !!channel && custom.includes(channel.id);
+  const gradient = prepOf("gradient");
+  const denoise = prepOf("denoise");
+  const whose = channel ? `the ${channel.id} channel` : "every channel";
+
   const curve = channel ? channel.curve : (view?.master ?? null);
   const stroke = channel ? cssColour(channel.color) : MASTER_STROKE;
   const marked = (id: Selected) =>
@@ -161,6 +290,15 @@ export function CompositeEditor({
           <Layers className="w-3.5 h-3.5 text-amber-400" />
           Composite
         </div>
+        {(preparing || behind) && !isLoading && (
+          <div
+            role="status"
+            className="absolute top-2 right-2 z-10 flex items-center gap-1.5 bg-slate-900/80 border border-border text-slate-100 text-xs px-2 h-7 rounded"
+          >
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+            Preparing the channels…
+          </div>
+        )}
         {isLoading ? (
           <div className="flex flex-col items-center justify-center gap-3 aspect-video">
             <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
@@ -371,6 +509,101 @@ export function CompositeEditor({
             </p>
           )}
 
+          {prep && (
+            <div
+              className="flex flex-col gap-3 border-t border-border pt-3"
+              aria-label="Preparation"
+            >
+              {isCustom ? (
+                <Row label="Before the mix">
+                  <span className="text-xs text-muted-foreground">
+                    Custom steps, set outside this editor.
+                  </span>
+                  <Button
+                    variant="link"
+                    size="sm"
+                    className="h-auto p-0 text-xs"
+                    disabled={disabled}
+                    onClick={() => changePrep({})}
+                  >
+                    Use the controls instead
+                  </Button>
+                </Row>
+              ) : (
+                <>
+                  <Row label="Gradient">
+                    <Switch
+                      checked={gradient !== null && gradient !== "mixed"}
+                      onCheckedChange={(on) =>
+                        changePrep({ gradient: on ? 1 : null })
+                      }
+                      disabled={disabled}
+                      aria-label={`Remove the gradient from ${whose}`}
+                    />
+                    {GRADIENT_ORDERS.map((order) => (
+                      <Button
+                        key={order}
+                        variant={gradient === order ? "secondary" : "ghost"}
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={disabled}
+                        aria-pressed={gradient === order}
+                        aria-label={`Gradient order ${order}`}
+                        title={
+                          order === 1
+                            ? "Takes out the tilt of the sky"
+                            : "Follows a curved background; can dim a nebula that fills the frame"
+                        }
+                        onClick={() => changePrep({ gradient: order })}
+                      >
+                        {order}
+                      </Button>
+                    ))}
+                    {gradient === "mixed" && <Mixed />}
+                  </Row>
+                  <Row label="Denoise">
+                    <Switch
+                      checked={denoise !== null && denoise !== "mixed"}
+                      onCheckedChange={(on) =>
+                        changePrep({ denoise: on ? "medium" : null })
+                      }
+                      disabled={disabled}
+                      aria-label={`Denoise ${whose}`}
+                    />
+                    {DENOISE_STRENGTHS.map((strength) => (
+                      <Button
+                        key={strength}
+                        variant={denoise === strength ? "secondary" : "ghost"}
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={disabled}
+                        aria-pressed={denoise === strength}
+                        aria-label={`${DENOISE[strength].name} denoise`}
+                        onClick={() => changePrep({ denoise: strength })}
+                      >
+                        {DENOISE[strength].name}
+                      </Button>
+                    ))}
+                    {denoise === "mixed" && <Mixed />}
+                  </Row>
+                </>
+              )}
+              {!channel && custom.length > 0 && (
+                <p className="text-xs text-muted-foreground">
+                  {custom.join(", ")}{" "}
+                  {custom.length === 1 ? "keeps its" : "keep their"} custom
+                  steps; change {custom.length === 1 ? "it" : "them"} on{" "}
+                  {custom.length === 1 ? "its" : "their"} own tab.
+                </p>
+              )}
+              {prepError && (
+                <p role="alert" className="text-xs text-amber-500">
+                  The channels could not be prepared that way: {prepError}
+                </p>
+              )}
+            </div>
+          )}
+
           {view && (
             <>
               <Row label={`SCNR ${(view.greenRemoval * 100).toFixed(0)}%`}>
@@ -419,8 +652,15 @@ export function CompositeEditor({
             </Button>
             <Button
               size="sm"
-              onClick={() => view && onApply(view)}
-              disabled={disabled || !view || !canApply(view)}
+              onClick={() =>
+                view &&
+                onApply(view, prep && wantedKey !== startKey ? prep : undefined)
+              }
+              // Not while the picture is behind the controls: what is
+              // applied is what was seen
+              disabled={
+                disabled || !view || !canApply(view) || behind || preparing
+              }
             >
               {isApplying ? (
                 <Loader2 className="w-4 h-4 mr-1 animate-spin" />
@@ -433,6 +673,18 @@ export function CompositeEditor({
         </div>
       </div>
     </div>
+  );
+}
+
+/** Beside a control that stands for several channels that differ. */
+function Mixed() {
+  return (
+    <span
+      className="text-xs text-muted-foreground"
+      title="The channels differ; pick a channel to see its own"
+    >
+      differs by channel
+    </span>
   );
 }
 

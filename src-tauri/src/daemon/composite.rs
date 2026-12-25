@@ -2070,11 +2070,21 @@ pub(crate) mod tests {
         token: &str,
         composite: &str,
     ) -> (String, Vec<(String, Vec<f64>)>) {
+        editor_planes_with(router, token, composite, "").await
+    }
+
+    /// The same with a query string (`?prep=…`).
+    async fn editor_planes_with(
+        router: &axum::Router,
+        token: &str,
+        composite: &str,
+        query: &str,
+    ) -> (String, Vec<(String, Vec<f64>)>) {
         let resp = router
             .clone()
             .oneshot(
                 axum::http::Request::builder()
-                    .uri(format!("/api/images/{composite}/stretch-data"))
+                    .uri(format!("/api/images/{composite}/stretch-data{query}"))
                     .header("Authorization", format!("Bearer {token}"))
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -2473,6 +2483,110 @@ pub(crate) mod tests {
             let tilt = tilt_in(&planes, channel);
             assert!(tilt.abs() < 0.03, "{channel} still tilted by {tilt}");
         }
+    }
+
+    /// `?prep=` with `value` percent-encoded.
+    fn prep_query(value: &serde_json::Value) -> String {
+        let encoded: String = value
+            .to_string()
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (b as char).to_string()
+                }
+                other => format!("%{other:02X}"),
+            })
+            .collect();
+        format!("?prep={encoded}")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_editor_can_try_a_preparation_without_storing_it() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let (h, o) = tilted_pair(&router, &alice).await;
+        // Made with nothing prepared: both planes keep their tilt.
+        let (_, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]), "prep": {} }),
+        )
+        .await;
+        let id = made["id"].as_str().unwrap().to_string();
+        let before = image_row(&state, &id).unwrap();
+        let (etag_stored, stored) = editor_planes(&router, &alice, &id).await;
+        assert!(tilt_in(&stored, "O") > 0.15 && tilt_in(&stored, "H") > 0.15);
+
+        // Oxygen with its gradient out, for this payload only.
+        let trial = serde_json::json!({ "O": [{ "op": "gradient", "order": 1, "sigma": 2.5 }] });
+        let (etag_trial, tried) =
+            editor_planes_with(&router, &alice, &id, &prep_query(&trial)).await;
+        assert_ne!(etag_trial, etag_stored);
+        assert!(
+            tilt_in(&tried, "O").abs() < 0.03,
+            "{}",
+            tilt_in(&tried, "O")
+        );
+        assert!(tilt_in(&tried, "H") > 0.15, "hydrogen was not asked for");
+
+        // Nothing was stored, and the plain payload is what it was.
+        let after = image_row(&state, &id).unwrap();
+        assert_eq!(after.metadata, before.metadata);
+        assert_eq!(after.updated_at, before.updated_at);
+        assert_eq!(prep_of(&state, &id), serde_json::json!({}));
+        let (etag_again, again) = editor_planes(&router, &alice, &id).await;
+        assert_eq!(etag_again, etag_stored);
+        assert_eq!(again, stored);
+
+        // A trial of what is stored is the stored payload: the same key.
+        let (etag_same, _) =
+            editor_planes_with(&router, &alice, &id, &prep_query(&serde_json::json!({}))).await;
+        assert_eq!(etag_same, etag_stored);
+
+        // What cannot be run is refused by name, before anything is loaded.
+        for (trial, part) in [
+            (serde_json::json!({ "S": [] }).to_string(), "channel S"),
+            (
+                serde_json::json!({ "O": [{ "op": "gradient", "order": 7 }] }).to_string(),
+                "order must be 1, 2 or 3",
+            ),
+            (
+                serde_json::json!({ "O": [{ "op": "saturation", "amount": 2.0 }] }).to_string(),
+                "saturation is not a step",
+            ),
+            ("not json".to_string(), "prep:"),
+        ] {
+            let query = format!(
+                "?prep={}",
+                trial
+                    .bytes()
+                    .map(|b| format!("%{b:02X}"))
+                    .collect::<String>()
+            );
+            let uri = format!("/api/images/{id}/stretch-data{query}");
+            let (status, body) = send(&router, "GET", &uri, &alice, vec![], &[]).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{trial}");
+            assert_eq!(body["error"], "invalid_prep", "{trial}");
+            assert!(
+                body["message"].as_str().unwrap().contains(part),
+                "{trial}: {body}"
+            );
+        }
+        assert!(state.processing.try_acquire("alice").is_some());
+
+        // On an image that is not a composite the parameter means nothing.
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/images/{h}/stretch-data?prep=nonsense"))
+                    .header("Authorization", format!("Bearer {alice}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test(flavor = "multi_thread")]

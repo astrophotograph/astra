@@ -195,6 +195,16 @@ impl From<String> for PipelineError {
     }
 }
 
+/// The 422 for a trial preparation that cannot be run, in the shape the
+/// composite routes answer with.
+fn invalid_prep(message: String) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(serde_json::json!({ "error": "invalid_prep", "message": message })),
+    )
+        .into_response()
+}
+
 /// The 422 for [`PipelineError::SourceUnavailable`].
 pub(crate) fn source_unavailable() -> Response {
     (
@@ -551,6 +561,11 @@ pub struct StretchDataQuery {
     /// step, for the editor's gradient switch. Anything else, or absent,
     /// keeps it. A string, so `0`/`1` work as well as `false`/`true`.
     gradient: Option<String>,
+    /// A composite only: what to prepare each channel with for this
+    /// payload, in place of what is stored (`metadata.composite.prep`,
+    /// the same JSON). The composite editor tries settings with it;
+    /// nothing is stored. Ignored for any other image.
+    prep: Option<String>,
 }
 
 /// Web default texture cap — half the desktop command's 4096: this payload
@@ -603,6 +618,26 @@ pub async fn stretch_data(
     }
     let hfs_path = resolve_hfs_path(&image).unwrap_or_default();
 
+    // A trial preparation is read and checked here, before the cache is
+    // consulted or anything is loaded: one that cannot be run is a 422.
+    // (`composite::store::load_planes` checks again, against the channels
+    // of the components themselves.)
+    let trial_prep = match q.prep.as_deref().filter(|_| composite) {
+        Some(text) => {
+            let prep = match serde_json::from_str::<crate::composite::prep::Prep>(text) {
+                Ok(prep) => prep,
+                Err(e) => return invalid_prep(format!("prep: {e}")),
+            };
+            if let Some(settings) = crate::composite::store::settings_of(&image) {
+                if let Err(problem) = crate::composite::prep::check(&prep, &settings.channels) {
+                    return invalid_prep(problem);
+                }
+            }
+            Some(prep)
+        }
+        None => None,
+    };
+
     // The payload is a pure function of the FITS blob, the fixed prepare
     // config, the payload version (a browser must never parse a cached
     // body of one version as another), max_dim and the gradient switch —
@@ -614,14 +649,18 @@ pub async fn stretch_data(
     //
     // A composite's blob is its manifest, which names the blob of every
     // component and where each sits; its planes also depend on what each
-    // channel is prepared with (`metadata.composite.prep`), which is not
-    // in the manifest, so that is part of the key. The gradient switch of
-    // the request is not: it has no effect on a composite.
+    // channel is prepared with (`metadata.composite.prep`, or the trial
+    // preparation of the request), which is not in the manifest, so that
+    // is part of the key: a trial equal to what is stored is the same
+    // payload. The gradient switch of the request is not: it has no
+    // effect on a composite.
     let etag = image.blob_id.as_deref().map(|blob| {
         if composite {
-            let prep = crate::composite::store::settings_of(&image)
-                .map(|s| s.prep)
-                .unwrap_or_default();
+            let prep = trial_prep.clone().unwrap_or_else(|| {
+                crate::composite::store::settings_of(&image)
+                    .map(|s| s.prep)
+                    .unwrap_or_default()
+            });
             let prep = serde_json::to_vec(&prep).unwrap_or_default();
             format!(
                 "\"sd{}-c-{blob}-{max_dim}-p{}\"",
@@ -675,7 +714,15 @@ pub async fn stretch_data(
         // The slot is held until the payload is built.
         let permit = permit;
         let payload = if composite {
-            composite_payload(&task_state, &rt, &permit, &task_user, &task_image, max_dim)?
+            composite_payload(
+                &task_state,
+                &rt,
+                &permit,
+                &task_user,
+                &task_image,
+                max_dim,
+                trial_prep,
+            )?
         } else {
             let hfs = hfs_arc
                 .lock()
@@ -763,7 +810,8 @@ pub async fn stretch_data(
 
 /// The live-stretch payload of a composite: its components' planes, named
 /// by channel. The header's starting green removal and saturation are the
-/// ones of the look the composite was last rendered with.
+/// ones of the look the composite was last rendered with. `trial_prep`
+/// prepares the channels in place of the stored steps.
 fn composite_payload(
     state: &DaemonState,
     rt: &tokio::runtime::Handle,
@@ -771,13 +819,15 @@ fn composite_payload(
     user_id: &str,
     image: &Image,
     max_dim: u32,
+    trial_prep: Option<crate::composite::prep::Prep>,
 ) -> Result<Vec<u8>, PipelineError> {
     use crate::composite::store::{self, CompositeError};
-    let planes =
-        store::load_planes(state, rt, permit, user_id, &image.id).map_err(|e| match e {
+    let planes = store::load_planes(state, rt, permit, user_id, &image.id, trial_prep).map_err(
+        |e| match e {
             CompositeError::SourceUnavailable(_) => PipelineError::SourceUnavailable,
             other => PipelineError::Other(other.to_string()),
-        })?;
+        },
+    )?;
     let (green_removal, saturation) = store::settings_of(image)
         .map(|s| (s.view.green_removal, s.view.saturation))
         .unwrap_or((0.0, 1.0));

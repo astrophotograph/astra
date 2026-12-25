@@ -63,6 +63,19 @@ export function compositeView(metadata: string | null | undefined): unknown {
   }
 }
 
+/** What a composite's channels are prepared with before the mix
+ *  (`metadata.composite.prep`: steps by channel id), as stored, or
+ *  undefined. `@/lib/stretch/composite-prep` reads it. */
+export function compositePrep(metadata: string | null | undefined): unknown {
+  if (!metadata) return undefined;
+  try {
+    const parsed = JSON.parse(metadata) as { composite?: { prep?: unknown } };
+    return parsed.composite?.prep ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A number from image metadata, in either stored form: a JSON number, or
  *  a FITS card as the uploader records it (`Some(IntegerNumber(17))`). */
 function metadataNumber(
