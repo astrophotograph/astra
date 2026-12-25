@@ -26,6 +26,7 @@ use tokio::runtime::Handle;
 
 use super::manifest::{Manifest, SourcePlane, SourceRef, Transform};
 use super::palette::{self, Palette};
+use super::prep::{self, Prep};
 use super::render::{self, ChannelPlane};
 use super::{align, grouping, is_composite, CONTENT_TYPE};
 use crate::commands::hoardfs::resolve_hfs_path;
@@ -49,6 +50,8 @@ pub enum CompositeError {
     NotFound,
     /// The request cannot be carried out as asked; the text says why.
     Invalid(String),
+    /// The per-channel preparation sent is not one that can be run.
+    InvalidPrep(String),
     /// A component's FITS file is not reachable from this host.
     SourceUnavailable(String),
     Internal(String),
@@ -58,7 +61,10 @@ impl std::fmt::Display for CompositeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFound => write!(f, "not found"),
-            Self::Invalid(m) | Self::SourceUnavailable(m) | Self::Internal(m) => write!(f, "{m}"),
+            Self::Invalid(m)
+            | Self::InvalidPrep(m)
+            | Self::SourceUnavailable(m)
+            | Self::Internal(m) => write!(f, "{m}"),
         }
     }
 }
@@ -89,6 +95,9 @@ pub struct CreateOpts {
     pub palette: Option<Palette>,
     /// Made by the upload path, not by a person.
     pub auto: bool,
+    /// What each channel is prepared with before the mix. `None`: the
+    /// default ([`prep::default_prep`]); an empty map: nothing.
+    pub prep: Option<Prep>,
 }
 
 /// How a composite is shown and who made it: `metadata.composite` on its
@@ -107,6 +116,11 @@ pub struct Settings {
     /// A person has set its look; automation no longer rewrites it.
     #[serde(default)]
     pub edited: bool,
+    /// What each channel is prepared with before the mix (gradient
+    /// removal, denoise), by channel id. A channel not named is mixed as
+    /// loaded.
+    #[serde(default, skip_serializing_if = "Prep::is_empty")]
+    pub prep: Prep,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered_at: Option<String>,
 }
@@ -374,6 +388,22 @@ fn place_planes(sources: &[Source], planes: &mut [ChannelPlane]) -> Result<(), C
     Ok(())
 }
 
+/// Run each plane's own steps on it (gradient removal, denoise): the last
+/// thing done to a plane before it is mixed or sent to the editor.
+fn prepare_planes(planes: &mut [ChannelPlane], prep: &Prep) -> Result<(), CompositeError> {
+    for plane in planes.iter_mut() {
+        let channel = plane.channel.clone();
+        catch_unwind(AssertUnwindSafe(|| prep::apply(plane, prep)))
+            .map_err(|_| internal(format!("preparing channel {channel} panicked")))?;
+    }
+    Ok(())
+}
+
+fn checked_prep(prep: Prep, channels: &[String]) -> Result<Prep, CompositeError> {
+    prep::check(&prep, channels).map_err(CompositeError::InvalidPrep)?;
+    Ok(prep)
+}
+
 /// A composite's manifest, as stored.
 pub fn read_manifest(
     state: &DaemonState,
@@ -430,8 +460,9 @@ fn stored_transforms(
 }
 
 /// The planes of a composite, read from its components at full size, each
-/// normalised on its own range and brought onto the composite's grid:
-/// what a render mixes, and what the live editor is sent. Blocking; the
+/// normalised on its own range, brought onto the composite's grid and
+/// prepared with its stored steps: what a render mixes, and what the live
+/// editor is sent. Blocking; the
 /// caller holds the user's processing slot. HoardFS is locked only while
 /// each file is fetched.
 pub fn load_planes(
@@ -456,6 +487,9 @@ pub fn load_planes(
     }
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     place_planes(&sources, &mut planes)?;
+    if let Some(settings) = settings_of(&image) {
+        prepare_planes(&mut planes, &settings.prep)?;
+    }
     Ok(planes)
 }
 
@@ -737,9 +771,14 @@ pub fn create(
     let order = palette::ordered(&channels, palette);
     sources.sort_by_key(|s| order.iter().position(|c| *c == s.channel));
     let view = palette::default_view(&channels, palette);
+    let prep = match opts.prep {
+        Some(prep) => checked_prep(prep, &channels)?,
+        None => prep::default_prep(&channels),
+    };
 
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     align_planes(&mut sources, &mut planes)?;
+    prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -790,6 +829,7 @@ pub fn create(
         channels: order.clone(),
         auto: opts.auto,
         edited: false,
+        prep,
         rendered_at: Some(now_rfc3339()),
     };
     metadata.insert(
@@ -854,9 +894,11 @@ pub enum Look {
 
 /// Render an existing composite again and replace its picture.
 ///
-/// `edited` records that a person chose this look (automation then stops
-/// rewriting it); it is never cleared here. The caller holds the user's
-/// processing slot.
+/// `prep` replaces what each channel is prepared with; `None` keeps what
+/// is stored. `edited` records that a person chose this look (automation
+/// then stops rewriting it); it is never cleared here. The caller holds
+/// the user's processing slot.
+#[allow(clippy::too_many_arguments)]
 pub fn rerender(
     state: &DaemonState,
     rt: &Handle,
@@ -864,6 +906,7 @@ pub fn rerender(
     user_id: &str,
     composite_id: &str,
     look: Look,
+    prep: Option<Prep>,
     edited: bool,
 ) -> Result<Image, CompositeError> {
     let (image, mut sources) = {
@@ -897,10 +940,16 @@ pub fn rerender(
         },
     };
 
+    let prep = match prep {
+        Some(prep) => checked_prep(prep, &channels)?,
+        None => stored.as_ref().map(|s| s.prep.clone()).unwrap_or_default(),
+    };
+
     // The manifest is not rewritten here, so the planes go where it says.
     stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     place_planes(&sources, &mut planes)?;
+    prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
     let blob_id = write_files(state, rt, user_id, &hfs_path, None, &jpegs)?;
 
@@ -910,6 +959,7 @@ pub fn rerender(
         channels,
         auto: stored.as_ref().is_some_and(|s| s.auto),
         edited: edited || stored.as_ref().is_some_and(|s| s.edited),
+        prep,
         rendered_at: Some(now_rfc3339()),
     };
     let mut metadata = metadata_of(&image);
@@ -948,10 +998,12 @@ pub fn rerender(
 /// same target arrives, or swaps in a newer stack of a filter it already
 /// has. What happens to the look depends on who set it:
 ///
-/// - Nobody has edited it: it gets the default palette and view of its
-///   new channel set (an HOO that gains S becomes an SHO).
-/// - A person has: their view is kept as it is. A channel that is new is
-///   added with its default colour; nothing they set is touched.
+/// - Nobody has edited it: it gets the default palette, view and
+///   preparation of its new channel set (an HOO that gains S becomes an
+///   SHO).
+/// - A person has: their view and each channel's preparation are kept as
+///   they are. A channel that is new is added with its default colour and
+///   the default preparation; nothing they set is touched.
 ///
 /// The manifest changes, so the composite's content hash does; so may the
 /// transforms in it, which are measured again here. The caller holds the
@@ -993,6 +1045,10 @@ pub fn set_components(
         }
         _ => (palette::default_view(&channels, fresh), Some(fresh)),
     };
+    let prep = match &stored {
+        Some(settings) if settings.edited => prep::carried_over(&settings.prep, &channels),
+        _ => prep::default_prep(&channels),
+    };
     // Components in the order the view lists its channels.
     sources.sort_by_key(|s| view.channels.iter().position(|c| c.id == s.channel));
     let order: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
@@ -1002,6 +1058,7 @@ pub fn set_components(
     // gives what it gave.
     let mut planes = load_sources(state, rt, user_id, &sources)?;
     align_planes(&mut sources, &mut planes)?;
+    prepare_planes(&mut planes, &prep)?;
     let jpegs = build_jpegs(planes, &view)?;
     let manifest = manifest_for(composite_id, &sources);
     manifest
@@ -1033,6 +1090,7 @@ pub fn set_components(
         channels: order,
         auto: stored.as_ref().is_some_and(|s| s.auto),
         edited: stored.as_ref().is_some_and(|s| s.edited),
+        prep,
         rendered_at: Some(now_rfc3339()),
     };
     let mut metadata = metadata_of(&image);

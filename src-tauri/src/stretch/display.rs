@@ -68,8 +68,8 @@ pub fn build_stretch_payload(
 /// in the header) so the editor can colour each filter.
 ///
 /// The planes are sent as a render mixes them (each normalised on its own
-/// range, nothing else done to them), so what the editor shows is what
-/// "Apply" will produce. `green_removal` and `saturation` are the
+/// range, lined up and prepared by `composite::store::load_planes`), so
+/// what the editor shows is what "Apply" will produce. `green_removal` and `saturation` are the
 /// starting values the header suggests.
 pub fn build_composite_payload(
     planes: &[crate::composite::render::ChannelPlane],

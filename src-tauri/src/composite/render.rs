@@ -441,6 +441,21 @@ mod tests {
             view.saturation = v;
         }
         println!("loaded {} planes in {:?}", planes.len(), started.elapsed());
+        // ASTRA_COMPOSITE_PREP: JSON steps run on every channel first
+        let mut planes = planes;
+        if let Ok(steps) = std::env::var("ASTRA_COMPOSITE_PREP") {
+            let steps: Vec<processinator::Step> = serde_json::from_str(&steps).expect("steps");
+            let prep: crate::composite::prep::Prep = channels
+                .iter()
+                .map(|c| (c.clone(), steps.clone()))
+                .collect();
+            crate::composite::prep::check(&prep, &channels).expect("prep");
+            for plane in &mut planes {
+                let each = std::time::Instant::now();
+                crate::composite::prep::apply(plane, &prep);
+                println!("prepared {} in {:?}", plane.channel, each.elapsed());
+            }
+        }
         let ((preview, dims), (thumbnail, _)) = render_jpegs(planes, &view).unwrap();
         println!("{palette:?} {dims:?} in {:?} total", started.elapsed());
         std::fs::create_dir_all(&out).unwrap();

@@ -370,6 +370,7 @@ pub fn apply(
                 CreateOpts {
                     palette: None,
                     auto: true,
+                    prep: None,
                 },
             )?;
             (image.id.clone(), Outcome::Created(image.id))
@@ -539,7 +540,10 @@ async fn wait_for_slot(
 /// thread, so a queue of these does not hold the daemon up at shutdown.
 pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
     let (state, user_id, image_id) = (state.clone(), user_id.to_string(), image_id.to_string());
+    // Counted from here, before the task exists, to its end.
+    let pass = state.processing.background_pass();
     rt.spawn(async move {
+        let _pass = pass;
         let wanted = {
             let (state, user_id, image_id) = (state.clone(), user_id.clone(), image_id.clone());
             tokio::task::spawn_blocking(move || {

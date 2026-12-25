@@ -1,12 +1,17 @@
 //! Composite images over HTTP (see [`crate::composite`]).
 //!
 //! - `POST /api/composites` makes a composite of the caller's images:
-//!   `{ "components": [{ "imageId", "channel", "sourcePlane"? }], "palette"? }`.
+//!   `{ "components": [{ "imageId", "channel", "sourcePlane"? }], "palette"?, "prep"? }`.
 //!   Answers 201 with the new image.
 //! - `POST /api/composites/{id}/render` renders one again with a look the
-//!   caller chose: `{ "view"? , "palette"? }` (a stretchinator view wins
-//!   over a palette name; neither means "as stored"). The composite is
-//!   marked as edited by a person. Answers 200 with the image.
+//!   caller chose: `{ "view"? , "palette"?, "prep"? }` (a stretchinator
+//!   view wins over a palette name; neither means "as stored"). The
+//!   composite is marked as edited by a person. Answers 200 with the image.
+//!
+//! `prep` is what each channel is prepared with before the mix, by
+//! channel id (`composite::prep`): `{ "O": [{ "op": "gradient" },
+//! { "op": "denoise" }] }`. Absent, a new composite gets the default and
+//! an existing one keeps what it has; `{}` means nothing.
 //!
 //! - `POST /api/composites/backfill` makes the automatic composites the
 //!   caller's library lacks: `{ "dry_run"?, "only"?: [key] }`.
@@ -30,6 +35,7 @@ use super::api::{image_out_linked, internal, not_found};
 use super::auth::AuthedUser;
 use super::DaemonState;
 use crate::composite::auto::{self, Outcome, Planned};
+use crate::composite::prep::Prep;
 use crate::composite::store::{self, ComponentSpec, CompositeError, CreateOpts, Look};
 use crate::composite::Palette;
 
@@ -53,6 +59,7 @@ fn error_response(context: &str, error: CompositeError) -> Response {
     match error {
         CompositeError::NotFound => not_found(),
         CompositeError::Invalid(message) => unprocessable("invalid_composite", message),
+        CompositeError::InvalidPrep(message) => unprocessable("invalid_prep", message),
         CompositeError::SourceUnavailable(message) => unprocessable("source_unavailable", message),
         CompositeError::Internal(detail) => internal(context, detail),
     }
@@ -62,6 +69,19 @@ fn error_response(context: &str, error: CompositeError) -> Response {
 pub struct CreateBody {
     components: Vec<ComponentSpec>,
     palette: Option<Palette>,
+    /// Steps per channel id; see `composite::prep`.
+    prep: Option<serde_json::Value>,
+}
+
+/// A request's `prep`, read. Its numbers are checked against the
+/// composite's channels where those are known (`composite::store`).
+fn read_prep(value: Option<serde_json::Value>) -> Result<Option<Prep>, Response> {
+    value
+        .map(|value| {
+            serde_json::from_value::<Prep>(value)
+                .map_err(|e| unprocessable("invalid_prep", format!("prep: {e}")))
+        })
+        .transpose()
 }
 
 pub async fn create_composite(
@@ -69,6 +89,10 @@ pub async fn create_composite(
     user: AuthedUser,
     Json(body): Json<CreateBody>,
 ) -> Response {
+    let prep = match read_prep(body.prep) {
+        Ok(prep) => prep,
+        Err(refusal) => return refusal,
+    };
     let Some(permit) = state.processing.try_acquire(&user.user_id) else {
         return busy();
     };
@@ -85,6 +109,7 @@ pub async fn create_composite(
             CreateOpts {
                 palette: body.palette,
                 auto: false,
+                prep,
             },
         )
     })
@@ -108,6 +133,8 @@ pub struct RenderBody {
     /// A stretchinator view document.
     view: Option<serde_json::Value>,
     palette: Option<Palette>,
+    /// Steps per channel id; absent keeps what is stored.
+    prep: Option<serde_json::Value>,
 }
 
 pub async fn render_composite(
@@ -142,6 +169,10 @@ pub async fn render_composite(
         (None, Some(palette)) => Look::Palette(palette),
         (None, None) => Look::Stored,
     };
+    let prep = match read_prep(body.prep) {
+        Ok(prep) => prep,
+        Err(refusal) => return refusal,
+    };
     let Some(permit) = state.processing.try_acquire(&user.user_id) else {
         return busy();
     };
@@ -149,7 +180,7 @@ pub async fn render_composite(
     let task_state = state.clone();
     let user_id = user.user_id.clone();
     let rendered = tokio::task::spawn_blocking(move || {
-        store::rerender(&task_state, &rt, &permit, &user_id, &id, look, true)
+        store::rerender(&task_state, &rt, &permit, &user_id, &id, look, prep, true)
     })
     .await;
     match rendered {
@@ -1686,6 +1717,13 @@ pub(crate) mod tests {
             true,
         )
         .await;
+        // The upload's own pass reads the row some time after the upload
+        // is answered: let it see the stack as it arrived, without a
+        // filter, before the filter is written.
+        eventually("the upload's pass is over", || {
+            state.processing.background_passes() == 0
+        })
+        .await;
         let row = image_row(state, &id).unwrap();
         let mut metadata: serde_json::Value =
             serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
@@ -1939,9 +1977,6 @@ pub(crate) mod tests {
         assert_eq!(composites(&state, "alice").len(), 1);
     }
 
-    // ---- stretch-data: the planes of a composite, named ----
-
-    /// Header of a stretch-data payload, and the number of bytes after it.
     // ---- channel alignment (composite::align) ----
     use crate::composite::align::tests::{centroid, star_field};
     use crate::composite::manifest::{Manifest, Transform};
@@ -1999,20 +2034,27 @@ pub(crate) mod tests {
         }
     }
 
-    /// Where the star in the middle of the field sits in each plane the
-    /// live editor is sent, by channel id.
-    async fn star_in_planes(
+    /// The planes the live editor is sent for a composite, by channel id,
+    /// with their ETag.
+    async fn editor_planes(
         router: &axum::Router,
         token: &str,
         composite: &str,
-    ) -> Vec<(String, (f64, f64))> {
-        let (status, _, payload) = get_bytes(
-            router,
-            &format!("/api/images/{composite}/stretch-data"),
-            token,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
+    ) -> (String, Vec<(String, Vec<f64>)>) {
+        let resp = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/api/images/{composite}/stretch-data"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers()["etag"].to_str().unwrap().to_string();
+        let payload = to_bytes(resp.into_body(), 8 << 20).await.unwrap().to_vec();
         let (header, rest) = payload_header(&payload);
         assert_eq!(header["pixelFormat"], "f32");
         let ids: Vec<String> = serde_json::from_value(header["channelIds"].clone()).unwrap();
@@ -2023,14 +2065,34 @@ pub(crate) mod tests {
         assert_eq!((width, height), (STARS, STARS), "sent at full size");
         let bins = header["histBins"].as_u64().unwrap() as usize;
         let pixels = &payload[payload.len() - rest + ids.len() * bins * 4..];
-        ids.into_iter()
+        let planes = ids
+            .into_iter()
             .enumerate()
             .map(|(index, id)| {
                 let plane: Vec<f64> = pixels[index * width * height * 4..][..width * height * 4]
                     .chunks_exact(4)
                     .map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap())))
                     .collect();
-                (id, centroid(&plane, width, 8))
+                (id, plane)
+            })
+            .collect();
+        (etag, planes)
+    }
+
+    /// Where the star in the middle of the field sits in each plane the
+    /// live editor is sent, by channel id.
+    async fn star_in_planes(
+        router: &axum::Router,
+        token: &str,
+        composite: &str,
+    ) -> Vec<(String, (f64, f64))> {
+        editor_planes(router, token, composite)
+            .await
+            .1
+            .into_iter()
+            .map(|(id, plane)| {
+                let at = centroid(&plane, STARS, 8);
+                (id, at)
             })
             .collect()
     }
@@ -2193,6 +2255,313 @@ pub(crate) mod tests {
         );
     }
 
+    // ---- preparing channels before the mix (composite::prep) ----
+
+    use crate::composite::prep;
+
+    /// A star stack whose sky brightens to the right by `tilt` (in units
+    /// of the brightest star) across the frame.
+    fn tilted_stack(filter: &str, night: &str, tilt: f64, seed: u64) -> Vec<u8> {
+        let pixels: Vec<f32> = star_field(STARS, STARS, 7, seed, (0.0, 0.0), 40)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| ((v + tilt * (i % STARS) as f64 / STARS as f64) * 20000.0) as f32)
+            .collect();
+        crate::daemon::upload::tests::stack_fits(
+            "IC 1848",
+            Some(filter),
+            night,
+            STARS,
+            STARS,
+            &pixels,
+        )
+    }
+
+    /// How much brighter the right fifth of a plane's sky is than the left.
+    fn tilt_of(plane: &[f64]) -> f64 {
+        let median = |columns: std::ops::Range<usize>| {
+            let mut values: Vec<f64> = (0..STARS)
+                .flat_map(|y| columns.clone().map(move |x| plane[y * STARS + x]))
+                .collect();
+            values.sort_by(|a, b| a.total_cmp(b));
+            values[values.len() / 2]
+        };
+        median(STARS - STARS / 5..STARS) - median(0..STARS / 5)
+    }
+
+    fn tilt_in(planes: &[(String, Vec<f64>)], channel: &str) -> f64 {
+        tilt_of(&planes.iter().find(|(id, _)| id == channel).unwrap().1)
+    }
+
+    /// Two tilted stacks on nights of their own (automation leaves them).
+    async fn tilted_pair(router: &axum::Router, token: &str) -> (String, String) {
+        let h = upload_bytes(
+            router,
+            token,
+            "IC 1848-H.fits",
+            tilted_stack("H", NIGHT, 0.3, 1),
+            false,
+        )
+        .await
+        .0;
+        let o = upload_bytes(
+            router,
+            token,
+            "IC 1848-O.fits",
+            tilted_stack("O", "2026-12-21T03:10:00", 0.3, 2),
+            false,
+        )
+        .await
+        .0;
+        (h, o)
+    }
+
+    fn prep_of(state: &DaemonState, composite: &str) -> serde_json::Value {
+        let settings = settings_of(&image_row(state, composite).unwrap()).unwrap();
+        serde_json::to_value(settings.prep).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_composite_has_the_tilt_of_each_channel_taken_out() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let (h, o) = tilted_pair(&router, &alice).await;
+
+        // As loaded, when asked for nothing: the tilt is in the planes.
+        let (status, plain) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]), "prep": {} }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{plain}");
+        let plain = plain["id"].as_str().unwrap().to_string();
+        assert_eq!(prep_of(&state, &plain), serde_json::json!({}));
+        let (_, planes) = editor_planes(&router, &alice, &plain).await;
+        assert!(tilt_in(&planes, "H") > 0.15, "{}", tilt_in(&planes, "H"));
+        assert!(tilt_in(&planes, "O") > 0.15);
+
+        // By default every channel gets gradient removal, and nothing else.
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_string();
+        let step = serde_json::json!([{ "op": "gradient", "order": 1, "sigma": 2.5 }]);
+        assert_eq!(
+            prep_of(&state, &id),
+            serde_json::json!({ "H": step, "O": step })
+        );
+        // It is in the image's JSON, where the editor reads it
+        let metadata: serde_json::Value =
+            serde_json::from_str(made["metadata"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["composite"]["prep"]["O"], step);
+        let (_, planes) = editor_planes(&router, &alice, &id).await;
+        for channel in ["H", "O"] {
+            let tilt = tilt_in(&planes, channel);
+            assert!(tilt.abs() < 0.03, "{channel} still tilted by {tilt}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rendering_with_prep_stores_it_and_changes_the_planes() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let (h, o) = tilted_pair(&router, &alice).await;
+        let (_, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]), "prep": {} }),
+        )
+        .await;
+        let id = made["id"].as_str().unwrap().to_string();
+        let uri = format!("/api/composites/{id}/render");
+        let (etag_plain, _) = editor_planes(&router, &alice, &id).await;
+        let blob = image_row(&state, &id).unwrap().blob_id;
+
+        // Oxygen alone: gradient out, then denoise.
+        let wanted = serde_json::json!({
+            "O": [
+                { "op": "gradient", "order": 1, "sigma": 2.5 },
+                { "op": "denoise", "scales": 3, "threshold": 3.0, "mode": "hard" }
+            ]
+        });
+        let (status, rendered) = send(
+            &router,
+            "POST",
+            &uri,
+            &alice,
+            serde_json::json!({ "prep": wanted })
+                .to_string()
+                .into_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        assert_eq!(prep_of(&state, &id), wanted);
+        let settings = settings_of(&image_row(&state, &id).unwrap()).unwrap();
+        assert!(settings.edited, "a person set it");
+        assert_eq!(
+            settings.palette,
+            Some(Palette::Hoo),
+            "the look is as it was"
+        );
+        // The planes changed and the manifest did not: the cache key follows.
+        assert_eq!(image_row(&state, &id).unwrap().blob_id, blob);
+        let (etag_prepared, planes) = editor_planes(&router, &alice, &id).await;
+        assert_ne!(etag_prepared, etag_plain);
+        assert!(
+            tilt_in(&planes, "O").abs() < 0.03,
+            "{}",
+            tilt_in(&planes, "O")
+        );
+        assert!(tilt_in(&planes, "H") > 0.15, "hydrogen was not asked for");
+
+        // A render that says nothing about prep keeps it.
+        let (status, _) = send(
+            &router,
+            "POST",
+            &uri,
+            &alice,
+            br#"{"palette":"bicolour"}"#.to_vec(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(prep_of(&state, &id), wanted);
+        assert_eq!(editor_planes(&router, &alice, &id).await.0, etag_prepared);
+
+        // What cannot be run is refused, by name, and changes nothing.
+        for (body, part) in [
+            (serde_json::json!({ "prep": { "S": [] } }), "channel S"),
+            (
+                serde_json::json!({ "prep": { "O": [{ "op": "gradient", "order": 7 }] } }),
+                "order must be 1, 2 or 3",
+            ),
+            (
+                serde_json::json!({ "prep": { "O": [{ "op": "saturation", "amount": 2.0 }] } }),
+                "saturation is not a step",
+            ),
+            (
+                serde_json::json!({ "prep": { "O": [{ "op": "sharpen" }] } }),
+                "prep:",
+            ),
+            (serde_json::json!({ "prep": [1, 2] }), "prep:"),
+        ] {
+            let (status, refusal) = send(
+                &router,
+                "POST",
+                &uri,
+                &alice,
+                body.to_string().into_bytes(),
+                &[],
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(refusal["error"], "invalid_prep", "{body}");
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.contains(part), "{body}: {message}");
+        }
+        assert_eq!(prep_of(&state, &id), wanted);
+        assert!(state.processing.try_acquire("alice").is_some());
+
+        // The same holds when making one.
+        let (status, refusal) = create(
+            &router,
+            &alice,
+            serde_json::json!({
+                "components": components(&[(&h, "H"), (&o, "O")]),
+                "prep": { "O": [{ "op": "denoise", "scales": 0 }] }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refusal["error"], "invalid_prep");
+        assert_eq!(composites(&state, "alice").len(), 1, "nothing was made");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn automation_prepares_by_default_and_keeps_what_the_owner_set() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let up = |filter: &'static str, seed| {
+            let (router, alice) = (router.clone(), alice.clone());
+            async move {
+                upload_bytes(
+                    &router,
+                    &alice,
+                    &format!("IC 1848-{filter}.fits"),
+                    tilted_stack(filter, NIGHT, 0.3, seed),
+                    true,
+                )
+                .await
+                .0
+            }
+        };
+        let step = serde_json::json!([{ "op": "gradient", "order": 1, "sigma": 2.5 }]);
+
+        up("H", 1).await;
+        let o = up("O", 2).await;
+        eventually("a composite of H and O", || {
+            composites(&state, "alice").len() == 1
+        })
+        .await;
+        auto_now(&state, "alice", &o).await;
+        let id = composites(&state, "alice").remove(0).id;
+        assert_eq!(
+            prep_of(&state, &id),
+            serde_json::json!({ "H": step, "O": step })
+        );
+
+        // The owner leaves hydrogen as loaded and denoises oxygen.
+        let theirs = serde_json::json!({
+            "H": [],
+            "O": [{ "op": "denoise", "scales": 2, "threshold": 2.0, "mode": "hard" }]
+        });
+        let (status, _) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/render"),
+            &alice,
+            serde_json::json!({ "prep": theirs })
+                .to_string()
+                .into_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Sulphur arrives: theirs is kept, the new channel gets the default.
+        let s = up("S", 3).await;
+        eventually("S joins the composite", || {
+            channels_of(&state, &id).len() == 3
+        })
+        .await;
+        auto_now(&state, "alice", &s).await;
+        assert_eq!(
+            prep_of(&state, &id),
+            serde_json::json!({ "H": [], "O": theirs["O"], "S": step })
+        );
+        let (_, planes) = editor_planes(&router, &alice, &id).await;
+        assert!(tilt_in(&planes, "H") > 0.15, "left as loaded");
+        assert!(tilt_in(&planes, "S").abs() < 0.03);
+        // The check the editor's preparation goes through is the stored one
+        let stored: prep::Prep = serde_json::from_value(prep_of(&state, &id)).unwrap();
+        assert_eq!(
+            prep::check(
+                &stored,
+                &["S".to_string(), "H".to_string(), "O".to_string()]
+            ),
+            Ok(())
+        );
+    }
+
+    // ---- stretch-data: the planes of a composite, named ----
+
+    /// Header of a stretch-data payload, and the number of bytes after it.
     fn payload_header(payload: &[u8]) -> (serde_json::Value, usize) {
         let len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
         let header = serde_json::from_slice(&payload[4..4 + len]).unwrap();

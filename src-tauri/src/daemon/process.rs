@@ -35,10 +35,36 @@ use crate::python::image_process::ProcessingParams;
 
 /// Per-user in-flight processing registry. One entry per user currently
 /// processing; a second request 429s instead of queueing a second worker.
+///
+/// It also counts the background passes (automation after an upload) that
+/// are queued or running, which wait for a slot here.
 #[derive(Clone, Default)]
-pub struct ProcessingLocks(Arc<Mutex<HashSet<String>>>);
+pub struct ProcessingLocks(
+    Arc<Mutex<HashSet<String>>>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+/// A background pass that is queued or running; counted until dropped.
+pub struct BackgroundPass(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for BackgroundPass {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 impl ProcessingLocks {
+    /// Count a background pass from now until the handle is dropped.
+    pub fn background_pass(&self) -> BackgroundPass {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BackgroundPass(self.1.clone())
+    }
+
+    /// Background passes queued or running, for every user.
+    pub fn background_passes(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Acquire the user's slot; None when a run is already in flight.
     pub fn try_acquire(&self, user_id: &str) -> Option<ProcessingPermit> {
         let mut held = self.0.lock().expect("processing lock poisoned");
@@ -587,14 +613,20 @@ pub async fn stretch_data(
     // cached copy on the 304.
     //
     // A composite's blob is its manifest, which names the blob of every
-    // component, so it changes exactly when the planes do; no pre-stretch
-    // stage runs on a composite's planes, so the gradient switch is not
-    // part of its key.
+    // component and where each sits; its planes also depend on what each
+    // channel is prepared with (`metadata.composite.prep`), which is not
+    // in the manifest, so that is part of the key. The gradient switch of
+    // the request is not: it has no effect on a composite.
     let etag = image.blob_id.as_deref().map(|blob| {
         if composite {
+            let prep = crate::composite::store::settings_of(&image)
+                .map(|s| s.prep)
+                .unwrap_or_default();
+            let prep = serde_json::to_vec(&prep).unwrap_or_default();
             format!(
-                "\"sd{}-c-{blob}-{max_dim}\"",
-                crate::stretch::display::PAYLOAD_VERSION
+                "\"sd{}-c-{blob}-{max_dim}-p{}\"",
+                crate::stretch::display::PAYLOAD_VERSION,
+                &blake3::hash(&prep).to_hex()[..12]
             )
         } else {
             format!(

@@ -21,6 +21,7 @@ pub mod auto;
 pub mod grouping;
 pub mod manifest;
 pub mod palette;
+pub mod prep;
 pub mod render;
 pub mod store;
 
