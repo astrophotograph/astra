@@ -1938,4 +1938,128 @@ pub(crate) mod tests {
         assert_eq!(channels_of(&state, &id), ["S", "H", "O"]);
         assert_eq!(composites(&state, "alice").len(), 1);
     }
+
+    // ---- stretch-data: the planes of a composite, named ----
+
+    /// Header of a stretch-data payload, and the number of bytes after it.
+    fn payload_header(payload: &[u8]) -> (serde_json::Value, usize) {
+        let len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let header = serde_json::from_slice(&payload[4..4 + len]).unwrap();
+        (header, payload.len() - 4 - len)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stretch_data_of_a_composite_names_its_planes() {
+        let (state, _tmp, alice, bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let ([h, _o, _s], made) = sho(&router, &alice).await;
+        let id = made["id"].as_str().unwrap();
+        let uri = format!("/api/images/{id}/stretch-data");
+
+        let (status, content_type, payload) = get_bytes(&router, &uri, &alice).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type, "application/octet-stream");
+        let (header, rest) = payload_header(&payload);
+        assert_eq!(header["version"], 2);
+        assert_eq!(header["channels"], 3);
+        // In the composite's display order.
+        assert_eq!(header["channelIds"], serde_json::json!(["S", "H", "O"]));
+        assert_eq!(
+            (header["width"].clone(), header["height"].clone()),
+            (32.into(), 32.into())
+        );
+        assert_eq!(header["stats"].as_array().unwrap().len(), 3);
+        // The look it was rendered with: SHO starts with green removal.
+        assert_eq!(header["greenRemoval"], 0.5);
+        assert_eq!(header["saturation"], 1.0);
+        let bins = header["histBins"].as_u64().unwrap() as usize;
+        assert_eq!(rest, 3 * bins * 4 + 3 * 32 * 32 * 4);
+
+        // A stack's own payload is an image's: no names.
+        let (status, _, payload) =
+            get_bytes(&router, &format!("/api/images/{h}/stretch-data"), &alice).await;
+        assert_eq!(status, StatusCode::OK);
+        let (header, _) = payload_header(&payload);
+        assert_eq!(header["channels"], 1);
+        assert!(header.get("channelIds").is_none());
+
+        // Someone else's composite is not there.
+        let (status, _, _) = get_bytes(&router, &uri, &bob).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // The slot is released afterwards.
+        assert!(state.processing.try_acquire("alice").is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stretch_data_of_a_composite_is_cached_until_its_planes_change() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let h = upload_filter(&router, &alice, "IC 1848", "H", 32).await;
+        let o = upload_filter(&router, &alice, "IC 1848", "O", 32).await;
+        let s = upload_filter(&router, &alice, "IC 1848", "S", 32).await;
+        let (_, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]) }),
+        )
+        .await;
+        let id = made["id"].as_str().unwrap().to_string();
+        let uri = format!("/api/images/{id}/stretch-data");
+        let fetch = |etag: Option<String>| {
+            let (router, uri, alice) = (router.clone(), uri.clone(), alice.clone());
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .uri(&uri)
+                    .header("Authorization", format!("Bearer {alice}"));
+                if let Some(etag) = etag {
+                    req = req.header("If-None-Match", etag);
+                }
+                let resp = router
+                    .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .map(|v| v.to_str().unwrap().to_string());
+                (resp.status(), etag)
+            }
+        };
+
+        let (status, etag) = fetch(None).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("a composite's payload has an ETag");
+        let (status, _) = fetch(Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+        // Rendering with another look changes the picture, not the planes.
+        let (status, _) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/render"),
+            &alice,
+            br#"{"palette":"bicolour"}"#.to_vec(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = fetch(Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+        // A third channel does.
+        let permit = state.processing.try_acquire("alice").unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let (task_state, task_id) = (state.clone(), id.clone());
+        let specs: Vec<ComponentSpec> =
+            serde_json::from_value(components(&[(&h, "H"), (&o, "O"), (&s, "S")])).unwrap();
+        tokio::task::spawn_blocking(move || {
+            store::set_components(&task_state, &rt, &permit, "alice", &task_id, &specs).unwrap()
+        })
+        .await
+        .unwrap();
+        let (status, fresh) = fetch(Some(etag.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(fresh.unwrap(), etag);
+    }
 }

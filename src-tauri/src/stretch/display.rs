@@ -15,7 +15,10 @@
 
 use std::path::Path;
 
-use processinator::{build_display_payload_from_fits, DisplayPayloadOptions, PixelFormat};
+use processinator::{
+    build_display_payload_from_fits, build_display_payload_named, DisplayPayloadOptions,
+    NamedPlane, PixelFormat,
+};
 
 use super::StretchParams;
 
@@ -54,6 +57,50 @@ pub fn build_stretch_payload(
     .map_err(|e| e.to_string())?;
     log::info!(
         "stretch-data: {} bytes (max_dim {max_dim}) in {:?}",
+        payload.len(),
+        start.elapsed()
+    );
+    Ok(payload)
+}
+
+/// Build the live-stretch payload for the planes of a composite image:
+/// the same layout, with the planes named by their channel (`channelIds`
+/// in the header) so the editor can colour each filter.
+///
+/// The planes are sent as a render mixes them (each normalised on its own
+/// range, nothing else done to them), so what the editor shows is what
+/// "Apply" will produce. `green_removal` and `saturation` are the
+/// starting values the header suggests.
+pub fn build_composite_payload(
+    planes: &[crate::composite::render::ChannelPlane],
+    green_removal: f64,
+    saturation: f64,
+    max_dim: u32,
+) -> Result<Vec<u8>, String> {
+    let start = std::time::Instant::now();
+    let first = planes.first().ok_or("a composite needs a plane")?;
+    let named: Vec<NamedPlane<'_>> = planes
+        .iter()
+        .map(|p| NamedPlane {
+            id: &p.channel,
+            data: &p.data,
+        })
+        .collect();
+    let payload = build_display_payload_named(
+        &named,
+        first.width,
+        first.height,
+        &DisplayPayloadOptions {
+            max_dim: max_dim.max(1) as usize,
+            hist_bins: HIST_BINS,
+            pixel_format: PixelFormat::F32,
+            green_removal,
+            saturation,
+        },
+    )?;
+    log::info!(
+        "stretch-data: composite of {} planes, {} bytes (max_dim {max_dim}) in {:?}",
+        planes.len(),
         payload.len(),
         start.elapsed()
     );

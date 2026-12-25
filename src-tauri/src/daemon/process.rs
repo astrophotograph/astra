@@ -565,14 +565,17 @@ pub async fn stretch_data(
         Err(e) => return internal("stretch-data lookup task", e.to_string()),
     };
 
-    if !processable(&image) {
+    // A composite has no FITS file of its own: its planes are those of its
+    // components, named by channel in the payload.
+    let composite = crate::composite::is_composite(&image);
+    if !composite && !processable(&image) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": "image has no processable FITS asset" })),
         )
             .into_response();
     }
-    let hfs_path = resolve_hfs_path(&image).expect("processable implies hfs path");
+    let hfs_path = resolve_hfs_path(&image).unwrap_or_default();
 
     // The payload is a pure function of the FITS blob, the fixed prepare
     // config, the payload version (a browser must never parse a cached
@@ -582,12 +585,24 @@ pub async fn stretch_data(
     // A conditional hit exits before any HoardFS or pipeline work; paired
     // with `no-cache` the browser revalidates each open and reuses its
     // cached copy on the 304.
+    //
+    // A composite's blob is its manifest, which names the blob of every
+    // component, so it changes exactly when the planes do; no pre-stretch
+    // stage runs on a composite's planes, so the gradient switch is not
+    // part of its key.
     let etag = image.blob_id.as_deref().map(|blob| {
-        format!(
-            "\"sd{}-{blob}-{max_dim}{}\"",
-            crate::stretch::display::PAYLOAD_VERSION,
-            if gradient { "" } else { "-g0" }
-        )
+        if composite {
+            format!(
+                "\"sd{}-c-{blob}-{max_dim}\"",
+                crate::stretch::display::PAYLOAD_VERSION
+            )
+        } else {
+            format!(
+                "\"sd{}-{blob}-{max_dim}{}\"",
+                crate::stretch::display::PAYLOAD_VERSION,
+                if gradient { "" } else { "-g0" }
+            )
+        }
     });
     if let Some(etag) = &etag {
         if if_none_match_hits(&headers, etag) {
@@ -606,7 +621,7 @@ pub async fn stretch_data(
 
     // Payload generation is seconds-scale CPU — share the per-user slot
     // with /process so one user can't stack pipeline runs on the VM
-    let Some(_permit) = state.processing.try_acquire(&user.user_id) else {
+    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(serde_json::json!({ "error": "processing already in progress" })),
@@ -623,31 +638,38 @@ pub async fn stretch_data(
     let rt = tokio::runtime::Handle::current();
     let volume = tenancy::volume_name(&user.user_id);
     let path_for_task = hfs_path.clone();
+    let (task_state, task_user, task_image) = (state.clone(), user.user_id.clone(), image.clone());
     let result = tokio::task::spawn_blocking(move || {
-        let hfs = hfs_arc
-            .lock()
-            .map_err(|_| "HoardFS lock poisoned".to_string())?;
-        let bytes = rt
-            .block_on(hfs.get_file(&volume, &path_for_task))
-            .map_err(|e| format!("FITS fetch {path_for_task}: {e}"))?;
-        if !bytes.starts_with(b"SIMPLE") {
-            return Err(PipelineError::SourceUnavailable);
-        }
+        // The slot is held until the payload is built.
+        let permit = permit;
+        let payload = if composite {
+            composite_payload(&task_state, &rt, &permit, &task_user, &task_image, max_dim)?
+        } else {
+            let hfs = hfs_arc
+                .lock()
+                .map_err(|_| "HoardFS lock poisoned".to_string())?;
+            let bytes = rt
+                .block_on(hfs.get_file(&volume, &path_for_task))
+                .map_err(|e| format!("FITS fetch {path_for_task}: {e}"))?;
+            if !bytes.starts_with(b"SIMPLE") {
+                return Err(PipelineError::SourceUnavailable);
+            }
 
-        // Same pipeline stages as Apply: StretchParams::default() has
-        // gradient removal + autocrop on, and the gradient switch is the
-        // one Apply gets as `backgroundRemoval`; bg/sigma are irrelevant
-        // here since the stretch itself happens in the shader
-        let payload = processing::with_temp_fits(bytes, |tmp| {
-            crate::stretch::display::build_stretch_payload(
-                tmp,
-                &crate::stretch::StretchParams {
-                    gradient_removal: gradient,
-                    ..Default::default()
-                },
-                max_dim,
-            )
-        })?;
+            // Same pipeline stages as Apply: StretchParams::default() has
+            // gradient removal + autocrop on, and the gradient switch is the
+            // one Apply gets as `backgroundRemoval`; bg/sigma are irrelevant
+            // here since the stretch itself happens in the shader
+            processing::with_temp_fits(bytes, |tmp| {
+                crate::stretch::display::build_stretch_payload(
+                    tmp,
+                    &crate::stretch::StretchParams {
+                        gradient_removal: gradient,
+                        ..Default::default()
+                    },
+                    max_dim,
+                )
+            })?
+        };
 
         // Float planes gzip ~30-50%; the fast level keeps this to a
         // fraction of the pipeline cost
@@ -705,6 +727,38 @@ pub async fn stretch_data(
         h.insert(header::ETAG, etag);
     }
     response
+}
+
+/// The live-stretch payload of a composite: its components' planes, named
+/// by channel. The header's starting green removal and saturation are the
+/// ones of the look the composite was last rendered with.
+fn composite_payload(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    permit: &ProcessingPermit,
+    user_id: &str,
+    image: &Image,
+    max_dim: u32,
+) -> Result<Vec<u8>, PipelineError> {
+    use crate::composite::store::{self, CompositeError};
+    let planes =
+        store::load_planes(state, rt, permit, user_id, &image.id).map_err(|e| match e {
+            CompositeError::SourceUnavailable(_) => PipelineError::SourceUnavailable,
+            other => PipelineError::Other(other.to_string()),
+        })?;
+    let (green_removal, saturation) = store::settings_of(image)
+        .map(|s| (s.view.green_removal, s.view.saturation))
+        .unwrap_or((0.0, 1.0));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::stretch::display::build_composite_payload(
+            &planes,
+            green_removal,
+            saturation,
+            max_dim,
+        )
+    }))
+    .map_err(|_| PipelineError::Other("composite payload panicked".to_string()))?
+    .map_err(PipelineError::Other)
 }
 
 #[derive(Debug, Deserialize)]

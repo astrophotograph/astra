@@ -249,6 +249,17 @@ A stack is *tucked* under its composite, never deleted or hidden:
 - A stack stays reachable by id (`GET /api/images/{id}` and its
   renditions), which is how the composite's viewer shows them.
 
+`GET /api/images/{id}/stretch-data` (the live editor's payload) works on a
+composite too: it answers the planes of its components, each normalised on
+its own range as a render mixes them, and names them in the header
+(`channelIds`, in display order, e.g. `["S","H","O"]`; an ordinary image's
+payload has no such key and its planes are R, G, B or one luminance plane).
+The header's `greenRemoval` and `saturation` are those of the look the
+composite was last rendered with. The ETag follows the composite's blob,
+which is its manifest and names every component's blob: it changes when
+the planes do, not when the look does. `gradient` has no effect on a
+composite. Needs processinator-rs with `build_display_payload_named`.
+
 So that the composite can stand for its stacks, it carries their total
 exposure (`metadata.total_integration_time`, seconds: frames x
 sub-exposure of each stack, added up) and their plate solution

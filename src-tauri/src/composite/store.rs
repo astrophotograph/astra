@@ -315,6 +315,34 @@ fn load_source(
     .map_err(|e| CompositeError::Invalid(format!("{filename}: {e}")))
 }
 
+/// The planes of a composite, read from its components at full size and
+/// each normalised on its own range: what a render mixes, and what the
+/// live editor is sent. Blocking; the caller holds the user's processing
+/// slot. HoardFS is locked only while each file is fetched.
+pub fn load_planes(
+    state: &DaemonState,
+    rt: &Handle,
+    _permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+) -> Result<Vec<ChannelPlane>, CompositeError> {
+    let sources = {
+        let mut conn = state.db.get().map_err(internal)?;
+        fetch_owned_image(&mut conn, user_id, composite_id)
+            .map_err(internal)?
+            .filter(is_composite)
+            .ok_or(CompositeError::NotFound)?;
+        let links = repository::components_of(&mut conn, composite_id).map_err(internal)?;
+        resolve_links(&mut conn, user_id, &links)?
+    };
+    check_same_size(&sources)?;
+    let volume = tenancy::volume_name(user_id);
+    sources
+        .iter()
+        .map(|source| load_source(state, rt, &volume, source))
+        .collect()
+}
+
 /// Components → preview + thumbnail JPEGs under `view`.
 fn build_jpegs(
     state: &DaemonState,
