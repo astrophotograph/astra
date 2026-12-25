@@ -7,6 +7,7 @@ use tauri::Manager;
 
 mod commands;
 pub mod composite;
+pub mod crop;
 pub mod daemon;
 mod db;
 mod fits_variant;

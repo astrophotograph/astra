@@ -37,6 +37,7 @@ pub mod auth;
 pub mod blob;
 pub mod circles;
 pub mod composite;
+pub mod crop;
 pub mod did_binding;
 pub mod gallery;
 pub mod handles;
@@ -322,6 +323,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             "/images/{id}/plate-solve",
             axum::routing::post(solve::plate_solve_image),
         )
+        .route("/images/{id}/crop", axum::routing::post(crop::set_crop))
         .route("/solvers", get(solve::solver_capabilities))
         .route("/images/{id}/stretch-data", get(process::stretch_data))
         .route("/processing/defaults", get(process::processing_defaults))

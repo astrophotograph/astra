@@ -1,0 +1,12 @@
+-- images.crop_rect: the part of its frame the owner says is the picture,
+-- as JSON {"x": int, "y": int, "w": int, "h": int} in pixels of the
+-- image's own frame, origin top left. NULL = the whole frame.
+--
+-- For a FITS image the frame is the file's (NAXIS1 x NAXIS2); for a
+-- composite it is the composite's, after its automatic crop. The file is
+-- never changed: everything that draws the image cuts the frame to this
+-- first (src/crop.rs).
+--
+-- A column and not a key of `metadata`: it is read before every pipeline
+-- run, and the run's own result is written back into `metadata`.
+ALTER TABLE images ADD COLUMN crop_rect TEXT;

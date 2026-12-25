@@ -147,6 +147,10 @@ export interface Image {
   /** Owner's "keep out of my library listing" flag. Listing only: the
    *  image stays in its collections and publishes normally. */
   hidden: boolean;
+  /** The owner's crop: JSON text `{"x","y","w","h"}` in pixels of the
+   *  image's frame, origin top left; null or absent for the whole frame.
+   *  Set and cleared by `POST /api/images/{id}/crop` (daemon only). */
+  crop_rect?: string | null;
   /** Composites this image is a stack of (daemon API; see
    *  `@/lib/composites`). Absent on desktop. */
   component_of?: string[];

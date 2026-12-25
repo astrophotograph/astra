@@ -359,6 +359,33 @@ out, so the solution is the same; a cropped composite gets it fitted to
 the crop, see above.) Per-target totals
 in the web app count stacks, not composites.
 
+### The owner's crop of an image
+
+A stack can have ragged or dark borders that the automatic edge
+detection misses and that drag the statistics a stretch is solved from.
+The owner can say which rectangle of the frame is the picture.
+
+It is kept on the image row (`images.crop_rect`, JSON text
+`{"x","y","w","h"}`, origin top left, NULL for the whole frame), never
+in the file, so it can be widened again or removed. The rectangle is in
+pixels of the image's own frame: the file's (`NAXIS1` x `NAXIS2`) for a
+FITS image, the composite's (after its automatic crop, above) for a
+composite. The image as the API returns it carries `crop_rect`.
+
+`POST /api/images/{id}/crop` sets it (body `{"x", "y", "w", "h"}`, whole
+numbers) or clears it (body `null`) and answers 200 with the image.
+A rectangle that is the whole frame is stored as none. Setting or
+clearing moves `updated_at`.
+
+| Answer | When |
+|---|---|
+| 404 | not the caller's image |
+| 422 `not_croppable` | neither a FITS image the server can process nor a composite: nothing to draw again from |
+| 422 `invalid_crop` | not a rectangle, a side under 32 px, not inside the frame, or the frame's size is not in the metadata; `message` says which |
+
+So far the rectangle is only stored: the routes that draw the image do
+not cut to it yet.
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

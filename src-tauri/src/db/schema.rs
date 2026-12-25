@@ -132,6 +132,7 @@ diesel::table! {
         blob_id -> Nullable<Text>,
         rkey -> Nullable<Text>,
         hidden -> Bool,
+        crop_rect -> Nullable<Text>,
     }
 }
 

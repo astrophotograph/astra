@@ -240,6 +240,10 @@ pub struct Image {
     /// Owner's "keep this out of my library listing" flag. Listing only:
     /// a hidden image stays in its collections and publishes normally.
     pub hidden: bool,
+    /// The part of its frame the owner says is the picture: JSON
+    /// `{"x","y","w","h"}` in frame pixels (`crate::crop::CropRect`), or
+    /// NULL for all of it.
+    pub crop_rect: Option<String>,
 }
 
 #[derive(Debug, Clone, Insertable, Serialize, Deserialize)]
