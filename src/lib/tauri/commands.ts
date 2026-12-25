@@ -109,6 +109,15 @@ export interface UpdateCollectionInput {
   archived?: boolean;
 }
 
+/** One stack of a composite image, as the daemon lists it. */
+export interface ImageComponentRef {
+  image_id: string;
+  /** Channel it feeds: H, O, S, R, G, B, … */
+  channel: string;
+  source_plane: string;
+  position: number;
+}
+
 export interface Image {
   id: string;
   user_id: string;
@@ -138,6 +147,11 @@ export interface Image {
   /** Owner's "keep out of my library listing" flag. Listing only: the
    *  image stays in its collections and publishes normally. */
   hidden: boolean;
+  /** Composites this image is a stack of (daemon API; see
+   *  `@/lib/composites`). Absent on desktop. */
+  component_of?: string[];
+  /** For a composite: its stacks, in display order. Absent on desktop. */
+  components?: ImageComponentRef[];
 }
 
 export interface CreateImageInput {

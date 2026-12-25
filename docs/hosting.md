@@ -228,6 +228,35 @@ asks for it on every upload unless `--no-session-log` is given.
 The CLI itself lives in `cli/` (`just cli-install`); see `cli/README.md`
 for selection rules, the local ledger and the `watch` mode.
 
+### Composites and their stacks in lists
+
+Every image the API returns carries two lists: `components` (for a
+composite: `{image_id, channel, source_plane, position}` of each stack, in
+display order) and `component_of` (for a stack: the ids of the composites
+it feeds). Both are empty for an ordinary image.
+
+A stack is *tucked* under its composite, never deleted or hidden:
+
+- **In a collection** (`GET /api/collections/{id}`, and everything a
+  gallery publishes: manifest, signed records, cover, image count) the
+  daemon leaves out the stacks of a composite that is in the same
+  collection and not hidden. A stack whose composite is elsewhere, hidden
+  or deleted shows as any image does.
+- **In the library** (`GET /api/images`) nothing is left out; the web app
+  drops the stacks of a composite that is showing, and its *Show stacks*
+  toggle on the Images page brings them back (`?components=1`).
+- A stack stays reachable by id (`GET /api/images/{id}` and its
+  renditions), which is how the composite's viewer shows them.
+
+So that the composite can stand for its stacks, it carries their total
+exposure (`metadata.total_integration_time`, seconds: frames x
+sub-exposure of each stack, added up) and their plate solution
+(`metadata.plate_solve` and `location`): from a solved stack when the
+composite is made, or from the first of its stacks that is solved later,
+never over a solution the composite already has. (Components share the
+composite's pixel grid, so the solution is the same.) Per-target totals
+in the web app count stacks, not composites.
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

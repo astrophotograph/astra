@@ -36,6 +36,17 @@ fn header_int(metadata: &serde_json::Value, keys: &[&str]) -> Option<i64> {
     })
 }
 
+/// A numeric header (an exposure time, a frame count), from either
+/// stored form.
+pub fn header_number(metadata: &serde_json::Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| match metadata.get(key)? {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => crate::commands::scan::extract_float_value(s)
+            .or_else(|| extract_int_value(s).map(f64::from)),
+        _ => None,
+    })
+}
+
 /// Filename without directory and extension.
 fn stem(filename: &str) -> &str {
     let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
@@ -261,6 +272,19 @@ mod tests {
             target_name("IC 1848-H.fits", &raw(Some("H"), Some("IC 1848"))),
             "IC 1848"
         );
+    }
+
+    #[test]
+    fn numeric_headers_read_both_stored_forms() {
+        let raw = json!({
+            "EXPTIME": "Some(RealFloatingNumber(90.0))",
+            "IMGCOUNT": "Some(IntegerNumber(17))",
+            "exposure": 30.5,
+        });
+        assert_eq!(header_number(&raw, &["EXPTIME"]), Some(90.0));
+        assert_eq!(header_number(&raw, &["NCOMBINE", "IMGCOUNT"]), Some(17.0));
+        assert_eq!(header_number(&raw, &["exposure"]), Some(30.5));
+        assert_eq!(header_number(&raw, &["GAIN"]), None);
     }
 
     #[test]

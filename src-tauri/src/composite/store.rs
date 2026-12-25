@@ -18,6 +18,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use diesel::prelude::*;
+use diesel::sqlite::SqliteConnection;
 use hoardfs_core::Quality;
 use processinator::{Recipe, StepOp, View, RECIPE_VERSION};
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use crate::commands::images::fetch_owned_image;
 use crate::daemon::process::ProcessingPermit;
 use crate::daemon::DaemonState;
 use crate::db::models::{Image, ImageComponent, NewImage, NewImageComponent};
+use crate::db::schema::images;
 use crate::db::{repository, tenancy};
 use crate::processing::{with_temp_fits, Jpeg};
 
@@ -407,6 +409,87 @@ const INHERITED_KEYS: &[&str] = &[
     "SITELONG",
 ];
 
+/// Key of a composite's total exposure in its metadata, in seconds: what
+/// the web app reads first when it adds up a session's integration time.
+const INTEGRATION_KEY: &str = "total_integration_time";
+
+/// Seconds of exposure behind a composite: frames x sub-exposure of each
+/// component, added up. `None` when no component says.
+fn integration_seconds(sources: &[Source]) -> Option<f64> {
+    let total: f64 = sources
+        .iter()
+        .filter_map(|source| {
+            let metadata = metadata_of(&source.image);
+            let exposure =
+                grouping::header_number(&metadata, &["EXPTIME", "EXPOSURE", "exposure"])?;
+            let frames = grouping::header_number(
+                &metadata,
+                &["NCOMBINE", "STACKCNT", "IMGCOUNT", "stacked_frames"],
+            )
+            .unwrap_or(1.0);
+            (exposure > 0.0 && frames > 0.0).then_some(exposure * frames)
+        })
+        .sum();
+    (total > 0.0).then_some(total)
+}
+
+/// Key of a plate solution in image metadata (written by the solve route).
+const PLATE_SOLVE_KEY: &str = "plate_solve";
+
+/// The plate solution a composite can take over from its components: the
+/// reference component's, else the first there is. With identity
+/// transforms a composite has the pixel grid of its components, so their
+/// solution is its own; without one the sky map would lose a target the
+/// moment its stacks are tucked under the composite.
+fn plate_solve_of(sources: &[Source]) -> Option<(serde_json::Value, Option<String>)> {
+    let from = reference(sources);
+    std::iter::once(from)
+        .chain(sources.iter())
+        .find_map(|source| {
+            let solve = metadata_of(&source.image).get(PLATE_SOLVE_KEY)?.clone();
+            (!solve.is_null()).then(|| (solve, source.image.location.clone()))
+        })
+}
+
+/// A component was plate solved: give the solution to the composites it
+/// feeds that have none. Returns how many took it.
+pub fn share_plate_solve(conn: &mut SqliteConnection, component: &Image) -> QueryResult<usize> {
+    let Some(solve) = metadata_of(component)
+        .get(PLATE_SOLVE_KEY)
+        .filter(|v| !v.is_null())
+        .cloned()
+    else {
+        return Ok(0);
+    };
+    let mut shared = 0;
+    for composite_id in repository::composites_of(conn, &component.id)? {
+        let Some(composite) = images::table
+            .find(&composite_id)
+            .first::<Image>(conn)
+            .optional()?
+        else {
+            continue;
+        };
+        let mut metadata = metadata_of(&composite);
+        let Some(obj) = metadata.as_object_mut() else {
+            continue;
+        };
+        if obj.get(PLATE_SOLVE_KEY).is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        obj.insert(PLATE_SOLVE_KEY.to_string(), solve.clone());
+        diesel::update(images::table.find(&composite_id))
+            .set((
+                images::metadata.eq(Some(metadata.to_string())),
+                images::location.eq(component.location.clone()),
+                images::updated_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(conn)?;
+        shared += 1;
+    }
+    Ok(shared)
+}
+
 fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
     Manifest::new(
         composite_id,
@@ -559,6 +642,13 @@ pub fn create(
         "hoardfs".to_string(),
         serde_json::json!({ "hfs_path": hfs_path }),
     );
+    if let Some(seconds) = integration_seconds(&sources) {
+        metadata.insert(INTEGRATION_KEY.to_string(), serde_json::json!(seconds));
+    }
+    let solved = plate_solve_of(&sources);
+    if let Some((solve, _)) = &solved {
+        metadata.insert(PLATE_SOLVE_KEY.to_string(), solve.clone());
+    }
     let settings = Settings {
         palette: Some(palette),
         view,
@@ -589,7 +679,9 @@ pub fn create(
         favorite: false,
         tags: from.image.tags.clone(),
         visibility: Some("private".to_string()),
-        location: from.image.location.clone(),
+        location: solved
+            .and_then(|(_, location)| location)
+            .or_else(|| from.image.location.clone()),
         annotations: None,
         metadata: Some(serde_json::Value::Object(metadata).to_string()),
         thumbnail: None,
@@ -804,6 +896,10 @@ pub fn set_components(
             SETTINGS_KEY.to_string(),
             serde_json::to_value(&settings).map_err(internal)?,
         );
+        match integration_seconds(&sources) {
+            Some(seconds) => obj.insert(INTEGRATION_KEY.to_string(), serde_json::json!(seconds)),
+            None => obj.remove(INTEGRATION_KEY),
+        };
     }
     let links = links_for(composite_id, &sources);
 

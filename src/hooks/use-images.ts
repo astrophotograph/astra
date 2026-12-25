@@ -9,12 +9,20 @@ import {
   type CreateImageInput,
   type UpdateImageInput,
 } from "@/lib/tauri/commands";
+import { withoutTucked } from "@/lib/composites";
 
 /** Library visibility: hidden images stay out of every browsing surface
  *  (collections, slideshows, sky map) except the Images screen's explicit
  *  "Show hidden" toggle. */
 export function isVisibleImage(image: Image): boolean {
   return !image.hidden;
+}
+
+/** What a browsing surface over the whole library shows: not the hidden
+ *  images, and not the stacks tucked under a composite that is showing.
+ *  (A collection's images arrive from the daemon already without them.) */
+export function libraryImages(images: Image[]): Image[] {
+  return withoutTucked(images.filter(isVisibleImage));
 }
 
 const selectVisible = (images: Image[]) => images.filter(isVisibleImage);

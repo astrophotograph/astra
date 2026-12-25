@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use super::api::{image_out, internal, not_found};
+use super::api::{internal, not_found};
 use super::auth::AuthedUser;
 use super::process::{processable, source_unavailable, PipelineError};
 use super::DaemonState;
@@ -392,12 +392,23 @@ pub async fn plate_solve_image(
     let existing_metadata = image.metadata.clone();
     let solve_for_row = solve.clone();
     let updated = tokio::task::spawn_blocking(move || {
-        persist_solve_outcome(
+        let image = persist_solve_outcome(
             &db,
             &record_id,
             existing_metadata.as_deref(),
             &solve_for_row,
-        )
+        )?;
+        // A composite has the pixel grid of its components: one that has
+        // no solution of its own takes this one. Best effort.
+        match db.get() {
+            Ok(mut conn) => {
+                if let Err(e) = crate::composite::store::share_plate_solve(&mut conn, &image) {
+                    log::warn!("plate solve {record_id}: not shared with composites: {e}");
+                }
+            }
+            Err(e) => log::warn!("plate solve {record_id}: not shared with composites: {e}"),
+        }
+        Ok(image)
     })
     .await;
     let image = match updated {
@@ -423,7 +434,7 @@ pub async fn plate_solve_image(
     // client-side on the web — always empty here.
     let mut out = serde_json::to_value(&solve).unwrap_or_else(|_| serde_json::json!({}));
     out["objects"] = serde_json::json!([]);
-    out["image"] = serde_json::to_value(image_out(image, solver_available_for(&state)))
+    out["image"] = serde_json::to_value(super::api::image_out_linked(&state, image).await)
         .unwrap_or_else(|_| serde_json::json!({}));
     Json(out).into_response()
 }

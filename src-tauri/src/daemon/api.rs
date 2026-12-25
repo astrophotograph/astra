@@ -12,6 +12,7 @@
 //! Every handler takes [`AuthedUser`] and passes `user_id` to the command
 //! cores, which enforce the tenancy boundary (not-owned reads as 404/empty).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
@@ -92,6 +93,100 @@ pub(crate) fn strip_thumbnail(mut image: Image) -> Image {
     image
 }
 
+/// One component of a composite image, as the API lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ComponentOut {
+    image_id: String,
+    /// Channel it feeds: H, O, S, R, …
+    channel: String,
+    source_plane: String,
+    position: i32,
+}
+
+/// The composite links of a set of images (see [`crate::composite`]):
+/// loaded once per request, then attached to each image going out.
+#[derive(Debug, Default)]
+pub(crate) struct ComponentLinks {
+    /// composite id → its components, in display order.
+    of_composite: HashMap<String, Vec<ComponentOut>>,
+    /// component id → the composites it feeds.
+    of_component: HashMap<String, Vec<String>>,
+}
+
+impl ComponentLinks {
+    fn from_rows(rows: Vec<crate::db::models::ImageComponent>) -> Self {
+        let mut links = Self::default();
+        for row in rows {
+            let feeds = links.of_component.entry(row.component_id.clone()).or_default();
+            if !feeds.contains(&row.composite_id) {
+                feeds.push(row.composite_id.clone());
+            }
+            links
+                .of_composite
+                .entry(row.composite_id)
+                .or_default()
+                .push(ComponentOut {
+                    image_id: row.component_id,
+                    channel: row.channel,
+                    source_plane: row.source_plane,
+                    position: row.position,
+                });
+        }
+        for components in links.of_composite.values_mut() {
+            components.sort_by_key(|c| c.position);
+        }
+        links
+    }
+
+    /// Every link among one user's images: for a list.
+    pub(crate) fn for_user(
+        conn: &mut diesel::sqlite::SqliteConnection,
+        user_id: &str,
+    ) -> diesel::QueryResult<Self> {
+        crate::db::repository::image_components_for_user(conn, user_id).map(Self::from_rows)
+    }
+
+    /// The links that touch one image, as composite or as component.
+    pub(crate) fn for_image(
+        conn: &mut diesel::sqlite::SqliteConnection,
+        image_id: &str,
+    ) -> diesel::QueryResult<Self> {
+        crate::db::repository::image_components_touching(conn, image_id).map(Self::from_rows)
+    }
+}
+
+/// Which links a response needs.
+pub(crate) enum LinkScope {
+    User(String),
+    Image(String),
+}
+
+/// Load composite links off the async thread. A failure is logged and
+/// reads as "no links": the images still go out.
+pub(crate) async fn load_links(state: &Arc<DaemonState>, scope: LinkScope) -> ComponentLinks {
+    let db = state.db.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get().map_err(|e| e.to_string())?;
+        match scope {
+            LinkScope::User(user_id) => ComponentLinks::for_user(&mut conn, &user_id),
+            LinkScope::Image(image_id) => ComponentLinks::for_image(&mut conn, &image_id),
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await;
+    match loaded {
+        Ok(Ok(links)) => links,
+        Ok(Err(e)) => {
+            log::warn!("composite links: {e}");
+            ComponentLinks::default()
+        }
+        Err(e) => {
+            log::warn!("composite links task: {e}");
+            ComponentLinks::default()
+        }
+    }
+}
+
 /// Image row plus server-truth flags the browser can't derive itself.
 #[derive(Debug, Serialize)]
 pub(crate) struct ImageOut {
@@ -103,18 +198,65 @@ pub(crate) struct ImageOut {
     /// Whether `/api/images/{id}/plate-solve` can run: processable AND this
     /// server has a tetra3 database. Gates the web Plate Solve action.
     solvable: bool,
+    /// Composites this image is a component of. Not empty means "tucked":
+    /// the library shows the composite in its place.
+    component_of: Vec<String>,
+    /// For a composite: what it is made of, in display order.
+    components: Vec<ComponentOut>,
+}
+
+impl ImageOut {
+    /// Attach the image's composite links.
+    pub(crate) fn linked(mut self, links: &ComponentLinks) -> Self {
+        self.component_of = links
+            .of_component
+            .get(&self.image.id)
+            .cloned()
+            .unwrap_or_default();
+        self.components = links
+            .of_composite
+            .get(&self.image.id)
+            .cloned()
+            .unwrap_or_default();
+        self
+    }
 }
 
 /// API output shape for an image row: legacy thumbnail stripped, server
 /// flags attached. `solver_available` is the per-request answer to "does
 /// this server have a tetra3 database" (compute once, not per row).
+///
+/// Composite links are left empty: use [`ImageOut::linked`] with links
+/// loaded for the request, or [`image_out_linked`] for one image.
 pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
     let processable = super::process::processable(&image);
     ImageOut {
         solvable: solver_available && processable,
         image: strip_thumbnail(image),
         processable,
+        component_of: Vec::new(),
+        components: Vec::new(),
     }
+}
+
+/// [`image_out`] for one image, with its composite links looked up.
+pub(crate) async fn image_out_linked(state: &Arc<DaemonState>, image: Image) -> ImageOut {
+    let links = load_links(state, LinkScope::Image(image.id.clone())).await;
+    image_out(image, super::solve::solver_available_for(state)).linked(&links)
+}
+
+/// [`image_out`] for a user's images, with composite links loaded once.
+pub(crate) async fn images_out_linked(
+    state: &Arc<DaemonState>,
+    user_id: &str,
+    images: impl IntoIterator<Item = Image>,
+) -> Vec<ImageOut> {
+    let links = load_links(state, LinkScope::User(user_id.to_string())).await;
+    let solver = super::solve::solver_available_for(state);
+    images
+        .into_iter()
+        .map(|image| image_out(image, solver).linked(&links))
+        .collect()
 }
 
 pub async fn list_images(
@@ -133,13 +275,12 @@ pub async fn list_images(
     let limit = page.limit.unwrap_or(DEFAULT_PAGE_LIMIT).min(MAX_PAGE_LIMIT);
     let offset = page.offset.unwrap_or(0);
     let total = all.len();
-    let solver = super::solve::solver_available_for(&state);
-    let items: Vec<ImageOut> = all
-        .into_iter()
-        .skip(offset)
-        .take(limit)
-        .map(|image| image_out(image, solver))
-        .collect();
+    let items: Vec<ImageOut> = images_out_linked(
+        &state,
+        &user.user_id,
+        all.into_iter().skip(offset).take(limit),
+    )
+    .await;
 
     Json(PageOut {
         items,
@@ -157,9 +298,8 @@ pub async fn get_image(
 ) -> Response {
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    let solver = super::solve::solver_available_for(&state);
     match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &id)).await {
-        Ok(Ok(Some(image))) => Json(image_out(image, solver)).into_response(),
+        Ok(Ok(Some(image))) => Json(image_out_linked(&state, image).await).into_response(),
         Ok(Ok(None)) => not_found(),
         Ok(Err(e)) => internal("get_image", e),
         Err(e) => internal("get_image task", e.to_string()),
@@ -229,11 +369,10 @@ pub async fn get_collection(
     })
     .await;
 
-    let solver = super::solve::solver_available_for(&state);
     match result {
         Ok(Ok(Some((collection, images)))) => Json(CollectionDetail {
             collection,
-            images: images.into_iter().map(|i| image_out(i, solver)).collect(),
+            images: images_out_linked(&state, &user.user_id, images).await,
         })
         .into_response(),
         Ok(Ok(None)) => not_found(),
@@ -348,15 +487,10 @@ pub async fn target_search(
     let result =
         tokio::task::spawn_blocking(move || search_images_by_target_core(&db, &user_id, &params.q))
             .await;
-    let solver = super::solve::solver_available_for(&state);
     match result {
-        Ok(Ok(images)) => Json(
-            images
-                .into_iter()
-                .map(|i| image_out(i, solver))
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+        Ok(Ok(images)) => {
+            Json(images_out_linked(&state, &user.user_id, images).await).into_response()
+        }
         Ok(Err(e)) => internal("target_search", e),
         Err(e) => internal("target_search task", e.to_string()),
     }
@@ -372,15 +506,10 @@ pub async fn target_images(
     let result =
         tokio::task::spawn_blocking(move || get_images_by_target_core(&db, &user_id, &params.name))
             .await;
-    let solver = super::solve::solver_available_for(&state);
     match result {
-        Ok(Ok(images)) => Json(
-            images
-                .into_iter()
-                .map(|i| image_out(i, solver))
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
+        Ok(Ok(images)) => {
+            Json(images_out_linked(&state, &user.user_id, images).await).into_response()
+        }
         Ok(Err(e)) => internal("target_images", e),
         Err(e) => internal("target_images task", e.to_string()),
     }

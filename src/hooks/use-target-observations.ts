@@ -6,6 +6,7 @@
 import { useMemo } from "react";
 import { useImages } from "./use-images";
 import type { Image, CatalogObject } from "@/lib/tauri/commands";
+import { isComposite } from "@/lib/composites";
 
 export interface ObservationGroup {
   camera: string;
@@ -119,7 +120,11 @@ export function useTargetObservations(targetName: string | null): TargetObservat
     if (!targetName) return null;
 
     // Find all images that match this target
-    const matchingImages = images.filter(img => imageMatchesTarget(img, targetName));
+    // Observations are counted in stacks: a composite is a picture made
+    // of stacks that are already counted here.
+    const matchingImages = images.filter(
+      img => !isComposite(img) && imageMatchesTarget(img, targetName)
+    );
 
     if (matchingImages.length === 0) {
       return { totalImages: 0, totalExposureSeconds: 0, groups: [] };

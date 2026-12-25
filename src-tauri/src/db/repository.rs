@@ -316,6 +316,47 @@ pub fn image_components_for_user(
         .load(conn)
 }
 
+/// Every composite link that touches one image: its components when it is
+/// a composite, and the composites it feeds when it is a component.
+pub fn image_components_touching(
+    conn: &mut SqliteConnection,
+    image_id: &str,
+) -> QueryResult<Vec<ImageComponent>> {
+    image_components::table
+        .filter(
+            image_components::composite_id
+                .eq(image_id)
+                .or(image_components::component_id.eq(image_id)),
+        )
+        .order((
+            image_components::position.asc(),
+            image_components::created_at.asc(),
+        ))
+        .load(conn)
+}
+
+/// Images of a collection that are tucked under a composite: components
+/// of a visible composite that is in the same collection. The collection
+/// shows the composite in their place. A component whose composite is not
+/// in this collection is not tucked here.
+pub fn tucked_image_ids(conn: &mut SqliteConnection, collection_id: &str) -> QueryResult<Vec<String>> {
+    let composites: Vec<String> = collection_images::table
+        .inner_join(images::table)
+        .filter(collection_images::collection_id.eq(collection_id))
+        .filter(images::hidden.eq(false))
+        .filter(images::content_type.eq(crate::composite::CONTENT_TYPE))
+        .select(images::id)
+        .load(conn)?;
+    if composites.is_empty() {
+        return Ok(Vec::new());
+    }
+    image_components::table
+        .filter(image_components::composite_id.eq_any(&composites))
+        .select(image_components::component_id)
+        .distinct()
+        .load(conn)
+}
+
 /// Remove every component link of a composite (before rebuilding them).
 pub fn clear_image_components(conn: &mut SqliteConnection, composite_id: &str) -> QueryResult<usize> {
     diesel::delete(image_components::table.filter(image_components::composite_id.eq(composite_id)))
@@ -386,9 +427,11 @@ pub fn get_image_collection_ids(
 }
 
 /// Get images for a collection with full image data
-/// The images a collection publishes: members of the collection that are
-/// not hidden. Hidden images stay in the collection (and in the owner's
-/// library) but never reach a gallery manifest or signed record.
+/// The images a collection shows and publishes: members of the collection
+/// that are not hidden and not tucked under a composite that is itself in
+/// the collection ([`tucked_image_ids`]). Hidden and tucked images stay in
+/// the collection (and in the owner's library) but never reach a gallery
+/// manifest or signed record.
 pub fn get_images_in_collection(
     conn: &mut SqliteConnection,
     collection_id: &str,
@@ -409,9 +452,11 @@ pub fn get_images_in_collection(
         return Ok(vec![]);
     }
 
+    let tucked = tucked_image_ids(conn, collection_id)?;
     let result = images::table
         .filter(images::id.eq_any(image_ids))
         .filter(images::hidden.eq(false))
+        .filter(images::id.ne_all(tucked))
         .order(images::created_at.desc())
         .load(conn);
 
@@ -433,25 +478,30 @@ pub fn get_collection_cover_image_id(
     conn: &mut SqliteConnection,
     collection_id: &str,
 ) -> QueryResult<Option<String>> {
+    let tucked = tucked_image_ids(conn, collection_id)?;
     collection_images::table
         .inner_join(images::table)
         .filter(collection_images::collection_id.eq(collection_id))
         .filter(images::hidden.eq(false))
+        .filter(images::id.ne_all(tucked))
         .order(images::created_at.desc())
         .select(images::id)
         .first::<String>(conn)
         .optional()
 }
 
-/// How many of a collection's images a gallery shows (hidden ones excluded).
+/// How many of a collection's images a gallery shows (hidden and tucked
+/// ones excluded).
 pub fn count_visible_images_in_collection(
     conn: &mut SqliteConnection,
     collection_id: &str,
 ) -> QueryResult<i64> {
+    let tucked = tucked_image_ids(conn, collection_id)?;
     collection_images::table
         .inner_join(images::table)
         .filter(collection_images::collection_id.eq(collection_id))
         .filter(images::hidden.eq(false))
+        .filter(images::id.ne_all(tucked))
         .count()
         .get_result(conn)
 }
@@ -1484,6 +1534,97 @@ mod tests {
 
         let images = get_images_in_collection(&mut conn, "coll-1").unwrap();
         assert_eq!(images.len(), 3);
+    }
+
+    #[test]
+    fn components_are_tucked_under_a_composite_in_the_same_collection() {
+        let pool = setup_test_db();
+        let mut conn = pool.get().unwrap();
+        insert_test_user(&mut conn, "user-1");
+        let collection = |id: &str| NewCollection {
+            id: id.to_string(),
+            user_id: "user-1".to_string(),
+            name: id.to_string(),
+            description: None,
+            visibility: "private".to_string(),
+            template: None,
+            favorite: false,
+            tags: None,
+            metadata: None,
+            archived: false,
+        };
+        create_collection(&mut conn, &collection("session")).unwrap();
+        create_collection(&mut conn, &collection("favourites")).unwrap();
+        for id in ["h", "o", "other"] {
+            create_image(&mut conn, &make_new_image(id, "user-1")).unwrap();
+        }
+        let mut composite = make_new_image("comp", "user-1");
+        composite.content_type = Some(crate::composite::CONTENT_TYPE.to_string());
+        create_image(&mut conn, &composite).unwrap();
+        add_image_component(&mut conn, &link("comp", "h", "H", 0)).unwrap();
+        add_image_component(&mut conn, &link("comp", "o", "O", 1)).unwrap();
+        let mut put = |collection: &str, image: &str| {
+            add_image_to_collection(
+                &mut conn,
+                &NewCollectionImage {
+                    id: format!("{collection}-{image}"),
+                    collection_id: collection.to_string(),
+                    image_id: image.to_string(),
+                },
+            )
+            .unwrap();
+        };
+        // The session holds the stacks, the composite and an unrelated
+        // image; "favourites" holds one stack without its composite.
+        for image in ["h", "o", "comp", "other"] {
+            put("session", image);
+        }
+        put("favourites", "h");
+        let shown = |conn: &mut SqliteConnection, collection: &str| {
+            let mut ids: Vec<String> = get_images_in_collection(conn, collection)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(shown(&mut conn, "session"), ["comp", "other"]);
+        assert_eq!(
+            count_visible_images_in_collection(&mut conn, "session").unwrap(),
+            2
+        );
+        let mut tucked = tucked_image_ids(&mut conn, "session").unwrap();
+        tucked.sort();
+        assert_eq!(tucked, ["h", "o"]);
+        let cover = get_collection_cover_image_id(&mut conn, "session")
+            .unwrap()
+            .unwrap();
+        assert!(cover == "comp" || cover == "other", "{cover}");
+
+        // Where its composite is not, a component is an image like any.
+        assert_eq!(shown(&mut conn, "favourites"), ["h"]);
+        assert!(tucked_image_ids(&mut conn, "favourites").unwrap().is_empty());
+
+        // A hidden composite tucks nothing: its stacks show again.
+        diesel::update(images::table.find("comp"))
+            .set(images::hidden.eq(true))
+            .execute(&mut conn)
+            .unwrap();
+        assert_eq!(shown(&mut conn, "session"), ["h", "o", "other"]);
+        diesel::update(images::table.find("comp"))
+            .set(images::hidden.eq(false))
+            .execute(&mut conn)
+            .unwrap();
+
+        // Deleting the composite releases them too.
+        delete_image(&mut conn, "comp").unwrap();
+        assert_eq!(shown(&mut conn, "session"), ["h", "o", "other"]);
+        assert_eq!(
+            count_visible_images_in_collection(&mut conn, "session").unwrap(),
+            3
+        );
     }
 
     #[test]

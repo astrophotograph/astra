@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use super::api::{image_out, internal, not_found};
+use super::api::{image_out_linked, internal, not_found};
 use super::auth::AuthedUser;
 use super::DaemonState;
 use crate::composite::store::{self, ComponentSpec, CompositeError, CreateOpts, Look};
@@ -90,7 +90,7 @@ pub async fn create_composite(
             log::info!("composite {} created for {}", image.id, user.user_id);
             (
                 StatusCode::CREATED,
-                Json(image_out(image, super::solve::solver_available_for(&state))),
+                Json(image_out_linked(&state, image).await),
             )
                 .into_response()
         }
@@ -149,9 +149,7 @@ pub async fn render_composite(
     })
     .await;
     match rendered {
-        Ok(Ok(image)) => {
-            Json(image_out(image, super::solve::solver_available_for(&state))).into_response()
-        }
+        Ok(Ok(image)) => Json(image_out_linked(&state, image).await).into_response(),
         Ok(Err(e)) => error_response("render composite", e),
         Err(e) => internal("render composite task", e.to_string()),
     }
@@ -165,7 +163,9 @@ pub(crate) mod tests {
     use crate::daemon::upload::tests::{filter_fits, seeded, send, upload_bytes};
     use crate::db::models::Image;
     use crate::db::repository;
+    use crate::db::schema::images;
     use axum::body::to_bytes;
+    use diesel::prelude::*;
     use tower::ServiceExt;
 
     const NIGHT: &str = "2026-12-18T03:10:00";
@@ -1328,6 +1328,226 @@ pub(crate) mod tests {
         assert_eq!(
             auto_now(&state, "alice", &r).await,
             Outcome::UpToDate(made.id.clone())
+        );
+    }
+
+    // ---- components in lists (api::ComponentLinks) ----
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn image_json_says_what_a_composite_is_made_of_and_what_a_stack_feeds() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let ([h, o, s], made) = sho(&router, &alice).await;
+        let id = made["id"].as_str().unwrap().to_string();
+
+        // The create response already carries the components, in order.
+        let listed = |value: &serde_json::Value| -> Vec<(String, String)> {
+            value["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| {
+                    (
+                        c["channel"].as_str().unwrap().to_string(),
+                        c["image_id"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let expected = vec![
+            ("S".to_string(), s.clone()),
+            ("H".to_string(), h.clone()),
+            ("O".to_string(), o.clone()),
+        ];
+        assert_eq!(listed(&made), expected);
+        assert_eq!(made["components"][0]["source_plane"], "L");
+        assert_eq!(made["components"][2]["position"], 2);
+        assert_eq!(made["component_of"], serde_json::json!([]));
+
+        let (status, list) =
+            send(&router, "GET", "/api/images?limit=50", &alice, vec![], &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        for item in items {
+            let item_id = item["id"].as_str().unwrap();
+            if item_id == id {
+                assert_eq!(listed(item), expected);
+                assert_eq!(item["component_of"], serde_json::json!([]));
+            } else {
+                assert_eq!(item["component_of"], serde_json::json!([id]), "{item_id}");
+                assert_eq!(item["components"], serde_json::json!([]));
+            }
+        }
+
+        // One image, by id.
+        let (_, one) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{h}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(one["component_of"], serde_json::json!([id]));
+        let (_, one) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(listed(&one), expected);
+
+        // A composite carries the exposure behind it: 3 stacks of 17 x 90 s.
+        let row = image_row(&state, &id).unwrap();
+        let metadata: serde_json::Value =
+            serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+        assert_eq!(metadata["total_integration_time"], 3.0 * 17.0 * 90.0);
+
+        // Deleted: its stacks are plain images again.
+        send(
+            &router,
+            "DELETE",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        let (_, list) = send(&router, "GET", "/api/images?limit=50", &alice, vec![], &[]).await;
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items
+            .iter()
+            .all(|i| i["component_of"] == serde_json::json!([])));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_shows_the_composite_in_place_of_its_stacks() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // Uploaded into the observation log: automation composites them
+        // and files the composite beside them.
+        upload_stack(
+            &router,
+            &alice,
+            "W-H.fits",
+            "W",
+            Some("H"),
+            NIGHT,
+            32,
+            1,
+            true,
+        )
+        .await;
+        let o = upload_stack(
+            &router,
+            &alice,
+            "W-O.fits",
+            "W",
+            Some("O"),
+            NIGHT,
+            32,
+            2,
+            true,
+        )
+        .await;
+        eventually("the composite", || composites(&state, "alice").len() == 1).await;
+        let id = composites(&state, "alice").remove(0).id;
+        let session = repository::get_image_collection_ids(&mut state.db.get().unwrap(), &o)
+            .unwrap()
+            .remove(0);
+        eventually("the composite is filed", || {
+            repository::is_image_in_collection(&mut state.db.get().unwrap(), &session, &id).unwrap()
+        })
+        .await;
+
+        let (status, detail) = send(
+            &router,
+            "GET",
+            &format!("/api/collections/{session}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let images = detail["images"].as_array().unwrap();
+        assert_eq!(images.len(), 1, "{detail}");
+        assert_eq!(images[0]["id"], id.as_str());
+        assert_eq!(images[0]["components"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_composite_takes_the_plate_solution_of_its_components() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let solved = |id: &str| -> Option<serde_json::Value> {
+            let row = image_row(&state, id)?;
+            let metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref()?).ok()?;
+            metadata.get("plate_solve").cloned()
+        };
+        let solve = |id: &str, ra: f64| {
+            let row = image_row(&state, id).unwrap();
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            metadata["plate_solve"] = serde_json::json!({ "center_ra": ra, "center_dec": 60.0 });
+            let mut conn = state.db.get().unwrap();
+            diesel::update(images::table.find(id))
+                .set((
+                    images::metadata.eq(Some(metadata.to_string())),
+                    images::location.eq(Some(format!("RA: {ra}"))),
+                ))
+                .execute(&mut conn)
+                .unwrap();
+            images::table.find(id).first::<Image>(&mut conn).unwrap()
+        };
+
+        // Solved before the composite exists: inherited at creation, from
+        // whichever component has it (here O, not the H reference).
+        let h = upload_filter(&router, &alice, "IC 1848", "H", 32).await;
+        let o = upload_filter(&router, &alice, "IC 1848", "O", 32).await;
+        solve(&o, 43.0);
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let first = made["id"].as_str().unwrap().to_string();
+        assert_eq!(solved(&first).unwrap()["center_ra"], 43.0);
+        assert_eq!(
+            image_row(&state, &first).unwrap().location.as_deref(),
+            Some("RA: 43")
+        );
+
+        // Solved afterwards: shared with the composites that have none,
+        // and never over a solution a composite already has.
+        let s = upload_filter(&router, &alice, "IC 1848", "S", 32).await;
+        let (_, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&s, "S")]) }),
+        )
+        .await;
+        let second = made["id"].as_str().unwrap().to_string();
+        assert!(solved(&second).is_none());
+        let h_row = solve(&h, 44.0);
+        let shared =
+            crate::composite::store::share_plate_solve(&mut state.db.get().unwrap(), &h_row)
+                .unwrap();
+        assert_eq!(shared, 1);
+        assert_eq!(solved(&second).unwrap()["center_ra"], 44.0);
+        assert_eq!(solved(&first).unwrap()["center_ra"], 43.0);
+        assert_eq!(
+            image_row(&state, &second).unwrap().location.as_deref(),
+            Some("RA: 44")
         );
     }
 }

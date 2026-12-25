@@ -438,7 +438,6 @@ pub async fn lookup_by_hash(
     };
     let db = state.db.clone();
     let user_id = user.user_id.clone();
-    let solver = super::solve::solver_available_for(&state);
     let found = tokio::task::spawn_blocking(move || -> Result<Option<Image>, UploadError> {
         let mut conn = db.get().map_err(|e| UploadError::Db(e.to_string()))?;
         Ok(images::table
@@ -450,7 +449,9 @@ pub async fn lookup_by_hash(
     })
     .await;
     match found {
-        Ok(Ok(Some(image))) => Json(super::api::image_out(image, solver)).into_response(),
+        Ok(Ok(Some(image))) => {
+            Json(super::api::image_out_linked(&state, image).await).into_response()
+        }
         Ok(Ok(None)) => super::api::not_found(),
         Ok(Err(e)) => e.into_response(),
         Err(e) => UploadError::Db(format!("lookup task: {e}")).into_response(),

@@ -41,7 +41,7 @@ use hoardfs_core::Quality;
 use hoardfs_variant::{ImageGenerator, VariantGenerator};
 use serde::Deserialize;
 
-use super::api::{image_out, internal, not_found};
+use super::api::{internal, not_found};
 use super::auth::AuthedUser;
 use super::ingest::CONTENT_HASH_HEADER;
 use super::DaemonState;
@@ -341,7 +341,6 @@ pub async fn attach_rendition(
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         return unprocessable("image has no stored original to attach a rendition to");
     };
-    let solver = super::solve::solver_available_for(&state);
 
     // Same bytes as last time, still the served look: nothing to do
     let content_hash = computed.to_string();
@@ -355,7 +354,7 @@ pub async fn attach_rendition(
     if already {
         return Json(serde_json::json!({
             "status": "skipped",
-            "image": image_out(image, solver),
+            "image": super::api::image_out_linked(&state, image).await,
         }))
         .into_response();
     }
@@ -443,7 +442,7 @@ pub async fn attach_rendition(
     Json(serde_json::json!({
         "status": "stored",
         "preview": { "width": preview_dims.0, "height": preview_dims.1 },
-        "image": image_out(image, solver),
+        "image": super::api::image_out_linked(&state, image).await,
     }))
     .into_response()
 }
@@ -467,12 +466,11 @@ pub async fn revert_rendition(
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         return unprocessable("image has no stored original");
     };
-    let solver = super::solve::solver_available_for(&state);
 
     if is_externally_processed(&image) {
         return Json(serde_json::json!({
             "status": "skipped",
-            "image": image_out(image, solver),
+            "image": super::api::image_out_linked(&state, image).await,
         }))
         .into_response();
     }
@@ -554,7 +552,7 @@ pub async fn revert_rendition(
     Json(serde_json::json!({
         "status": "stored",
         "preview": { "width": preview_dims.0, "height": preview_dims.1 },
-        "image": image_out(image, solver),
+        "image": super::api::image_out_linked(&state, image).await,
     }))
     .into_response()
 }

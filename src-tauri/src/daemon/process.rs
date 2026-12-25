@@ -23,7 +23,7 @@ use axum::Json;
 use hoardfs_core::Quality;
 use serde::Deserialize;
 
-use super::api::{if_none_match_hits, image_out, internal, not_found};
+use super::api::{if_none_match_hits, internal, not_found};
 use super::auth::AuthedUser;
 use super::DaemonState;
 use crate::commands::hoardfs::resolve_hfs_path;
@@ -511,7 +511,7 @@ pub async fn process_image(
         "processingTime": started.elapsed().as_secs_f64(),
         "processingParams": applied,
         "recipe": recipe_json,
-        "image": image_out(image, super::solve::solver_available_for(&state)),
+        "image": super::api::image_out_linked(&state, image).await,
     }))
     .into_response()
 }

@@ -24,6 +24,7 @@ import {
   Eye,
   EyeOff,
   ImageIcon,
+  Layers,
   Loader2,
   RefreshCw,
   Search,
@@ -31,6 +32,7 @@ import {
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useImages, imageKeys } from "@/hooks/use-images";
+import { compositeChannels, isComposite, tuckedImageIds } from "@/lib/composites";
 import {
   imageApi,
   isTauri,
@@ -68,8 +70,10 @@ export default function Images() {
   const page = Math.max(0, parseInt(searchParams.get("page") ?? "0", 10) || 0);
   const search = searchParams.get("q") ?? "";
   const showHidden = searchParams.get("hidden") === "1";
+  // Stacks tucked under a composite (H, O and S under their SHO picture).
+  const showComponents = searchParams.get("components") === "1";
   const updateParams = useCallback(
-    (changes: { page?: number; q?: string; hidden?: boolean }) => {
+    (changes: { page?: number; q?: string; hidden?: boolean; components?: boolean }) => {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev);
@@ -78,6 +82,8 @@ export default function Images() {
           if (changes.page !== undefined) set("page", changes.page > 0 ? String(changes.page) : null);
           if (changes.q !== undefined) set("q", changes.q || null);
           if (changes.hidden !== undefined) set("hidden", changes.hidden ? "1" : null);
+          if (changes.components !== undefined)
+            set("components", changes.components ? "1" : null);
           return next;
         },
         { replace: true }
@@ -120,14 +126,21 @@ export default function Images() {
   }, [queryClient]);
 
   const hiddenCount = useMemo(() => allImages.filter((img) => img.hidden).length, [allImages]);
+  // Stacks standing behind a composite that is showing.
+  const tuckedIds = useMemo(() => tuckedImageIds(allImages), [allImages]);
+  const tuckedCount = tuckedIds.size;
 
-  // Sort by created_at descending, drop hidden unless shown, filter by search
+  // Sort by created_at descending, drop hidden and tucked unless shown,
+  // filter by search
   const filtered = useMemo(() => {
     let images = [...allImages].sort(
       (a, b) => b.created_at.localeCompare(a.created_at)
     );
     if (!showHidden) {
       images = images.filter((img) => !img.hidden);
+    }
+    if (!showComponents) {
+      images = images.filter((img) => !tuckedIds.has(img.id));
     }
 
     if (search) {
@@ -141,7 +154,7 @@ export default function Images() {
     }
 
     return images;
-  }, [allImages, search, showHidden]);
+  }, [allImages, search, showHidden, showComponents, tuckedIds]);
 
   const totalPages = Math.ceil(filtered.length / PAGE_SIZE);
   const pageImages = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
@@ -339,6 +352,7 @@ export default function Images() {
           <p className="text-sm text-muted-foreground mt-1">
             {allImages.length} total image{allImages.length !== 1 ? "s" : ""}
             {hiddenCount > 0 && !showHidden && ` — ${hiddenCount} hidden`}
+            {tuckedCount > 0 && !showComponents && ` — ${tuckedCount} in composites`}
             {search && ` — ${filtered.length} matching`}
           </p>
         </div>
@@ -352,6 +366,21 @@ export default function Images() {
             >
               {showHidden ? <Eye className="w-4 h-4 mr-2" /> : <EyeOff className="w-4 h-4 mr-2" />}
               {showHidden ? "Showing hidden" : `Show hidden (${hiddenCount})`}
+            </Button>
+          )}
+          {(tuckedCount > 0 || showComponents) && (
+            <Button
+              variant={showComponents ? "default" : "outline"}
+              size="sm"
+              onClick={() => updateParams({ components: !showComponents, page: 0 })}
+              title={
+                showComponents
+                  ? "Show each composite in place of its stacks again"
+                  : "Show the stacks that composites are made of"
+              }
+            >
+              <Layers className="w-4 h-4 mr-2" />
+              {showComponents ? "Showing stacks" : `Show stacks (${tuckedCount})`}
             </Button>
           )}
           <Button
@@ -491,6 +520,7 @@ export default function Images() {
             <ImageCard
               key={image.id}
               image={image}
+              tucked={tuckedIds.has(image.id)}
               selectMode={selectMode}
               selected={selectedIds.has(image.id)}
               processing={processingIds.has(image.id)}
@@ -534,12 +564,15 @@ export default function Images() {
 
 function ImageCard({
   image,
+  tucked,
   selectMode,
   selected,
   processing,
   onToggleSelect,
 }: {
   image: Image;
+  /** A stack of a composite that is showing (only seen with "Show stacks"). */
+  tucked: boolean;
   selectMode: boolean;
   selected: boolean;
   processing: boolean;
@@ -547,6 +580,7 @@ function ImageCard({
 }) {
   const thumbnailSrc = image.thumbnail || undefined;
   const title = image.summary || image.filename;
+  const channels = isComposite(image) ? compositeChannels(image) : [];
 
   // Count catalog objects from annotations
   const objectCount = useMemo(() => {
@@ -622,6 +656,27 @@ function ImageCard({
           title="Hidden from the library"
         >
           <EyeOff className="w-3 h-3" />
+        </div>
+      )}
+
+      {/* Composite marker: its channels, in display order */}
+      {channels.length > 0 && (
+        <div
+          className="absolute bottom-1.5 left-1.5 z-10 flex items-center gap-1 bg-slate-900/80 text-slate-200 text-[10px] font-medium px-1.5 py-0.5 rounded-full leading-none"
+          title={`Composite of ${channels.join(", ")}`}
+        >
+          <Layers className="w-3 h-3" />
+          {channels.join("")}
+        </div>
+      )}
+
+      {/* Stack of a composite (only visible when stacks are shown) */}
+      {tucked && (
+        <div
+          className="absolute bottom-1.5 left-1.5 z-10 bg-slate-900/80 text-slate-400 rounded-full p-1"
+          title="A stack of a composite"
+        >
+          <Layers className="w-3 h-3" />
         </div>
       )}
 
