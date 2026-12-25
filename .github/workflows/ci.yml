@@ -50,6 +50,17 @@ jobs:
     # all four are readable anonymously and are fetched below.
     if: ${{ github.event.act }}
     runs-on: ubuntu-latest
+    # No debug info and no incremental state: neither is used here, and with
+    # them the target directory of `cargo check` + `cargo test` passed 20 GB,
+    # which is all the ci-runner VM had free (60 GiB root shared with the
+    # code-public runner's cache). 2026-12-25: three runs in a row died in the
+    # linker ("ld terminated with signal 7 [Bus error]", then docker's "no
+    # space left on device") with the disk at 0 bytes free. A panic's
+    # backtrace in CI loses its line numbers; the test name and message stay.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
