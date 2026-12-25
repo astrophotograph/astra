@@ -1130,3 +1130,35 @@ pub fn set_components(
     after_write(state, composite_id, &blob_id);
     Ok(updated)
 }
+
+/// Measure how a composite's channels sit against each other again, and
+/// render it: for a composite whose stacks were measured by an earlier,
+/// shorter-sighted version of [`align`], or one whose owner sees fringes.
+/// Its components, look and preparation are what they were (see
+/// [`set_components`], which this is with the components unchanged). The
+/// caller holds the user's processing slot.
+pub fn realign(
+    state: &DaemonState,
+    rt: &Handle,
+    permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+) -> Result<Image, CompositeError> {
+    let specs: Vec<ComponentSpec> = {
+        let mut conn = state.db.get().map_err(internal)?;
+        fetch_owned_image(&mut conn, user_id, composite_id)
+            .map_err(internal)?
+            .filter(is_composite)
+            .ok_or(CompositeError::NotFound)?;
+        repository::components_of(&mut conn, composite_id)
+            .map_err(internal)?
+            .into_iter()
+            .map(|link| ComponentSpec {
+                image_id: link.component_id,
+                channel: link.channel,
+                source_plane: link.source_plane,
+            })
+            .collect()
+    };
+    set_components(state, rt, permit, user_id, composite_id, &specs)
+}

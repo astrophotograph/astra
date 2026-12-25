@@ -286,6 +286,10 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             "/composites/{id}/render",
             axum::routing::post(composite::render_composite),
         )
+        .route(
+            "/composites/{id}/align",
+            axum::routing::post(composite::align_composite),
+        )
         .route("/library/tags", get(api::library_tags))
         .route("/library/cameras", get(api::library_cameras))
         .route("/library/stats", get(api::library_stats))

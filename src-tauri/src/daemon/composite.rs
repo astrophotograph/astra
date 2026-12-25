@@ -8,6 +8,10 @@
 //!   view wins over a palette name; neither means "as stored"). The
 //!   composite is marked as edited by a person. Answers 200 with the image.
 //!
+//! - `POST /api/composites/{id}/align` measures how its channels sit
+//!   against each other again and renders it; nothing else about it
+//!   changes. Answers 200 with the image.
+//!
 //! `prep` is what each channel is prepared with before the mix, by
 //! channel id (`composite::prep`): `{ "O": [{ "op": "gradient" },
 //! { "op": "denoise" }] }`. Absent, a new composite gets the default and
@@ -187,6 +191,31 @@ pub async fn render_composite(
         Ok(Ok(image)) => Json(image_out_linked(&state, image).await).into_response(),
         Ok(Err(e)) => error_response("render composite", e),
         Err(e) => internal("render composite task", e.to_string()),
+    }
+}
+
+/// `POST /api/composites/{id}/align` — measure the channels against each
+/// other again and render. The composite keeps its components, look and
+/// preparation, and is not marked as edited.
+pub async fn align_composite(
+    State(state): State<Arc<DaemonState>>,
+    user: AuthedUser,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
+        return busy();
+    };
+    let rt = tokio::runtime::Handle::current();
+    let task_state = state.clone();
+    let user_id = user.user_id.clone();
+    let aligned = tokio::task::spawn_blocking(move || {
+        store::realign(&task_state, &rt, &permit, &user_id, &id)
+    })
+    .await;
+    match aligned {
+        Ok(Ok(image)) => Json(image_out_linked(&state, image).await).into_response(),
+        Ok(Err(e)) => error_response("align composite", e),
+        Err(e) => internal("align composite task", e.to_string()),
     }
 }
 
@@ -2194,6 +2223,86 @@ pub(crate) mod tests {
             &star_in_planes(&router, &alice, &id).await,
             "after a render",
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stacks_on_different_frames_are_lined_up_and_can_be_measured_again() {
+        let (state, _tmp, alice, bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // Large enough for the coarse pass; a night each.
+        const WIDE: usize = 720;
+        const TALL: usize = 600;
+        let stack = |filter: &str, night: &str, shift, seed| {
+            let pixels: Vec<f32> = star_field(WIDE, TALL, 7, seed, shift, 300)
+                .into_iter()
+                .map(|v| (v * 20000.0) as f32)
+                .collect();
+            crate::daemon::upload::tests::stack_fits(
+                "NGC 1499",
+                Some(filter),
+                night,
+                WIDE,
+                TALL,
+                &pixels,
+            )
+        };
+        let h = upload_bytes(
+            &router,
+            &alice,
+            "NGC 1499-H.fits",
+            stack("H", NIGHT, (0.0, 0.0), 1),
+            false,
+        )
+        .await
+        .0;
+        let s = upload_bytes(
+            &router,
+            &alice,
+            "NGC 1499-S.fits",
+            stack("S", "2026-12-22T03:10:00", (-58.0, 10.0), 2),
+            false,
+        )
+        .await
+        .0;
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&s, "S")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_string();
+        let manifest = manifest_of(&state, "alice", &id).await;
+        assert_eq!(transform_of(&manifest, &h), Transform::Identity);
+        assert_translate(transform_of(&manifest, &s), (-58.0, 10.0), "S");
+
+        // Measuring again gives the same, and is not an edit.
+        let uri = format!("/api/composites/{id}/align");
+        let before = image_row(&state, &id).unwrap();
+        let (status, aligned) = send(&router, "POST", &uri, &alice, vec![], &[]).await;
+        assert_eq!(status, StatusCode::OK, "{aligned}");
+        assert_eq!(aligned["id"], id.as_str());
+        assert_eq!(manifest_of(&state, "alice", &id).await, manifest);
+        let after = image_row(&state, &id).unwrap();
+        assert_eq!(after.blob_id, before.blob_id, "the same manifest");
+        let (was, is) = (settings_of(&before).unwrap(), settings_of(&after).unwrap());
+        assert!(!is.edited);
+        assert_eq!(
+            (is.palette, &is.view, &is.prep),
+            (was.palette, &was.view, &was.prep)
+        );
+        assert_eq!(channels_of(&state, &id), ["H", "S"]);
+
+        // Only the owner's composites, and only composites.
+        for (uri, token) in [
+            (uri.clone(), &bob),
+            (format!("/api/composites/{h}/align"), &alice),
+            ("/api/composites/nope/align".to_string(), &alice),
+        ] {
+            let (status, _) = send(&router, "POST", &uri, token, vec![], &[]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert!(state.processing.try_acquire("alice").is_some());
     }
 
     #[tokio::test(flavor = "multi_thread")]

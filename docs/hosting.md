@@ -271,14 +271,22 @@ offset is written into the manifest as that source's `transform`:
 `{"kind": "translate", "dx", "dy"}` in pixels (the composite's pixel
 `(x, y)` is the source's `(x + dx, y + dy)`), or `{"kind": "identity"}`.
 Renders and stretch-data read the planes through it, so the editor and
-the picture agree; rendering again measures nothing. It is a refinement
-only: translation, at most 16 pixels, measured from the stars in the
-central 1024 pixels (`composite::align`). A channel with no clear match
-(too few stars, a different field, an offset beyond the limit) is left
-where it is, and the R, G, B planes of one file are never moved. Offsets
-under a quarter of a pixel are not applied; whole-pixel offsets are a
-copy, others interpolate. On the 2026-12-17 IC 1848 stacks S sits
-(-1.46, +0.66) px from H and O (-0.46, +0.90).
+the picture agree; rendering again measures nothing. Translation only,
+at most 144 pixels, measured from the stars in the middle of the frame
+in two passes (`composite::align`): a coarse one on planes reduced four
+times, which reaches 128 pixels, for stacks built on different reference
+frames, then a fine one at full size around its answer. A channel with
+no clear match (too few stars, a different field, an offset beyond the
+limit, a rotation) is left where it is, and the R, G, B planes of one
+file are never moved. Offsets under a quarter of a pixel are not applied;
+whole-pixel offsets are a copy, others interpolate, and what a move
+uncovers along the edges gets the plane's sky level. On the 2026-12-17
+IC 1848 stacks S sits (-1.46, +0.66) px from H and O (-0.46, +0.90); on
+the 2026-12-14 NGC 1499 stacks S sits (-58.08, +9.62) px from H.
+`POST /api/composites/{id}/align` measures an existing composite again
+and renders it: its components, look and preparation stay, and it is not
+marked as edited. Answers 200 with the image, 404 when the id is not the
+caller's composite, 429 when a run is in flight.
 
 **Preparing channels.** Each channel can be given steps of its own before
 the mix, kept under `metadata.composite.prep` by channel id and written

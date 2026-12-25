@@ -2,15 +2,19 @@
 //!
 //! Stacks of one target from one night are registered to a common frame,
 //! but only to within a pixel or two, and two pixels between H and S are
-//! colour fringes on every star. This module measures that residual and
-//! removes it. It is a refinement, not a registration: translation only,
-//! at most [`MAX_SHIFT`] pixels. Anything larger, or a rotation, means the
-//! stacks do not share a frame, and that is a different job.
+//! colour fringes on every star. Now and then two stacks of a night are
+//! built on different reference frames and sit tens of pixels apart
+//! (NGC 1499 of 2026-12-14: H and S 58 pixels apart). This module
+//! measures the offset and removes it. It is not a registration:
+//! translation only, at most [`MAX_SHIFT`] pixels. A rotation, or anything
+//! further, is a different job.
 //!
 //! # How the shift is measured
 //!
-//! By cross-correlation over every whole-pixel shift in range, on the
-//! centre of the frame, of the two planes reduced to their stars (sky
+//! In two passes, coarse on reduced planes and then fine at full size
+//! (see [`measure_shift`]), each by cross-correlation over every
+//! whole-pixel shift in its range, on the centre of the frame, of the two
+//! planes reduced to their stars (sky
 //! subtracted, everything under a few sigma set to zero, the brightest
 //! capped so one star does not decide alone). The peak is then placed
 //! between pixels with a parabola through its neighbours.
@@ -18,7 +22,8 @@
 //! The search range is small and known, so the correlation is summed
 //! directly rather than through a Fourier transform: only the star pixels
 //! of the reference take part, which is a few thousand samples times 33 x
-//! 33 shifts, and it needs no periodic boundary and no extra dependency.
+//! 33 shifts (65 x 65 in the coarse pass), and it needs no periodic
+//! boundary and no extra dependency.
 //!
 //! A peak that does not stand clear of the rest of the surface, or of the
 //! next best match on it, means the planes have no stars in common to go
@@ -33,8 +38,16 @@
 use super::manifest::Transform;
 use super::render::ChannelPlane;
 
-/// The largest shift measured or applied, in pixels, on either axis.
-pub const MAX_SHIFT: i32 = 16;
+/// The largest shift measured or applied, in pixels, on either axis: what
+/// the coarse pass can reach plus what the fine pass adds around it.
+pub const MAX_SHIFT: i32 = (COARSE_RANGE * BIN + FINE_RANGE) as i32;
+
+/// Reach of the fine pass, in pixels either way.
+const FINE_RANGE: usize = 16;
+/// The coarse pass works on the planes reduced by this factor…
+const BIN: usize = 4;
+/// …and reaches this many reduced pixels either way (128 at full size).
+const COARSE_RANGE: usize = 32;
 
 /// Side of the central square the measurement looks at.
 const CROP: usize = 1024;
@@ -112,6 +125,15 @@ fn stars(data: &[f64], width: usize, x0: usize, y0: usize, x1: usize, y1: usize)
 /// plane that is the reference moved 3 right and 2 up gives `(3, -2)`.
 /// [`shift`] with the same numbers lines `other` up.
 ///
+/// Two passes. The coarse one, on both planes reduced [`BIN`] times, says
+/// roughly where the other plane is, up to 128 pixels off: two stacks of
+/// one night are sometimes built on different reference frames (the mount
+/// re-centred in between) and sit tens of pixels apart. The fine one, at
+/// full size, searches [`FINE_RANGE`] pixels around that and places the
+/// answer between pixels. It is the fine pass that is believed: a coarse
+/// answer the fine pass cannot confirm is dropped, and the search then
+/// falls back to the planes being nearly in place.
+///
 /// `None` when there is nothing to go by (too few stars, or no peak that
 /// stands clear of the noise) or the planes are further apart than
 /// [`MAX_SHIFT`]: leave the plane alone.
@@ -121,9 +143,54 @@ pub fn measure_shift(
     width: usize,
     height: usize,
 ) -> Option<(f64, f64)> {
-    let found = correlate(reference, other, width, height)?;
-    log::debug!("composite align: {found:?}");
-    found.accepted().then_some((found.dx, found.dy))
+    if reference.len() != width * height || other.len() != width * height {
+        return None;
+    }
+    let fine = |centre: (i64, i64)| {
+        let found = correlate(reference, other, width, height, centre, FINE_RANGE)?;
+        log::debug!("composite align: around {centre:?}: {found:?}");
+        found.accepted().then_some((found.dx, found.dy))
+    };
+    match coarse(reference, other, width, height) {
+        Some(centre) if centre != (0, 0) => fine(centre).or_else(|| fine((0, 0))),
+        _ => fine((0, 0)),
+    }
+}
+
+/// `data` reduced [`BIN`] times each way (block means), with its size.
+fn reduced(data: &[f64], width: usize, height: usize) -> (Vec<f64>, usize, usize) {
+    let (w, h) = (width / BIN, height / BIN);
+    let mut out = vec![0.0f64; w * h];
+    for y in 0..h {
+        let row = &mut out[y * w..(y + 1) * w];
+        for by in 0..BIN {
+            let from = &data[(y * BIN + by) * width..][..w * BIN];
+            for (cell, block) in row.iter_mut().zip(from.chunks_exact(BIN)) {
+                *cell += block.iter().sum::<f64>();
+            }
+        }
+        for cell in row.iter_mut() {
+            *cell /= (BIN * BIN) as f64;
+        }
+    }
+    (out, w, h)
+}
+
+/// The coarse pass: roughly where `other` sits, in whole pixels of the
+/// full-size planes. `None` when the planes are too small for it or it
+/// finds no clear answer.
+fn coarse(reference: &[f64], other: &[f64], width: usize, height: usize) -> Option<(i64, i64)> {
+    let (small_ref, w, h) = reduced(reference, width, height);
+    if w < 4 * COARSE_RANGE || h < 4 * COARSE_RANGE {
+        return None;
+    }
+    let (small_other, _, _) = reduced(other, width, height);
+    let found = correlate(&small_ref, &small_other, w, h, (0, 0), COARSE_RANGE)?;
+    log::debug!("composite align: coarse: {found:?}");
+    found.accepted().then_some((
+        (found.dx * BIN as f64).round() as i64,
+        (found.dy * BIN as f64).round() as i64,
+    ))
 }
 
 /// What the correlation found, before it is judged.
@@ -152,36 +219,47 @@ impl Correlation {
     }
 }
 
-/// The correlation peak of `other` against `reference`; `None` only when
-/// the planes cannot be compared at all (wrong size, too small, flat).
+/// The correlation peak of `other` against `reference`, looked for within
+/// `range` pixels of `centre`; `None` only when the planes cannot be
+/// compared at all (too small for the search, flat).
 pub(crate) fn correlate(
     reference: &[f64],
     other: &[f64],
     width: usize,
     height: usize,
+    centre: (i64, i64),
+    range: usize,
 ) -> Option<Correlation> {
-    let range = MAX_SHIFT as usize;
     if reference.len() != width * height || other.len() != width * height {
         return None;
     }
-    // The reference is read over a central square; `other` over the same
-    // square grown by the range, so every shift stays inside the plane.
-    if width < 4 * range || height < 4 * range {
+    // The reference is read over a central rectangle; `other` over the
+    // same rectangle moved by `centre` and grown by the range, so every
+    // shift stays inside the plane.
+    let (off_x, off_y) = (
+        centre.0.unsigned_abs() as usize,
+        centre.1.unsigned_abs() as usize,
+    );
+    if width < 4 * range + 2 * off_x || height < 4 * range + 2 * off_y {
         return None;
     }
-    let side_x = CROP.min(width - 2 * range);
-    let side_y = CROP.min(height - 2 * range);
+    let side_x = CROP.min(width - 2 * (range + off_x));
+    let side_y = CROP.min(height - 2 * (range + off_y));
     let (x0, y0) = ((width - side_x) / 2, (height - side_y) / 2);
 
     let reference = stars(reference, width, x0, y0, x0 + side_x, y0 + side_y);
     let grown_w = side_x + 2 * range;
+    let (ox, oy) = (
+        (x0 as i64 + centre.0) as usize - range,
+        (y0 as i64 + centre.1) as usize - range,
+    );
     let other = stars(
         other,
         width,
-        x0 - range,
-        y0 - range,
-        x0 + side_x + range,
-        y0 + side_y + range,
+        ox,
+        oy,
+        ox + side_x + 2 * range,
+        oy + side_y + 2 * range,
     );
 
     // The reference's star samples, brightest first, as (x, y, value)
@@ -285,8 +363,8 @@ pub(crate) fn correlate(
         )
     };
     Some(Correlation {
-        dx: px as f64 - range as f64 + fx,
-        dy: py as f64 - range as f64 + fy,
+        dx: centre.0 as f64 + px as f64 - range as f64 + fx,
+        dy: centre.1 as f64 + py as f64 - range as f64 + fy,
         samples: samples.len(),
         peak_sigma,
         peak_ratio,
@@ -320,7 +398,11 @@ pub fn apply(plane: &mut ChannelPlane, transform: Transform) {
     match transform {
         Transform::Identity => {}
         Transform::Translate { dx, dy } => {
-            plane.data = shift(&plane.data, plane.width, plane.height, dx, dy);
+            // What the move uncovers along two edges gets the plane's sky
+            // level: it has no data there, and should not look like any.
+            let mut sample: Vec<f64> = plane.data.iter().step_by(61).copied().collect();
+            let sky = median(&mut sample);
+            plane.data = shift(&plane.data, plane.width, plane.height, dx, dy, sky);
         }
     }
 }
@@ -332,30 +414,41 @@ pub fn apply(plane: &mut ChannelPlane, transform: Transform) {
 const WHOLE_PIXEL_TOLERANCE: f64 = 0.25;
 
 /// `data` moved so that it lines up with the reference it was measured
-/// against: `out(x, y) = data(x + dx, y + dy)`, with the edge repeated
-/// where that falls outside the plane. Whole-pixel shifts copy; others
-/// interpolate between the four neighbours.
-pub fn shift(data: &[f64], width: usize, height: usize, dx: f64, dy: f64) -> Vec<f64> {
+/// against: `out(x, y) = data(x + dx, y + dy)`, and `fill` where that
+/// falls outside the plane. Whole-pixel shifts copy; others interpolate
+/// between the four neighbours.
+pub fn shift(data: &[f64], width: usize, height: usize, dx: f64, dy: f64, fill: f64) -> Vec<f64> {
     debug_assert_eq!(data.len(), width * height);
     if width == 0 || height == 0 {
         return data.to_vec();
     }
     let whole = |v: f64| (v - v.round()).abs() < WHOLE_PIXEL_TOLERANCE;
-    let clamp_x = |x: i64| x.clamp(0, width as i64 - 1) as usize;
-    let clamp_y = |y: i64| y.clamp(0, height as i64 - 1) as usize;
-    let mut out = vec![0.0f64; data.len()];
+    let at = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+            fill
+        } else {
+            data[y as usize * width + x as usize]
+        }
+    };
+    let mut out = vec![fill; data.len()];
 
     if whole(dx) && whole(dy) {
         let (ix, iy) = (dx.round() as i64, dy.round() as i64);
         if ix == 0 && iy == 0 {
             return data.to_vec();
         }
+        // The columns of the output that have a source column
+        let from_x = (-ix).clamp(0, width as i64) as usize;
+        let to_x = (width as i64 - ix).clamp(0, width as i64) as usize;
         for y in 0..height {
-            let from = clamp_y(y as i64 + iy) * width;
-            let row = &mut out[y * width..(y + 1) * width];
-            for (x, cell) in row.iter_mut().enumerate() {
-                *cell = data[from + clamp_x(x as i64 + ix)];
+            let sy = y as i64 + iy;
+            if sy < 0 || sy >= height as i64 || from_x >= to_x {
+                continue;
             }
+            let source = &data[sy as usize * width..][..width];
+            out[y * width + from_x..y * width + to_x].copy_from_slice(
+                &source[(from_x as i64 + ix) as usize..(to_x as i64 + ix) as usize],
+            );
         }
         return out;
     }
@@ -364,15 +457,12 @@ pub fn shift(data: &[f64], width: usize, height: usize, dx: f64, dy: f64) -> Vec
     let (tx, ty) = (dx - fx, dy - fy);
     let (ix, iy) = (fx as i64, fy as i64);
     for y in 0..height {
-        let (top, bottom) = (
-            clamp_y(y as i64 + iy) * width,
-            clamp_y(y as i64 + iy + 1) * width,
-        );
+        let sy = y as i64 + iy;
         let row = &mut out[y * width..(y + 1) * width];
         for (x, cell) in row.iter_mut().enumerate() {
-            let (left, right) = (clamp_x(x as i64 + ix), clamp_x(x as i64 + ix + 1));
-            let upper = data[top + left] * (1.0 - tx) + data[top + right] * tx;
-            let lower = data[bottom + left] * (1.0 - tx) + data[bottom + right] * tx;
+            let sx = x as i64 + ix;
+            let upper = at(sx, sy) * (1.0 - tx) + at(sx + 1, sy) * tx;
+            let lower = at(sx, sy + 1) * (1.0 - tx) + at(sx + 1, sy + 1) * tx;
             *cell = upper * (1.0 - ty) + lower * ty;
         }
     }
@@ -502,7 +592,7 @@ pub(crate) mod tests {
     fn peak_clarity_separates_the_cases() {
         let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
         let clarity = |other: &[f64]| {
-            let found = correlate(&reference, other, W, H).unwrap();
+            let found = correlate(&reference, other, W, H, (0, 0), FINE_RANGE).unwrap();
             (found.peak_sigma, found.peak_ratio)
         };
         let (mut refused, mut accepted) = ((0.0f64, 0.0f64), (f64::INFINITY, f64::INFINITY));
@@ -613,11 +703,95 @@ pub(crate) mod tests {
         // Another part of the sky altogether
         let elsewhere = star_field(W, H, 8, 2, (0.0, 0.0), 60);
         assert_eq!(measure_shift(&reference, &elsewhere, W, H), None);
-        // The same stars, further off than a refinement reaches
+        // The same stars, further off than the fine pass reaches, on
+        // planes too small for the coarse one
         let far = star_field(W, H, 7, 2, (25.0, 0.0), 60);
         assert_eq!(measure_shift(&reference, &far, W, H), None);
         let edge = star_field(W, H, 7, 2, (16.0, 0.0), 60);
         assert_eq!(measure_shift(&reference, &edge, W, H), None);
+    }
+
+    /// Planes large enough for the coarse pass.
+    const BW: usize = 720;
+    const BH: usize = 600;
+
+    #[test]
+    fn stacks_built_on_different_frames_are_brought_together() {
+        let reference = star_field(BW, BH, 7, 1, (0.0, 0.0), 300);
+        for shift in [
+            (58.0, -10.0),
+            (-97.0, 44.0),
+            (120.0, 120.0),
+            (3.0, -2.0),
+            (0.0, 0.0),
+        ] {
+            let other = star_field(BW, BH, 7, 2, shift, 300);
+            let (dx, dy) = measure_shift(&reference, &other, BW, BH)
+                .unwrap_or_else(|| panic!("{shift:?} not measured"));
+            assert!(
+                (dx - shift.0).abs() < 0.2 && (dy - shift.1).abs() < 0.2,
+                "{shift:?} measured as ({dx:.2}, {dy:.2})"
+            );
+        }
+        // Between pixels, far off
+        let other = star_field(BW, BH, 7, 2, (58.5, -10.5), 300);
+        let (dx, dy) = measure_shift(&reference, &other, BW, BH).unwrap();
+        assert!(
+            (dx - 58.5).abs() < 0.25 && (dy + 10.5).abs() < 0.25,
+            "({dx:.2}, {dy:.2})"
+        );
+    }
+
+    #[test]
+    fn what_is_out_of_reach_or_unrelated_is_left_alone_at_any_size() {
+        let reference = star_field(BW, BH, 7, 1, (0.0, 0.0), 300);
+        // Further than the coarse pass reaches
+        let beyond = star_field(BW, BH, 7, 2, (170.0, 0.0), 300);
+        assert_eq!(measure_shift(&reference, &beyond, BW, BH), None);
+        // Other parts of the sky (moved so the middle star is not shared)
+        for layout in 8..24 {
+            let elsewhere = star_field(BW, BH, layout, 2, (200.0, 150.0), 300);
+            assert_eq!(
+                measure_shift(&reference, &elsewhere, BW, BH),
+                None,
+                "layout {layout}"
+            );
+        }
+        let mut n = noise(5);
+        let sky: Vec<f64> = (0..BW * BH).map(|_| 0.05 + 0.01 * n()).collect();
+        assert_eq!(measure_shift(&reference, &sky, BW, BH), None);
+        assert_eq!(measure_shift(&sky, &reference, BW, BH), None);
+    }
+
+    #[test]
+    fn a_far_shift_lines_up_and_leaves_sky_where_it_has_no_data() {
+        let plane = |seed, shift| ChannelPlane {
+            channel: "X".to_string(),
+            width: BW,
+            height: BH,
+            data: star_field(BW, BH, 7, seed, shift, 300),
+        };
+        let (reference, mut other) = (plane(1, (0.0, 0.0)), plane(2, (58.0, -10.0)));
+        let transform = measure(&reference, &other);
+        assert!(
+            matches!(transform, Transform::Translate { .. }),
+            "{transform:?}"
+        );
+        apply(&mut other, transform);
+        let (a, b) = (
+            centroid(&reference.data, BW, 8),
+            centroid(&other.data, BW, 8),
+        );
+        assert!(
+            (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3,
+            "{a:?} {b:?}"
+        );
+        // The 58 columns on the right and 10 rows at the top have no
+        // source: flat, at the sky's level
+        let strip: Vec<f64> = (0..BH).map(|y| other.data[y * BW + BW - 20]).collect();
+        assert!(strip.iter().all(|v| *v == strip[0]), "flat");
+        assert!((strip[0] - 0.05).abs() < 0.01, "sky level, {}", strip[0]);
+        assert_eq!(other.data[3 * BW + 100], strip[0]);
     }
 
     #[test]
@@ -632,28 +806,35 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_whole_pixel_shift_copies_and_repeats_the_edge() {
+    fn a_whole_pixel_shift_copies_and_fills_what_it_uncovers() {
         // 4 x 3, value = 10 * y + x
         let data: Vec<f64> = (0..12).map(|i| (10 * (i / 4) + i % 4) as f64).collect();
-        assert_eq!(shift(&data, 4, 3, 0.0, 0.0), data);
+        assert_eq!(shift(&data, 4, 3, 0.0, 0.0, 99.0), data);
         // out(x, y) = data(x + 1, y - 1)
-        let moved = shift(&data, 4, 3, 1.0, -1.0);
+        let moved = shift(&data, 4, 3, 1.0, -1.0, 99.0);
         assert_eq!(
             moved,
-            vec![1.0, 2.0, 3.0, 3.0, 1.0, 2.0, 3.0, 3.0, 11.0, 12.0, 13.0, 13.0]
+            vec![99.0, 99.0, 99.0, 99.0, 1.0, 2.0, 3.0, 99.0, 11.0, 12.0, 13.0, 99.0]
         );
         // Near enough to whole is whole: samples are copied, not blended
-        assert_eq!(shift(&data, 4, 3, 1.2, -0.9), moved);
+        assert_eq!(shift(&data, 4, 3, 1.2, -0.9, 99.0), moved);
+        // The other way, and further than the plane is wide
+        assert_eq!(
+            shift(&data, 4, 3, -2.0, 1.0, 99.0),
+            vec![99.0, 99.0, 10.0, 11.0, 99.0, 99.0, 20.0, 21.0, 99.0, 99.0, 99.0, 99.0]
+        );
+        assert_eq!(shift(&data, 4, 3, 9.0, 0.0, 99.0), vec![99.0; 12]);
+        assert_eq!(shift(&data, 4, 3, 0.0, -7.0, 99.0), vec![99.0; 12]);
     }
 
     #[test]
     fn a_shift_between_pixels_interpolates() {
         let data: Vec<f64> = (0..12).map(|i| (10 * (i / 4) + i % 4) as f64).collect();
-        let moved = shift(&data, 4, 3, 0.5, 0.0);
-        assert_eq!(&moved[0..4], &[0.5, 1.5, 2.5, 3.0]);
-        let moved = shift(&data, 4, 3, 0.0, 0.5);
+        let moved = shift(&data, 4, 3, 0.5, 0.0, 99.0);
+        assert_eq!(&moved[0..4], &[0.5, 1.5, 2.5, 51.0]);
+        let moved = shift(&data, 4, 3, 0.0, 0.5, 99.0);
         assert_eq!(moved[0], 5.0);
-        assert_eq!(moved[8], 20.0);
+        assert_eq!(moved[8], (20.0 + 99.0) / 2.0);
     }
 
     #[test]
@@ -665,7 +846,7 @@ pub(crate) mod tests {
         assert!((before.1 .1 - before.0 .1 - 1.0).abs() < 0.3, "{before:?}");
 
         let (dx, dy) = measure_shift(&reference, &other, W, H).unwrap();
-        let aligned = shift(&other, W, H, dx, dy);
+        let aligned = shift(&other, W, H, dx, dy, 0.05);
         let (a, b) = (centroid(&reference, W, 8), centroid(&aligned, W, 8));
         assert!(
             (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3,
@@ -733,18 +914,24 @@ pub(crate) mod tests {
         let reference = &planes[0];
         for other in &planes[1..] {
             let started = std::time::Instant::now();
+            let (w, h) = (reference.width, reference.height);
+            let centre = coarse(&reference.data, &other.data, w, h);
             let found = correlate(
                 &reference.data,
                 &other.data,
-                reference.width,
-                reference.height,
+                w,
+                h,
+                centre.unwrap_or((0, 0)),
+                FINE_RANGE,
             );
             println!(
-                "{} against {}: {:?} accepted={:?} in {:?}",
+                "{} against {}: coarse {:?}, fine {:?} accepted={:?}, answer {:?} in {:?}",
                 other.channel,
                 reference.channel,
+                centre,
                 found,
                 found.map(|f| f.accepted()),
+                measure_shift(&reference.data, &other.data, w, h),
                 started.elapsed()
             );
         }

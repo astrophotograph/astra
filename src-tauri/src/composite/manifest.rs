@@ -85,8 +85,8 @@ pub enum ManifestError {
     /// Two planes feed the same channel (not until several nights combine).
     DuplicateChannel(String),
     BadPlane(String),
-    /// A translation that is not a number, or further than a refinement
-    /// goes; names the source.
+    /// A translation that is not a number, or further than one is ever
+    /// measured; names the source.
     BadTransform(String),
     Json(String),
 }
@@ -233,9 +233,10 @@ mod tests {
             serde_json::json!({ "kind": "translate", "dx": -1.46, "dy": 0.66 })
         );
 
+        let limit = f64::from(crate::composite::align::MAX_SHIFT);
         for (dx, dy) in [
-            (17.0, 0.0),
-            (0.0, -16.5),
+            (limit + 1.0, 0.0),
+            (0.0, -limit - 0.5),
             (f64::NAN, 0.0),
             (f64::INFINITY, 1.0),
         ] {
@@ -249,8 +250,8 @@ mod tests {
         }
         let mut edge = manifest.clone();
         edge.sources[1].transform = Transform::Translate {
-            dx: 16.0,
-            dy: -16.0,
+            dx: limit,
+            dy: -limit,
         };
         assert_eq!(edge.validate(), Ok(()));
     }
