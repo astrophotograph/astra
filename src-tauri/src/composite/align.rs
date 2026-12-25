@@ -1,0 +1,752 @@
+//! Lining channels up: a small translation of one plane onto another.
+//!
+//! Stacks of one target from one night are registered to a common frame,
+//! but only to within a pixel or two, and two pixels between H and S are
+//! colour fringes on every star. This module measures that residual and
+//! removes it. It is a refinement, not a registration: translation only,
+//! at most [`MAX_SHIFT`] pixels. Anything larger, or a rotation, means the
+//! stacks do not share a frame, and that is a different job.
+//!
+//! # How the shift is measured
+//!
+//! By cross-correlation over every whole-pixel shift in range, on the
+//! centre of the frame, of the two planes reduced to their stars (sky
+//! subtracted, everything under a few sigma set to zero, the brightest
+//! capped so one star does not decide alone). The peak is then placed
+//! between pixels with a parabola through its neighbours.
+//!
+//! The search range is small and known, so the correlation is summed
+//! directly rather than through a Fourier transform: only the star pixels
+//! of the reference take part, which is a few thousand samples times 33 x
+//! 33 shifts, and it needs no periodic boundary and no extra dependency.
+//!
+//! A peak that does not stand clear of the rest of the surface, or of the
+//! next best match on it, means the planes have no stars in common to go
+//! by (noise, another field, nebulosity alone); the answer is then `None`
+//! and the plane is left where it is. A wrong shift is worse than none.
+//!
+//! Checked on real stacks (IC 1848, 2026-12-17, 6248 x 4176): S sits
+//! (-1.46, +0.66) px from H and O (-0.46, +0.90); centroids of the 32
+//! brightest stars, measured separately, give (-1.39, +0.73) for S. Each
+//! measurement takes about 20 ms.
+
+use super::manifest::Transform;
+use super::render::ChannelPlane;
+
+/// The largest shift measured or applied, in pixels, on either axis.
+pub const MAX_SHIFT: i32 = 16;
+
+/// Side of the central square the measurement looks at.
+const CROP: usize = 1024;
+/// A sample belongs to a star when it is this many sigma above the sky.
+const STAR_SIGMA: f64 = 4.0;
+/// Stars are capped at this many sigma, so the brightest does not decide.
+const CAP_SIGMA: f64 = 60.0;
+/// Fewer star samples than this in the reference is nothing to go by.
+const MIN_STAR_SAMPLES: usize = 24;
+/// How far the peak must stand above the correlation surface, in the
+/// surface's own scatter. Unrelated star fields reach 6; the same field in
+/// two filters gives 40 and more (IC 1848, H against O and S: 61 and 46).
+const MIN_PEAK_SIGMA: f64 = 15.0;
+/// And how far above the next best match elsewhere on the surface.
+/// Unrelated fields stay under 1.5; IC 1848 gives 5 to 6. This is the test
+/// that still means something in a sparse field, where most of the surface
+/// is empty and has no scatter to speak of.
+const MIN_PEAK_RATIO: f64 = 3.0;
+/// A rival to the peak is looked for further than this from it, in pixels.
+const RIVAL_DISTANCE: usize = 8;
+/// At most this many reference samples take part (the brightest).
+const MAX_SAMPLES: usize = 60_000;
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mid = values.len() / 2;
+    *values.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1
+}
+
+/// Side of the cells the local sky is taken over. Larger than any star,
+/// smaller than the nebulosity that would otherwise swamp the stars: an
+/// emission nebula is most of what a narrowband frame shows, it differs
+/// from filter to filter, and its broad correlation hides the stars' peak.
+const SKY_CELL: usize = 32;
+
+/// The plane reduced to its stars over the rectangle `x0..x1, y0..y1`:
+/// local sky removed (the median of each [`SKY_CELL`] square), samples
+/// under [`STAR_SIGMA`] zero, the rest capped. Row major, `(x1 - x0)` wide.
+fn stars(data: &[f64], width: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> Vec<f64> {
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut region: Vec<f64> = Vec::with_capacity(w * h);
+    for y in y0..y1 {
+        region.extend_from_slice(&data[y * width + x0..y * width + x1]);
+    }
+    let mut cell: Vec<f64> = Vec::with_capacity(SKY_CELL * SKY_CELL);
+    for cy in (0..h).step_by(SKY_CELL) {
+        for cx in (0..w).step_by(SKY_CELL) {
+            let (ex, ey) = ((cx + SKY_CELL).min(w), (cy + SKY_CELL).min(h));
+            cell.clear();
+            for y in cy..ey {
+                cell.extend_from_slice(&region[y * w + cx..y * w + ex]);
+            }
+            let sky = median(&mut cell);
+            for y in cy..ey {
+                for v in &mut region[y * w + cx..y * w + ex] {
+                    *v -= sky;
+                }
+            }
+        }
+    }
+    let mut deviations: Vec<f64> = region.iter().map(|v| v.abs()).collect();
+    // 1.4826 turns a median absolute deviation into a standard deviation
+    let sigma = (1.4826 * median(&mut deviations)).max(f64::MIN_POSITIVE);
+    let (floor, cap) = (STAR_SIGMA * sigma, (CAP_SIGMA - STAR_SIGMA) * sigma);
+    for v in &mut region {
+        *v = (*v - floor).clamp(0.0, cap);
+    }
+    region
+}
+
+/// Where the content of `other` sits relative to `reference`, in pixels:
+/// `(dx, dy)` such that `other(x + dx, y + dy)` is `reference(x, y)`. A
+/// plane that is the reference moved 3 right and 2 up gives `(3, -2)`.
+/// [`shift`] with the same numbers lines `other` up.
+///
+/// `None` when there is nothing to go by (too few stars, or no peak that
+/// stands clear of the noise) or the planes are further apart than
+/// [`MAX_SHIFT`]: leave the plane alone.
+pub fn measure_shift(
+    reference: &[f64],
+    other: &[f64],
+    width: usize,
+    height: usize,
+) -> Option<(f64, f64)> {
+    let found = correlate(reference, other, width, height)?;
+    log::debug!("composite align: {found:?}");
+    found.accepted().then_some((found.dx, found.dy))
+}
+
+/// What the correlation found, before it is judged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Correlation {
+    /// The peak, placed between pixels.
+    pub dx: f64,
+    pub dy: f64,
+    /// Star samples of the reference that took part.
+    pub samples: usize,
+    /// How far the peak stands above the rest of the surface, in its
+    /// standard deviations.
+    pub peak_sigma: f64,
+    /// The peak against the highest point of the surface away from it.
+    pub peak_ratio: f64,
+    /// The peak sits on the rim of the search range.
+    pub on_rim: bool,
+}
+
+impl Correlation {
+    fn accepted(&self) -> bool {
+        !self.on_rim
+            && self.samples >= MIN_STAR_SAMPLES
+            && self.peak_sigma >= MIN_PEAK_SIGMA
+            && self.peak_ratio >= MIN_PEAK_RATIO
+    }
+}
+
+/// The correlation peak of `other` against `reference`; `None` only when
+/// the planes cannot be compared at all (wrong size, too small, flat).
+pub(crate) fn correlate(
+    reference: &[f64],
+    other: &[f64],
+    width: usize,
+    height: usize,
+) -> Option<Correlation> {
+    let range = MAX_SHIFT as usize;
+    if reference.len() != width * height || other.len() != width * height {
+        return None;
+    }
+    // The reference is read over a central square; `other` over the same
+    // square grown by the range, so every shift stays inside the plane.
+    if width < 4 * range || height < 4 * range {
+        return None;
+    }
+    let side_x = CROP.min(width - 2 * range);
+    let side_y = CROP.min(height - 2 * range);
+    let (x0, y0) = ((width - side_x) / 2, (height - side_y) / 2);
+
+    let reference = stars(reference, width, x0, y0, x0 + side_x, y0 + side_y);
+    let grown_w = side_x + 2 * range;
+    let other = stars(
+        other,
+        width,
+        x0 - range,
+        y0 - range,
+        x0 + side_x + range,
+        y0 + side_y + range,
+    );
+
+    // The reference's star samples, brightest first, as (x, y, value)
+    let mut samples: Vec<(usize, usize, f64)> = reference
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| **v > 0.0)
+        .map(|(i, v)| (i % side_x, i / side_x, *v))
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+    if samples.len() > MAX_SAMPLES {
+        samples.select_nth_unstable_by(MAX_SAMPLES, |a, b| b.2.total_cmp(&a.2));
+        samples.truncate(MAX_SAMPLES);
+    }
+
+    // C(dx, dy) = sum over star samples of reference(x, y) * other(x + dx, y + dy)
+    let span = 2 * range + 1;
+    let mut surface = vec![0.0f64; span * span];
+    for &(x, y, value) in &samples {
+        for sy in 0..span {
+            let row = (y + sy) * grown_w + x;
+            let out = &mut surface[sy * span..(sy + 1) * span];
+            for (sx, cell) in out.iter_mut().enumerate() {
+                *cell += value * other[row + sx];
+            }
+        }
+    }
+
+    let (peak_at, peak) = surface
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, v)| (i, *v))?;
+    if peak <= 0.0 {
+        return None;
+    }
+    let (px, py) = (peak_at % span, peak_at / span);
+    let on_rim = px == 0 || py == 0 || px == span - 1 || py == span - 1;
+
+    // How far the peak stands above the surface, in the surface's own
+    // scatter. Median and median deviation, not mean and variance: the
+    // peak of real stars is wide (a bright star is a plateau many pixels
+    // across once capped), and its skirts would otherwise be counted as
+    // the noise it is being compared with.
+    let mut sorted = surface.clone();
+    let mean = median(&mut sorted);
+    let mut deviations: Vec<f64> = surface.iter().map(|v| (v - mean).abs()).collect();
+    let deviation = 1.4826 * median(&mut deviations);
+    let peak_sigma = if deviation > 0.0 {
+        (peak - mean) / deviation
+    } else if peak > mean {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+    // And against the next best place the planes could be said to match:
+    // the highest point away from the peak.
+    let rival = surface
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| {
+            (i % span).abs_diff(px) > RIVAL_DISTANCE || (i / span).abs_diff(py) > RIVAL_DISTANCE
+        })
+        .map(|(_, v)| v - mean)
+        .fold(0.0, f64::max);
+    let peak_ratio = if rival > 0.0 {
+        (peak - mean) / rival
+    } else if peak > mean {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+
+    // Between pixels. The peak of two star fields is close to a Gaussian
+    // on top of the surface's level, and for a Gaussian a parabola through
+    // the logarithms of the peak and its neighbours is exact. Where a
+    // neighbour is not above the level, a plain parabola.
+    let at = |x: usize, y: usize| surface[y * span + x];
+    let refine = |before: f64, centre: f64, after: f64| {
+        let (b, c, a) = (before - mean, centre - mean, after - mean); // above the level
+        let (b, c, a) = if b > 0.0 && c > 0.0 && a > 0.0 {
+            (b.ln(), c.ln(), a.ln())
+        } else {
+            (before, centre, after)
+        };
+        let curvature = b - 2.0 * c + a;
+        if curvature >= 0.0 {
+            0.0
+        } else {
+            (0.5 * (b - a) / curvature).clamp(-0.5, 0.5)
+        }
+    };
+    let (fx, fy) = if on_rim {
+        (0.0, 0.0)
+    } else {
+        (
+            refine(at(px - 1, py), peak, at(px + 1, py)),
+            refine(at(px, py - 1), peak, at(px, py + 1)),
+        )
+    };
+    Some(Correlation {
+        dx: px as f64 - range as f64 + fx,
+        dy: py as f64 - range as f64 + fy,
+        samples: samples.len(),
+        peak_sigma,
+        peak_ratio,
+        on_rim,
+    })
+}
+
+/// The transform that lines `other` up with `reference`: a translation
+/// when one can be measured and is worth applying, identity otherwise.
+/// Recorded to a hundredth of a pixel.
+pub fn measure(reference: &ChannelPlane, other: &ChannelPlane) -> Transform {
+    if (reference.width, reference.height) != (other.width, other.height) {
+        return Transform::Identity;
+    }
+    match measure_shift(
+        &reference.data,
+        &other.data,
+        reference.width,
+        reference.height,
+    ) {
+        Some((dx, dy)) if dx.abs().max(dy.abs()) >= WHOLE_PIXEL_TOLERANCE => Transform::Translate {
+            dx: (dx * 100.0).round() / 100.0,
+            dy: (dy * 100.0).round() / 100.0,
+        },
+        _ => Transform::Identity,
+    }
+}
+
+/// Bring a plane onto the composite's grid.
+pub fn apply(plane: &mut ChannelPlane, transform: Transform) {
+    match transform {
+        Transform::Identity => {}
+        Transform::Translate { dx, dy } => {
+            plane.data = shift(&plane.data, plane.width, plane.height, dx, dy);
+        }
+    }
+}
+
+/// A shift closer than this to a whole number of pixels is applied as
+/// one: a plain copy keeps every sample as it was, where resampling
+/// between pixels softens the stars a little, and the measurement is not
+/// good to much better than this anyway.
+const WHOLE_PIXEL_TOLERANCE: f64 = 0.25;
+
+/// `data` moved so that it lines up with the reference it was measured
+/// against: `out(x, y) = data(x + dx, y + dy)`, with the edge repeated
+/// where that falls outside the plane. Whole-pixel shifts copy; others
+/// interpolate between the four neighbours.
+pub fn shift(data: &[f64], width: usize, height: usize, dx: f64, dy: f64) -> Vec<f64> {
+    debug_assert_eq!(data.len(), width * height);
+    if width == 0 || height == 0 {
+        return data.to_vec();
+    }
+    let whole = |v: f64| (v - v.round()).abs() < WHOLE_PIXEL_TOLERANCE;
+    let clamp_x = |x: i64| x.clamp(0, width as i64 - 1) as usize;
+    let clamp_y = |y: i64| y.clamp(0, height as i64 - 1) as usize;
+    let mut out = vec![0.0f64; data.len()];
+
+    if whole(dx) && whole(dy) {
+        let (ix, iy) = (dx.round() as i64, dy.round() as i64);
+        if ix == 0 && iy == 0 {
+            return data.to_vec();
+        }
+        for y in 0..height {
+            let from = clamp_y(y as i64 + iy) * width;
+            let row = &mut out[y * width..(y + 1) * width];
+            for (x, cell) in row.iter_mut().enumerate() {
+                *cell = data[from + clamp_x(x as i64 + ix)];
+            }
+        }
+        return out;
+    }
+
+    let (fx, fy) = (dx.floor(), dy.floor());
+    let (tx, ty) = (dx - fx, dy - fy);
+    let (ix, iy) = (fx as i64, fy as i64);
+    for y in 0..height {
+        let (top, bottom) = (
+            clamp_y(y as i64 + iy) * width,
+            clamp_y(y as i64 + iy + 1) * width,
+        );
+        let row = &mut out[y * width..(y + 1) * width];
+        for (x, cell) in row.iter_mut().enumerate() {
+            let (left, right) = (clamp_x(x as i64 + ix), clamp_x(x as i64 + ix + 1));
+            let upper = data[top + left] * (1.0 - tx) + data[top + right] * tx;
+            let lower = data[bottom + left] * (1.0 - tx) + data[bottom + right] * tx;
+            *cell = upper * (1.0 - ty) + lower * ty;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Deterministic noise in -0.5..0.5.
+    fn noise(seed: u64) -> impl FnMut() -> f64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        }
+    }
+
+    /// A field of Gaussian stars on a noisy sky. The stars sit at
+    /// positions fixed by `layout`, displaced by `(dx, dy)`; `seed` sets
+    /// the noise, so two fields of one layout differ as two exposures do.
+    pub(crate) fn star_field(
+        width: usize,
+        height: usize,
+        layout: u64,
+        seed: u64,
+        (dx, dy): (f64, f64),
+        stars: usize,
+    ) -> Vec<f64> {
+        let mut place = noise(layout);
+        let mut jitter = noise(seed ^ 0xABCD_EF01);
+        let mut data: Vec<f64> = (0..width * height)
+            .map(|_| 0.05 + 0.004 * jitter())
+            .collect();
+        for star in 0..=stars {
+            // The last one is a bright star in the middle, to follow
+            let (cx, cy, amplitude, sigma) = if star == stars {
+                (width as f64 / 2.0 + dx, height as f64 / 2.0 + dy, 0.9, 1.5)
+            } else {
+                (
+                    (place() + 0.5) * width as f64 + dx,
+                    (place() + 0.5) * height as f64 + dy,
+                    0.2 + 0.6 * (place() + 0.5),
+                    1.2 + 0.6 * (place() + 0.5),
+                )
+            };
+            let reach = (4.0 * sigma).ceil() as i64;
+            for y in (cy as i64 - reach).max(0)..=(cy as i64 + reach).min(height as i64 - 1) {
+                for x in (cx as i64 - reach).max(0)..=(cx as i64 + reach).min(width as i64 - 1) {
+                    let r2 = (x as f64 - cx).powi(2) + (y as f64 - cy).powi(2);
+                    data[y as usize * width + x as usize] +=
+                        amplitude * (-r2 / (2.0 * sigma * sigma)).exp();
+                }
+            }
+        }
+        data
+    }
+
+    /// Brightness-weighted centre of what stands above the sky within
+    /// `radius` of the middle of the plane. Every [`star_field`] has a
+    /// bright star there (displaced as the field is), so this follows
+    /// that star.
+    pub(crate) fn centroid(data: &[f64], width: usize, radius: usize) -> (f64, f64) {
+        let height = data.len() / width;
+        let mut sorted = data.to_vec();
+        let sky = median(&mut sorted);
+        let (cx, cy) = (width / 2, height / 2);
+        let (mut sum, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for y in cy - radius..=cy + radius {
+            for x in cx - radius..=cx + radius {
+                let w = (data[y * width + x] - sky - 0.03).max(0.0);
+                sum += w;
+                sx += w * x as f64;
+                sy += w * y as f64;
+            }
+        }
+        (sx / sum, sy / sum)
+    }
+
+    const W: usize = 240;
+    const H: usize = 200;
+
+    #[test]
+    fn a_shifted_star_field_is_measured() {
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        for shift in [(3.0, -2.0), (-5.0, 4.0), (0.0, 0.0), (11.0, 9.0)] {
+            let other = star_field(W, H, 7, 2, shift, 60);
+            let (dx, dy) = measure_shift(&reference, &other, W, H).expect("stars in common");
+            assert!(
+                (dx - shift.0).abs() < 0.2 && (dy - shift.1).abs() < 0.2,
+                "{shift:?} measured as ({dx:.2}, {dy:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shift_between_pixels_is_measured() {
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        let other = star_field(W, H, 7, 2, (1.5, -0.5), 60);
+        let (dx, dy) = measure_shift(&reference, &other, W, H).unwrap();
+        assert!((dx - 1.5).abs() < 0.25, "dx {dx:.2}");
+        assert!((dy + 0.5).abs() < 0.25, "dy {dy:.2}");
+    }
+
+    #[test]
+    fn channels_of_unequal_strength_still_line_up() {
+        // As H against O: the same stars, a third as bright, noisier sky
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        let mut faint = star_field(W, H, 7, 2, (2.0, 1.0), 60);
+        let mut extra = noise(99);
+        for v in &mut faint {
+            *v = 0.05 + (*v - 0.05) * 0.3 + 0.004 * extra();
+        }
+        let (dx, dy) = measure_shift(&reference, &faint, W, H).unwrap();
+        assert!(
+            (dx - 2.0).abs() < 0.2 && (dy - 1.0).abs() < 0.2,
+            "({dx:.2}, {dy:.2})"
+        );
+    }
+
+    /// The two measures of how clear the peak is, over many fields: the
+    /// thresholds sit in a wide gap.
+    #[test]
+    fn peak_clarity_separates_the_cases() {
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        let clarity = |other: &[f64]| {
+            let found = correlate(&reference, other, W, H).unwrap();
+            (found.peak_sigma, found.peak_ratio)
+        };
+        let (mut refused, mut accepted) = ((0.0f64, 0.0f64), (f64::INFINITY, f64::INFINITY));
+        for n in 0..32u64 {
+            // Another part of the sky (moved far enough that the star every
+            // field has in the middle is out of reach, so nothing is shared)
+            let (sigma, ratio) = clarity(&star_field(W, H, 8 + n, 2, (40.0, 30.0), 60));
+            refused = (refused.0.max(sigma), refused.1.max(ratio));
+            // The same field, another exposure, moved
+            let moved = (n as f64 % 7.0 - 3.0, 2.0);
+            let (sigma, ratio) = clarity(&star_field(W, H, 7, 2 + n, moved, 60));
+            accepted = (accepted.0.min(sigma), accepted.1.min(ratio));
+        }
+        assert!(
+            refused.0 < MIN_PEAK_SIGMA / 2.0,
+            "unrelated sigma {refused:?}"
+        );
+        assert!(
+            refused.1 < MIN_PEAK_RATIO / 1.5,
+            "unrelated ratio {refused:?}"
+        );
+        assert!(
+            accepted.0 > MIN_PEAK_SIGMA * 2.0,
+            "same-field sigma {accepted:?}"
+        );
+        assert!(
+            accepted.1 > MIN_PEAK_RATIO * 2.0,
+            "same-field ratio {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn a_sparse_field_is_still_measured() {
+        for stars in [3, 8, 20] {
+            let reference = star_field(W, H, 7, 1, (0.0, 0.0), stars);
+            let other = star_field(W, H, 7, 2, (2.0, 1.0), stars);
+            let (dx, dy) =
+                measure_shift(&reference, &other, W, H).unwrap_or_else(|| panic!("{stars} stars"));
+            assert!(
+                (dx - 2.0).abs() < 0.2 && (dy - 1.0).abs() < 0.2,
+                "{stars}: ({dx:.2}, {dy:.2})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_measured_transform_is_recorded_only_when_worth_applying() {
+        let plane = |shift| ChannelPlane {
+            channel: "X".to_string(),
+            width: W,
+            height: H,
+            data: star_field(W, H, 7, 3, shift, 60),
+        };
+        let reference = plane((0.0, 0.0));
+        match measure(&reference, &plane((2.0, 1.0))) {
+            Transform::Translate { dx, dy } => {
+                assert!(
+                    (dx - 2.0).abs() < 0.2 && (dy - 1.0).abs() < 0.2,
+                    "({dx}, {dy})"
+                );
+                // To a hundredth of a pixel
+                assert_eq!(dx, (dx * 100.0).round() / 100.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Already in place: nothing to do
+        assert_eq!(measure(&reference, &reference), Transform::Identity);
+        // Nothing to go by, or another size: left alone
+        let mut flat = plane((0.0, 0.0));
+        flat.data.fill(0.2);
+        assert_eq!(measure(&reference, &flat), Transform::Identity);
+        let small = ChannelPlane {
+            channel: "X".to_string(),
+            width: W / 2,
+            height: H,
+            data: vec![0.1; W / 2 * H],
+        };
+        assert_eq!(measure(&reference, &small), Transform::Identity);
+
+        let mut moved = plane((2.0, 1.0));
+        let before = moved.clone();
+        apply(&mut moved, Transform::Identity);
+        assert_eq!(moved, before);
+        apply(&mut moved, Transform::Translate { dx: 2.0, dy: 1.0 });
+        let (a, b) = (centroid(&reference.data, W, 8), centroid(&moved.data, W, 8));
+        assert!(
+            (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3,
+            "{a:?} {b:?}"
+        );
+    }
+
+    #[test]
+    fn noise_alone_gives_nothing() {
+        let mut a = noise(1);
+        let mut b = noise(2);
+        let reference: Vec<f64> = (0..W * H).map(|_| 0.05 + 0.01 * a()).collect();
+        let other: Vec<f64> = (0..W * H).map(|_| 0.05 + 0.01 * b()).collect();
+        assert_eq!(measure_shift(&reference, &other, W, H), None);
+        // Stars in one plane and none in the other: nothing in common
+        let field = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        assert_eq!(measure_shift(&field, &other, W, H), None);
+        assert_eq!(measure_shift(&other, &field, W, H), None);
+    }
+
+    #[test]
+    fn different_fields_and_far_shifts_give_nothing() {
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        // Another part of the sky altogether
+        let elsewhere = star_field(W, H, 8, 2, (0.0, 0.0), 60);
+        assert_eq!(measure_shift(&reference, &elsewhere, W, H), None);
+        // The same stars, further off than a refinement reaches
+        let far = star_field(W, H, 7, 2, (25.0, 0.0), 60);
+        assert_eq!(measure_shift(&reference, &far, W, H), None);
+        let edge = star_field(W, H, 7, 2, (16.0, 0.0), 60);
+        assert_eq!(measure_shift(&reference, &edge, W, H), None);
+    }
+
+    #[test]
+    fn planes_that_cannot_be_compared_give_nothing() {
+        let small = vec![0.1; 40 * 40];
+        assert_eq!(measure_shift(&small, &small, 40, 40), None);
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        assert_eq!(measure_shift(&reference, &reference[..100], W, H), None);
+        // A flat plane has no stars
+        let flat = vec![0.2; W * H];
+        assert_eq!(measure_shift(&flat, &flat, W, H), None);
+    }
+
+    #[test]
+    fn a_whole_pixel_shift_copies_and_repeats_the_edge() {
+        // 4 x 3, value = 10 * y + x
+        let data: Vec<f64> = (0..12).map(|i| (10 * (i / 4) + i % 4) as f64).collect();
+        assert_eq!(shift(&data, 4, 3, 0.0, 0.0), data);
+        // out(x, y) = data(x + 1, y - 1)
+        let moved = shift(&data, 4, 3, 1.0, -1.0);
+        assert_eq!(
+            moved,
+            vec![1.0, 2.0, 3.0, 3.0, 1.0, 2.0, 3.0, 3.0, 11.0, 12.0, 13.0, 13.0]
+        );
+        // Near enough to whole is whole: samples are copied, not blended
+        assert_eq!(shift(&data, 4, 3, 1.2, -0.9), moved);
+    }
+
+    #[test]
+    fn a_shift_between_pixels_interpolates() {
+        let data: Vec<f64> = (0..12).map(|i| (10 * (i / 4) + i % 4) as f64).collect();
+        let moved = shift(&data, 4, 3, 0.5, 0.0);
+        assert_eq!(&moved[0..4], &[0.5, 1.5, 2.5, 3.0]);
+        let moved = shift(&data, 4, 3, 0.0, 0.5);
+        assert_eq!(moved[0], 5.0);
+        assert_eq!(moved[8], 20.0);
+    }
+
+    #[test]
+    fn shifting_by_the_measured_amount_lines_the_planes_up() {
+        let reference = star_field(W, H, 7, 1, (0.0, 0.0), 60);
+        let other = star_field(W, H, 7, 2, (2.0, 1.0), 60);
+        let before = (centroid(&reference, W, 8), centroid(&other, W, 8));
+        assert!((before.1 .0 - before.0 .0 - 2.0).abs() < 0.3, "{before:?}");
+        assert!((before.1 .1 - before.0 .1 - 1.0).abs() < 0.3, "{before:?}");
+
+        let (dx, dy) = measure_shift(&reference, &other, W, H).unwrap();
+        let aligned = shift(&other, W, H, dx, dy);
+        let (a, b) = (centroid(&reference, W, 8), centroid(&aligned, W, 8));
+        assert!(
+            (a.0 - b.0).abs() < 0.3 && (a.1 - b.1).abs() < 0.3,
+            "{a:?} vs {b:?}"
+        );
+        assert_eq!(
+            measure_shift(&reference, &aligned, W, H).map(|(x, y)| (x.round(), y.round())),
+            Some((0.0, 0.0))
+        );
+    }
+
+    #[test]
+    fn a_shifted_channel_renders_with_its_stars_on_the_others() {
+        use crate::composite::palette::{default_view, Palette};
+        use crate::composite::render::render;
+
+        let plane = |channel: &str, seed, shift| ChannelPlane {
+            channel: channel.to_string(),
+            width: W,
+            height: H,
+            data: star_field(W, H, 7, seed, shift, 60),
+        };
+        let channels = ["H".to_string(), "O".to_string()];
+        let view = default_view(&channels, Palette::Hoo);
+        // HOO: hydrogen is the red of the picture, oxygen its green and blue
+        let apart = |planes: Vec<ChannelPlane>| {
+            let picture = render(planes, &view).unwrap();
+            let (red, green) = (
+                centroid(picture.channel(0), W, 8),
+                centroid(picture.channel(1), W, 8),
+            );
+            ((red.0 - green.0).abs(), (red.1 - green.1).abs())
+        };
+
+        let (h, mut o) = (plane("H", 1, (0.0, 0.0)), plane("O", 2, (2.0, 1.0)));
+        let unaligned = apart(vec![h.clone(), o.clone()]);
+        assert!(
+            unaligned.0 > 1.5 && unaligned.1 > 0.6,
+            "as loaded: {unaligned:?}"
+        );
+
+        let transform = measure(&h, &o);
+        assert_ne!(transform, Transform::Identity);
+        apply(&mut o, transform);
+        let aligned = apart(vec![h, o]);
+        assert!(aligned.0 < 0.3 && aligned.1 < 0.3, "lined up: {aligned:?}");
+    }
+
+    /// A look at real stacks: `ASTRA_COMPOSITE_SAMPLE='H=path,O=path,S=path'`
+    /// prints the shift of every channel against the first.
+    #[test]
+    #[ignore = "needs ASTRA_COMPOSITE_SAMPLE; a manual look at real data"]
+    fn real_files() {
+        let Ok(spec) = std::env::var("ASTRA_COMPOSITE_SAMPLE") else {
+            return;
+        };
+        let planes: Vec<crate::composite::render::ChannelPlane> = spec
+            .split(',')
+            .map(|pair| {
+                let (channel, path) = pair.split_once('=').expect("CHANNEL=path");
+                crate::composite::render::load_plane(std::path::Path::new(path), "L", channel)
+                    .unwrap()
+            })
+            .collect();
+        let reference = &planes[0];
+        for other in &planes[1..] {
+            let started = std::time::Instant::now();
+            let found = correlate(
+                &reference.data,
+                &other.data,
+                reference.width,
+                reference.height,
+            );
+            println!(
+                "{} against {}: {:?} accepted={:?} in {:?}",
+                other.channel,
+                reference.channel,
+                found,
+                found.map(|f| f.accepted()),
+                started.elapsed()
+            );
+        }
+    }
+}

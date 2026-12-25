@@ -260,13 +260,32 @@ which is its manifest and names every component's blob: it changes when
 the planes do, not when the look does. `gradient` has no effect on a
 composite. Needs processinator-rs with `build_display_payload_named`.
 
+**Channels are lined up.** Stacks of one night share a frame only to
+within a pixel or two, which shows as a colour fringe on every star. When
+a composite's components are set (made by hand, made or extended by
+automation, backfilled), each channel is measured against the reference
+channel (H when there is one, else the first in display order) and the
+offset is written into the manifest as that source's `transform`:
+`{"kind": "translate", "dx", "dy"}` in pixels (the composite's pixel
+`(x, y)` is the source's `(x + dx, y + dy)`), or `{"kind": "identity"}`.
+Renders and stretch-data read the planes through it, so the editor and
+the picture agree; rendering again measures nothing. It is a refinement
+only: translation, at most 16 pixels, measured from the stars in the
+central 1024 pixels (`composite::align`). A channel with no clear match
+(too few stars, a different field, an offset beyond the limit) is left
+where it is, and the R, G, B planes of one file are never moved. Offsets
+under a quarter of a pixel are not applied; whole-pixel offsets are a
+copy, others interpolate. On the 2026-12-17 IC 1848 stacks S sits
+(-1.46, +0.66) px from H and O (-0.46, +0.90).
+
 So that the composite can stand for its stacks, it carries their total
 exposure (`metadata.total_integration_time`, seconds: frames x
 sub-exposure of each stack, added up) and their plate solution
 (`metadata.plate_solve` and `location`): from a solved stack when the
 composite is made, or from the first of its stacks that is solved later,
 never over a solution the composite already has. (Components share the
-composite's pixel grid, so the solution is the same.) Per-target totals
+composite's pixel grid to within the pixel or two that lining up takes
+out, so the solution is the same.) Per-target totals
 in the web app count stacks, not composites.
 
 ## Plate solving (tetra3)

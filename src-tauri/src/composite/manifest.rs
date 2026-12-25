@@ -21,10 +21,11 @@
 //! document changes the content hash.
 //!
 //! Two slots are wider than version 1 uses, on purpose. `transform` is how
-//! a source is brought onto the common pixel grid: only `identity` today
-//! (stacks from one session are already registered), later a translation
-//! or a full registration. And a channel is fed by exactly one plane
-//! today; combining several nights means letting several sources feed one
+//! a source is brought onto the common pixel grid: `identity`, or a small
+//! `translate` (stacks from one session are registered to within a pixel
+//! or two; `composite::align` measures the rest), later a full
+//! registration. And a channel is fed by exactly one plane today;
+//! combining several nights means letting several sources feed one
 //! channel. Both are additions to this document, not a new one.
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,9 @@ pub enum Transform {
     /// The source already shares the grid.
     #[default]
     Identity,
+    /// The source is read `dx`, `dy` pixels along: the composite's pixel
+    /// `(x, y)` is the source's `(x + dx, y + dy)`.
+    Translate { dx: f64, dy: f64 },
 }
 
 /// One plane of a source feeding one channel of the composite.
@@ -81,6 +85,9 @@ pub enum ManifestError {
     /// Two planes feed the same channel (not until several nights combine).
     DuplicateChannel(String),
     BadPlane(String),
+    /// A translation that is not a number, or further than a refinement
+    /// goes; names the source.
+    BadTransform(String),
     Json(String),
 }
 
@@ -92,6 +99,11 @@ impl std::fmt::Display for ManifestError {
             Self::EmptySource(id) => write!(f, "source {id} feeds no channel"),
             Self::DuplicateChannel(c) => write!(f, "channel {c} is fed by more than one plane"),
             Self::BadPlane(p) => write!(f, "source plane {p} is not one of L, R, G, B"),
+            Self::BadTransform(id) => write!(
+                f,
+                "source {id} has a translation that is not within {} pixels",
+                super::align::MAX_SHIFT
+            ),
             Self::Json(e) => write!(f, "manifest is not valid JSON: {e}"),
         }
     }
@@ -119,6 +131,12 @@ impl Manifest {
         for source in &self.sources {
             if source.planes.is_empty() {
                 return Err(ManifestError::EmptySource(source.image_id.clone()));
+            }
+            if let Transform::Translate { dx, dy } = source.transform {
+                let limit = f64::from(super::align::MAX_SHIFT);
+                if !(dx.is_finite() && dy.is_finite() && dx.abs() <= limit && dy.abs() <= limit) {
+                    return Err(ManifestError::BadTransform(source.image_id.clone()));
+                }
             }
             for plane in &source.planes {
                 if !["L", "R", "G", "B"].contains(&plane.plane.as_str()) {
@@ -197,6 +215,44 @@ mod tests {
         let one = Manifest::new("comp-1", sources.clone()).to_bytes();
         let two = Manifest::new("comp-2", sources).to_bytes();
         assert_ne!(one, two);
+    }
+
+    #[test]
+    fn a_translation_round_trips_and_is_checked() {
+        let mut moved = source("b", "L", "O");
+        moved.transform = Transform::Translate {
+            dx: -1.46,
+            dy: 0.66,
+        };
+        let manifest = Manifest::new("comp-1", vec![source("a", "L", "H"), moved]);
+        let bytes = manifest.to_bytes();
+        assert_eq!(Manifest::from_bytes(&bytes).unwrap(), manifest);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            json["sources"][1]["transform"],
+            serde_json::json!({ "kind": "translate", "dx": -1.46, "dy": 0.66 })
+        );
+
+        for (dx, dy) in [
+            (17.0, 0.0),
+            (0.0, -16.5),
+            (f64::NAN, 0.0),
+            (f64::INFINITY, 1.0),
+        ] {
+            let mut wrong = manifest.clone();
+            wrong.sources[1].transform = Transform::Translate { dx, dy };
+            assert_eq!(
+                wrong.validate(),
+                Err(ManifestError::BadTransform("b".to_string())),
+                "({dx}, {dy})"
+            );
+        }
+        let mut edge = manifest.clone();
+        edge.sources[1].transform = Transform::Translate {
+            dx: 16.0,
+            dy: -16.0,
+        };
+        assert_eq!(edge.validate(), Ok(()));
     }
 
     #[test]

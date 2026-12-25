@@ -16,6 +16,7 @@
 //! than one composite, and it stays an image of its own that can be opened
 //! from the composite.
 
+pub mod align;
 pub mod auto;
 pub mod grouping;
 pub mod manifest;

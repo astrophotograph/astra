@@ -700,12 +700,45 @@ pub(crate) mod tests {
         size: usize,
         seed: u64,
     ) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut noise = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        };
+        let at = 2 + (seed as usize * 5) % size.saturating_sub(8).max(1);
+        let mut pixels = Vec::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                let square = (at..at + 4).contains(&x) && (at..at + 4).contains(&y);
+                pixels.push(if square {
+                    5000.0
+                } else {
+                    100.0 + 20.0 * noise()
+                });
+            }
+        }
+        stack_fits(object, filter, date_obs, size, size, &pixels)
+    }
+
+    /// A stack file of the given pixels (row major, `width` x `height`),
+    /// with the headers a live-stacking program writes.
+    pub(crate) fn stack_fits(
+        object: &str,
+        filter: Option<&str>,
+        date_obs: &str,
+        width: usize,
+        height: usize,
+        pixels: &[f32],
+    ) -> Vec<u8> {
+        assert_eq!(pixels.len(), width * height);
         let mut cards: Vec<String> = vec![
             "SIMPLE  =                    T".into(),
             "BITPIX  =                  -32".into(),
             "NAXIS   =                    2".into(),
-            format!("NAXIS1  = {size:>20}"),
-            format!("NAXIS2  = {size:>20}"),
+            format!("NAXIS1  = {width:>20}"),
+            format!("NAXIS2  = {height:>20}"),
             "EXPTIME =                 90.0".into(),
             "IMGCOUNT=                   17".into(),
             format!("OBJECT  = '{object:<8}'"),
@@ -720,21 +753,8 @@ pub(crate) mod tests {
             out.extend(format!("{card:<80}").into_bytes());
         }
         out.resize(2880, b' ');
-
-        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut noise = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-        };
-        let at = 2 + (seed as usize * 5) % size.saturating_sub(8).max(1);
-        for y in 0..size {
-            for x in 0..size {
-                let square = (at..at + 4).contains(&x) && (at..at + 4).contains(&y);
-                let value: f32 = if square { 5000.0 } else { 100.0 + 20.0 * noise() };
-                out.extend(value.to_be_bytes());
-            }
+        for value in pixels {
+            out.extend(value.to_be_bytes());
         }
         let padded = out.len().div_ceil(2880) * 2880;
         out.resize(padded, 0);

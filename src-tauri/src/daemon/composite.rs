@@ -1942,6 +1942,257 @@ pub(crate) mod tests {
     // ---- stretch-data: the planes of a composite, named ----
 
     /// Header of a stretch-data payload, and the number of bytes after it.
+    // ---- channel alignment (composite::align) ----
+    use crate::composite::align::tests::{centroid, star_field};
+    use crate::composite::manifest::{Manifest, Transform};
+
+    const STARS: usize = 160;
+
+    /// A stack of one star field, its stars `shift` pixels from where the
+    /// field has them: the same sky through another filter, registered a
+    /// little off.
+    fn star_stack(filter: &str, night: &str, shift: (f64, f64), seed: u64) -> Vec<u8> {
+        let pixels: Vec<f32> = star_field(STARS, STARS, 7, seed, shift, 40)
+            .into_iter()
+            .map(|v| (v * 20000.0) as f32)
+            .collect();
+        crate::daemon::upload::tests::stack_fits(
+            "IC 1848",
+            Some(filter),
+            night,
+            STARS,
+            STARS,
+            &pixels,
+        )
+    }
+
+    /// The composite's stored manifest.
+    async fn manifest_of(state: &Arc<DaemonState>, user: &str, composite: &str) -> Manifest {
+        let image = image_row(state, composite).unwrap();
+        let path = crate::commands::hoardfs::resolve_hfs_path(&image).unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let (state, user) = (state.clone(), user.to_string());
+        tokio::task::spawn_blocking(move || {
+            crate::composite::store::read_manifest(&state, &rt, &user, &path).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The transform recorded for `image` in `manifest`.
+    fn transform_of(manifest: &Manifest, image: &str) -> Transform {
+        manifest
+            .sources
+            .iter()
+            .find(|s| s.image_id == image)
+            .unwrap_or_else(|| panic!("{image} is not a source"))
+            .transform
+    }
+
+    fn assert_translate(transform: Transform, (dx, dy): (f64, f64), what: &str) {
+        match transform {
+            Transform::Translate { dx: x, dy: y } => assert!(
+                (x - dx).abs() < 0.3 && (y - dy).abs() < 0.3,
+                "{what}: ({x}, {y}), wanted ({dx}, {dy})"
+            ),
+            Transform::Identity => panic!("{what}: left where it was"),
+        }
+    }
+
+    /// Where the star in the middle of the field sits in each plane the
+    /// live editor is sent, by channel id.
+    async fn star_in_planes(
+        router: &axum::Router,
+        token: &str,
+        composite: &str,
+    ) -> Vec<(String, (f64, f64))> {
+        let (status, _, payload) = get_bytes(
+            router,
+            &format!("/api/images/{composite}/stretch-data"),
+            token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (header, rest) = payload_header(&payload);
+        assert_eq!(header["pixelFormat"], "f32");
+        let ids: Vec<String> = serde_json::from_value(header["channelIds"].clone()).unwrap();
+        let (width, height) = (
+            header["width"].as_u64().unwrap() as usize,
+            header["height"].as_u64().unwrap() as usize,
+        );
+        assert_eq!((width, height), (STARS, STARS), "sent at full size");
+        let bins = header["histBins"].as_u64().unwrap() as usize;
+        let pixels = &payload[payload.len() - rest + ids.len() * bins * 4..];
+        ids.into_iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let plane: Vec<f64> = pixels[index * width * height * 4..][..width * height * 4]
+                    .chunks_exact(4)
+                    .map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap())))
+                    .collect();
+                (id, centroid(&plane, width, 8))
+            })
+            .collect()
+    }
+
+    fn assert_together(stars: &[(String, (f64, f64))], what: &str) {
+        let (_, first) = &stars[0];
+        for (id, at) in stars {
+            assert!(
+                (at.0 - first.0).abs() < 0.3 && (at.1 - first.1).abs() < 0.3,
+                "{what}: {id} at {at:?}, {} at {first:?}",
+                stars[0].0
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn channels_are_lined_up_when_a_composite_is_made_and_stay_so() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // A night each, so automation leaves these alone
+        let up = |filter: &'static str, night: &'static str, shift, seed| {
+            let (router, alice) = (router.clone(), alice.clone());
+            async move {
+                let bytes = star_stack(filter, night, shift, seed);
+                upload_bytes(
+                    &router,
+                    &alice,
+                    &format!("IC 1848-{filter}.fits"),
+                    bytes,
+                    false,
+                )
+                .await
+                .0
+            }
+        };
+        let h = up("H", NIGHT, (0.0, 0.0), 1).await;
+        let o = up("O", "2026-12-21T03:10:00", (2.0, 1.0), 2).await;
+        let s = up("S", "2026-12-22T03:10:00", (-3.0, 2.0), 3).await;
+
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&h, "H"), (&o, "O"), (&s, "S")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_string();
+
+        // Measured against hydrogen and written down
+        let manifest = manifest_of(&state, "alice", &id).await;
+        assert_eq!(transform_of(&manifest, &h), Transform::Identity);
+        assert_translate(transform_of(&manifest, &o), (2.0, 1.0), "O");
+        assert_translate(transform_of(&manifest, &s), (-3.0, 2.0), "S");
+
+        // The planes the live editor gets are in place…
+        let stars = star_in_planes(&router, &alice, &id).await;
+        assert_eq!(
+            stars.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+            ["S", "H", "O"]
+        );
+        assert_together(&stars, "stretch-data");
+
+        // …and so is the picture: in HOO hydrogen is red, oxygen green.
+        let (status, rendered) = send(
+            &router,
+            "POST",
+            &format!("/api/composites/{id}/render"),
+            &alice,
+            serde_json::json!({ "palette": "hoo" })
+                .to_string()
+                .into_bytes(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        let (status, _, bytes) =
+            get_bytes(&router, &format!("/api/images/{id}/preview"), &alice).await;
+        assert_eq!(status, StatusCode::OK);
+        let picture = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(picture.width() as usize, STARS, "the preview is not scaled");
+        let colour = |c: usize| -> Vec<f64> {
+            picture
+                .pixels()
+                .map(|p| f64::from(p.0[c]) / 255.0)
+                .collect()
+        };
+        let (red, green) = (
+            centroid(&colour(0), STARS, 8),
+            centroid(&colour(1), STARS, 8),
+        );
+        assert!(
+            (red.0 - green.0).abs() < 0.5 && (red.1 - green.1).abs() < 0.5,
+            "red at {red:?}, green at {green:?}"
+        );
+
+        // Rendering again measured nothing and moved nothing.
+        assert_eq!(manifest_of(&state, "alice", &id).await, manifest);
+        assert_together(
+            &star_in_planes(&router, &alice, &id).await,
+            "after a render",
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_composite_lines_up_each_channel_as_it_arrives() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let up = |filter: &'static str, shift, seed| {
+            let (router, alice) = (router.clone(), alice.clone());
+            async move {
+                let bytes = star_stack(filter, NIGHT, shift, seed);
+                upload_bytes(
+                    &router,
+                    &alice,
+                    &format!("IC 1848-{filter}.fits"),
+                    bytes,
+                    true,
+                )
+                .await
+                .0
+            }
+        };
+
+        // Oxygen and sulphur first: with no hydrogen, the first channel
+        // of the display order is what the other is measured against.
+        let o = up("O", (2.0, 1.0), 2).await;
+        let s = up("S", (-3.0, 2.0), 3).await;
+        eventually("a composite of O and S", || {
+            composites(&state, "alice").len() == 1
+        })
+        .await;
+        auto_now(&state, "alice", &s).await;
+        let id = composites(&state, "alice").remove(0).id;
+        let manifest = manifest_of(&state, "alice", &id).await;
+        let anchor = manifest.sources[0].image_id.clone();
+        assert_eq!(transform_of(&manifest, &anchor), Transform::Identity);
+        let (moved, by) = if anchor == o {
+            (&s, (-5.0, 1.0))
+        } else {
+            (&o, (5.0, -1.0))
+        };
+        assert_translate(transform_of(&manifest, moved), by, "the other channel");
+        assert_together(&star_in_planes(&router, &alice, &id).await, "two channels");
+
+        // Hydrogen arrives: it becomes the reference, and both are
+        // measured against it.
+        let h = up("H", (0.0, 0.0), 1).await;
+        eventually("H joins the composite", || {
+            channels_of(&state, &id).len() == 3
+        })
+        .await;
+        auto_now(&state, "alice", &h).await;
+        let manifest = manifest_of(&state, "alice", &id).await;
+        assert_eq!(transform_of(&manifest, &h), Transform::Identity);
+        assert_translate(transform_of(&manifest, &o), (2.0, 1.0), "O");
+        assert_translate(transform_of(&manifest, &s), (-3.0, 2.0), "S");
+        assert_together(
+            &star_in_planes(&router, &alice, &id).await,
+            "three channels",
+        );
+    }
+
     fn payload_header(payload: &[u8]) -> (serde_json::Value, usize) {
         let len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
         let header = serde_json::from_slice(&payload[4..4 + len]).unwrap();

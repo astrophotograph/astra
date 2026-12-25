@@ -27,7 +27,7 @@ use tokio::runtime::Handle;
 use super::manifest::{Manifest, SourcePlane, SourceRef, Transform};
 use super::palette::{self, Palette};
 use super::render::{self, ChannelPlane};
-use super::{grouping, is_composite, CONTENT_TYPE};
+use super::{align, grouping, is_composite, CONTENT_TYPE};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::fetch_owned_image;
 use crate::daemon::process::ProcessingPermit;
@@ -166,6 +166,9 @@ struct Source {
     source_plane: String,
     hfs_path: String,
     blob_id: String,
+    /// How its plane is brought onto the composite's grid. Identity until
+    /// measured ([`align_planes`]) or read back ([`stored_transforms`]).
+    transform: Transform,
 }
 
 fn source_of(image: Image, channel: &str, source_plane: &str) -> Result<Source, CompositeError> {
@@ -187,6 +190,7 @@ fn source_of(image: Image, channel: &str, source_plane: &str) -> Result<Source, 
         source_plane: source_plane.to_string(),
         hfs_path,
         blob_id,
+        transform: Transform::Identity,
     })
 }
 
@@ -315,27 +319,13 @@ fn load_source(
     .map_err(|e| CompositeError::Invalid(format!("{filename}: {e}")))
 }
 
-/// The planes of a composite, read from its components at full size and
-/// each normalised on its own range: what a render mixes, and what the
-/// live editor is sent. Blocking; the caller holds the user's processing
-/// slot. HoardFS is locked only while each file is fetched.
-pub fn load_planes(
+/// Every component's plane, as its file has it.
+fn load_sources(
     state: &DaemonState,
     rt: &Handle,
-    _permit: &ProcessingPermit,
     user_id: &str,
-    composite_id: &str,
+    sources: &[Source],
 ) -> Result<Vec<ChannelPlane>, CompositeError> {
-    let sources = {
-        let mut conn = state.db.get().map_err(internal)?;
-        fetch_owned_image(&mut conn, user_id, composite_id)
-            .map_err(internal)?
-            .filter(is_composite)
-            .ok_or(CompositeError::NotFound)?;
-        let links = repository::components_of(&mut conn, composite_id).map_err(internal)?;
-        resolve_links(&mut conn, user_id, &links)?
-    };
-    check_same_size(&sources)?;
     let volume = tenancy::volume_name(user_id);
     sources
         .iter()
@@ -343,19 +333,134 @@ pub fn load_planes(
         .collect()
 }
 
-/// Components → preview + thumbnail JPEGs under `view`.
-fn build_jpegs(
+/// Measure how each plane sits against the reference channel's, record
+/// it on its source and move the plane into place.
+///
+/// Stacks of one night are registered to within a pixel or two; this
+/// takes out the rest, which would otherwise be a colour fringe on every
+/// star. A plane with nothing to measure by stays where it is. Planes of
+/// one file (the R, G, B of a colour stack) are in place by construction.
+fn align_planes(sources: &mut [Source], planes: &mut [ChannelPlane]) -> Result<(), CompositeError> {
+    let anchor = sources.iter().position(|s| s.channel == "H").unwrap_or(0);
+    let anchor_image = sources[anchor].image.id.clone();
+    for index in 0..sources.len() {
+        sources[index].transform = Transform::Identity;
+        if index == anchor || sources[index].image.id == anchor_image {
+            continue;
+        }
+        let transform = catch_unwind(AssertUnwindSafe(|| {
+            align::measure(&planes[anchor], &planes[index])
+        }))
+        .map_err(|_| internal("measuring channel alignment panicked"))?;
+        if transform != Transform::Identity {
+            log::info!(
+                "composite: {} channel sits {transform:?} from {}",
+                sources[index].channel,
+                sources[anchor].channel
+            );
+        }
+        sources[index].transform = transform;
+    }
+    place_planes(sources, planes)
+}
+
+/// Move each plane by its source's transform.
+fn place_planes(sources: &[Source], planes: &mut [ChannelPlane]) -> Result<(), CompositeError> {
+    for (source, plane) in sources.iter().zip(planes.iter_mut()) {
+        let transform = source.transform;
+        catch_unwind(AssertUnwindSafe(|| align::apply(plane, transform)))
+            .map_err(|_| internal("aligning a channel panicked"))?;
+    }
+    Ok(())
+}
+
+/// A composite's manifest, as stored.
+pub fn read_manifest(
     state: &DaemonState,
     rt: &Handle,
     user_id: &str,
-    sources: &[Source],
-    view: &View,
-) -> Result<(Jpeg, Jpeg), CompositeError> {
+    hfs_path: &str,
+) -> Result<Manifest, CompositeError> {
     let volume = tenancy::volume_name(user_id);
-    let mut planes = Vec::with_capacity(sources.len());
+    let bytes = {
+        let hfs = state
+            .hoardfs
+            .lock()
+            .map_err(|_| internal("HoardFS lock poisoned"))?;
+        rt.block_on(hfs.get_file(&volume, hfs_path))
+            .map_err(|e| internal(format!("manifest fetch {hfs_path}: {e}")))?
+    };
+    Manifest::from_bytes(&bytes).map_err(internal)
+}
+
+/// Give each source the transform the composite's manifest records for
+/// it. They are measured when the components are set and kept after that:
+/// a re-render, by a person or by the live editor, moves nothing.
+///
+/// A source whose file has changed since (another blob) is not the plane
+/// that was measured, and reads as identity; so does everything when the
+/// manifest cannot be read, which is logged: the picture is then at worst
+/// a pixel or two less sharp in colour, where failing would leave none.
+fn stored_transforms(
+    state: &DaemonState,
+    rt: &Handle,
+    user_id: &str,
+    hfs_path: &str,
+    sources: &mut [Source],
+) {
+    let manifest = match read_manifest(state, rt, user_id, hfs_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            log::warn!("composite {hfs_path}: rendering without its transforms: {e}");
+            return;
+        }
+    };
     for source in sources {
-        planes.push(load_source(state, rt, &volume, source)?);
+        source.transform = manifest
+            .sources
+            .iter()
+            .find(|m| {
+                m.image_id == source.image.id
+                    && m.blob_id == source.blob_id
+                    && m.planes.iter().any(|p| p.plane == source.source_plane)
+            })
+            .map(|m| m.transform)
+            .unwrap_or_default();
     }
+}
+
+/// The planes of a composite, read from its components at full size, each
+/// normalised on its own range and brought onto the composite's grid:
+/// what a render mixes, and what the live editor is sent. Blocking; the
+/// caller holds the user's processing slot. HoardFS is locked only while
+/// each file is fetched.
+pub fn load_planes(
+    state: &DaemonState,
+    rt: &Handle,
+    _permit: &ProcessingPermit,
+    user_id: &str,
+    composite_id: &str,
+) -> Result<Vec<ChannelPlane>, CompositeError> {
+    let (image, mut sources) = {
+        let mut conn = state.db.get().map_err(internal)?;
+        let image = fetch_owned_image(&mut conn, user_id, composite_id)
+            .map_err(internal)?
+            .filter(is_composite)
+            .ok_or(CompositeError::NotFound)?;
+        let links = repository::components_of(&mut conn, composite_id).map_err(internal)?;
+        (image, resolve_links(&mut conn, user_id, &links)?)
+    };
+    check_same_size(&sources)?;
+    if let Some(hfs_path) = resolve_hfs_path(&image) {
+        stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
+    }
+    let mut planes = load_sources(state, rt, user_id, &sources)?;
+    place_planes(&sources, &mut planes)?;
+    Ok(planes)
+}
+
+/// Planes → preview + thumbnail JPEGs under `view`.
+fn build_jpegs(planes: Vec<ChannelPlane>, view: &View) -> Result<(Jpeg, Jpeg), CompositeError> {
     catch_unwind(AssertUnwindSafe(|| render::render_jpegs(planes, view)))
         .map_err(|_| internal("composite render panicked"))?
         .map_err(CompositeError::Invalid)
@@ -530,7 +635,7 @@ fn manifest_for(composite_id: &str, sources: &[Source]) -> Manifest {
                     plane: s.source_plane.clone(),
                     channel: s.channel.clone(),
                 }],
-                transform: Transform::Identity,
+                transform: s.transform,
             })
             .collect(),
     )
@@ -633,7 +738,9 @@ pub fn create(
     sources.sort_by_key(|s| order.iter().position(|c| *c == s.channel));
     let view = palette::default_view(&channels, palette);
 
-    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+    let mut planes = load_sources(state, rt, user_id, &sources)?;
+    align_planes(&mut sources, &mut planes)?;
+    let jpegs = build_jpegs(planes, &view)?;
 
     let id = uuid::Uuid::new_v4().to_string();
     let from = reference(&sources);
@@ -759,7 +866,7 @@ pub fn rerender(
     look: Look,
     edited: bool,
 ) -> Result<Image, CompositeError> {
-    let (image, sources) = {
+    let (image, mut sources) = {
         let mut conn = state.db.get().map_err(internal)?;
         let image = fetch_owned_image(&mut conn, user_id, composite_id)
             .map_err(internal)?
@@ -790,7 +897,11 @@ pub fn rerender(
         },
     };
 
-    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+    // The manifest is not rewritten here, so the planes go where it says.
+    stored_transforms(state, rt, user_id, &hfs_path, &mut sources);
+    let mut planes = load_sources(state, rt, user_id, &sources)?;
+    place_planes(&sources, &mut planes)?;
+    let jpegs = build_jpegs(planes, &view)?;
     let blob_id = write_files(state, rt, user_id, &hfs_path, None, &jpegs)?;
 
     let settings = Settings {
@@ -842,8 +953,9 @@ pub fn rerender(
 /// - A person has: their view is kept as it is. A channel that is new is
 ///   added with its default colour; nothing they set is touched.
 ///
-/// The manifest changes, so the composite's content hash does. The caller
-/// holds the user's processing slot.
+/// The manifest changes, so the composite's content hash does; so may the
+/// transforms in it, which are measured again here. The caller holds the
+/// user's processing slot.
 pub fn set_components(
     state: &DaemonState,
     rt: &Handle,
@@ -885,7 +997,12 @@ pub fn set_components(
     sources.sort_by_key(|s| view.channels.iter().position(|c| c.id == s.channel));
     let order: Vec<String> = sources.iter().map(|s| s.channel.clone()).collect();
 
-    let jpegs = build_jpegs(state, rt, user_id, &sources, &view)?;
+    // Measured afresh for the whole set: the reference channel may be the
+    // one that changed, and a measurement repeated on unchanged planes
+    // gives what it gave.
+    let mut planes = load_sources(state, rt, user_id, &sources)?;
+    align_planes(&mut sources, &mut planes)?;
+    let jpegs = build_jpegs(planes, &view)?;
     let manifest = manifest_for(composite_id, &sources);
     manifest
         .validate()
