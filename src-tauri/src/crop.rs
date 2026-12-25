@@ -115,6 +115,37 @@ pub fn frame_of(image: &Image) -> Option<(u32, u32)> {
     Some((side(&["NAXIS1", "naxis1"])?, side(&["NAXIS2", "naxis2"])?))
 }
 
+/// `image` cut to `crop`: what every path that draws an image does
+/// between reading the file and running anything over it, so that
+/// statistics, gradients and the picture are all of the cropped frame.
+/// `None` is the whole frame.
+///
+/// A rectangle that does not fit the frame actually read is an error,
+/// not a guess: it was checked against the metadata when it was set, so
+/// this means the file is not the one the crop was chosen on.
+pub fn cut(
+    image: processinator::Image,
+    crop: Option<CropRect>,
+) -> Result<processinator::Image, String> {
+    let Some(crop) = crop else {
+        return Ok(image);
+    };
+    let frame = (image.width() as u32, image.height() as u32);
+    crop.check(frame)
+        .map_err(|problem| format!("the stored crop does not fit this file: {problem}"))?;
+    if crop.is_whole(frame) {
+        return Ok(image);
+    }
+    let (x, y, w, h) = (
+        crop.x as usize,
+        crop.y as usize,
+        crop.w as usize,
+        crop.h as usize,
+    );
+    // processinator takes what to remove from each edge
+    Ok(image.crop((y, image.height() - y - h, x, image.width() - x - w)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +209,40 @@ mod tests {
         assert!(rect(0, 0, 6224, 4168).is_whole(frame));
         assert!(!rect(0, 0, 6224, 4167).is_whole(frame));
         assert!(!rect(1, 0, 6223, 4168).is_whole(frame));
+    }
+
+    #[test]
+    fn cutting_keeps_exactly_the_rectangle() {
+        // Every pixel says where it came from: 100 * row + column
+        let plane = |offset: f64| -> Vec<f64> {
+            (0..40 * 50)
+                .map(|i| offset + (100 * (i / 50) + i % 50) as f64)
+                .collect()
+        };
+        let mono = processinator::Image::new_mono(50, 40, plane(0.0));
+        let cut_mono = cut(mono.clone(), Some(rect(7, 3, 32, 33))).unwrap();
+        assert_eq!((cut_mono.width(), cut_mono.height()), (32, 33));
+        let got = &cut_mono.channels()[0];
+        assert_eq!(got[0], 307.0, "top left is row 3, column 7");
+        assert_eq!(got[31], 338.0, "top right is column 38");
+        assert_eq!(got[32 * 32], 3507.0, "bottom left is row 35");
+        assert_eq!(got[32 * 33 - 1], 3538.0);
+
+        let colour =
+            processinator::Image::new_rgb(50, 40, [plane(0.0), plane(10_000.0), plane(20_000.0)]);
+        let cut_colour = cut(colour, Some(rect(7, 3, 32, 33))).unwrap();
+        assert_eq!(cut_colour.channels().len(), 3);
+        assert_eq!(cut_colour.channels()[1][0], 10_307.0);
+        assert_eq!(cut_colour.channels()[2][32 * 33 - 1], 23_538.0);
+
+        // No crop, and the whole frame, are the image as it was
+        assert_eq!(cut(mono.clone(), None).unwrap().channels(), mono.channels());
+        let whole = cut(mono.clone(), Some(rect(0, 0, 50, 40))).unwrap();
+        assert_eq!(whole.channels(), mono.channels());
+
+        // A rectangle chosen on another frame is refused by name
+        let error = cut(mono, Some(rect(20, 0, 32, 40))).err().unwrap();
+        assert!(error.contains("does not fit this file"), "{error}");
     }
 
     #[test]

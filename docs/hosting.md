@@ -382,9 +382,41 @@ clearing moves `updated_at`.
 | 404 | not the caller's image |
 | 422 `not_croppable` | neither a FITS image the server can process nor a composite: nothing to draw again from |
 | 422 `invalid_crop` | not a rectangle, a side under 32 px, not inside the frame, or the frame's size is not in the metadata; `message` says which |
+| 422 (as `/process`) | the original FITS is not reachable from this server |
+| 429 | another run of the caller's is in flight; nothing is stored |
 
-So far the rectangle is only stored: the routes that draw the image do
-not cut to it yet.
+**Everything that draws the image cuts the frame to it first**
+(`crop::cut`, between reading the file and running anything), so the
+picture, the statistics a stretch is solved from and the gradient fit
+are all of the cropped frame. The automatic edge detection still runs,
+inside it. The crop is the image's and never part of a recipe: a stored
+recipe sent back runs on the image's crop as it is then.
+
+- **The crop route** draws the preview and thumbnail again before it
+  stores the rectangle, under the caller's processing slot: with the
+  image's own recipe (`metadata.processing.recipe`) when it has one, so
+  its look stays, otherwise with the look an upload gets. A preview
+  attached from outside Astra is left as it is (the crop is stored, and
+  applies to what is run here later). The same crop again does nothing.
+- **Apply** (`POST /api/images/{id}/process`, all three forms) cuts to
+  it, and records what it cut to as `metadata.processing.crop` (null for
+  the whole frame); the crop route keeps that current.
+- **The editor's data** (`GET /api/images/{id}/stretch-data`) is of the
+  cropped frame (`fullWidth`/`fullHeight` are the crop's), under another
+  ETag: `-c{x}.{y}.{w}.{h}` is appended, since the key does not follow
+  `updated_at`.
+- **Renditions made late** (an asset that has none when its owner first
+  asks for one) are cut too. HoardFS's own generator is given bytes and
+  not the image, so it always draws the whole frame; that is right at
+  upload, before a crop can exist.
+- **New content pushed onto the image** (`PUT
+  /api/push/images/{id}/asset` with other bytes) clears the crop: it was
+  chosen on other pixels.
+
+Not cut: plate solving (the solution stays that of the whole frame), a
+composite's reading of its stacks (a stack's crop is the stack's
+picture, not the composite's), and the desktop app. A composite stores
+its rectangle and is not drawn with it yet.
 
 ## Plate solving (tetra3)
 

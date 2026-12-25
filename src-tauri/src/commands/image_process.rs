@@ -631,6 +631,9 @@ pub async fn get_stretch_data(
                 ..Default::default()
             },
             max_dim.unwrap_or(4096).clamp(512, 8192),
+            // The owner's crop is a daemon feature; the desktop app draws
+            // the whole frame
+            None,
         )
     })
     .await

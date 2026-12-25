@@ -20,6 +20,7 @@
 
 use std::path::Path;
 
+use crate::crop::CropRect;
 use image::imageops::FilterType;
 use processinator::{
     read_fits, run_recipe, to_dynamic_image, PipelineConfig, Recipe, RecipeError, Step, StepOp,
@@ -290,13 +291,18 @@ fn pipeline_config(
 /// Takes the bytes by value so a 150 MB source file isn't kept in memory
 /// while the pipeline runs — the buffer is released as soon as it lands
 /// in the temp file the FITS reader wants.
+///
+/// `crop` is the owner's crop of the image (`crate::crop`): the frame is
+/// cut to it before anything runs. It is the image's, not the run's, so
+/// it is an argument here and never part of a recipe.
 pub fn process_fits_bytes(
     fits_bytes: Vec<u8>,
     params: &ProcessingParams,
     object_name: Option<&str>,
+    crop: Option<CropRect>,
 ) -> Result<ProcessedImage, String> {
     with_temp_fits(fits_bytes, |tmp| {
-        process_fits_file(tmp, params, object_name)
+        process_fits_file(tmp, params, object_name, crop)
     })
 }
 
@@ -401,7 +407,9 @@ pub fn view_recipe(
 }
 
 /// Apply the live-stretch parameters over FITS bytes ([`stretch_recipe`]).
-/// The web Apply path of the live stretch.
+/// The web Apply path of the live stretch. `crop`: see
+/// [`process_fits_bytes`].
+#[allow(clippy::too_many_arguments)]
 pub fn stretch_fits_bytes(
     fits_bytes: Vec<u8>,
     bg_percent: f64,
@@ -410,6 +418,7 @@ pub fn stretch_fits_bytes(
     saturation: Option<f64>,
     gradient: bool,
     contrast: Option<f64>,
+    crop: Option<CropRect>,
 ) -> Result<ProcessedImage, String> {
     let recipe = stretch_recipe(
         bg_percent,
@@ -419,7 +428,7 @@ pub fn stretch_fits_bytes(
         gradient,
         contrast,
     );
-    let mut out = recipe_fits_bytes(fits_bytes, recipe)?;
+    let mut out = recipe_fits_bytes(fits_bytes, recipe, crop)?;
     // The summary has always carried both numbers for this path, including
     // a 0 green removal or a saturation of 1, which the recipe expresses by
     // having no such step
@@ -430,11 +439,16 @@ pub fn stretch_fits_bytes(
 }
 
 /// Run a recipe over FITS bytes into preview + thumbnail JPEGs. The recipe
-/// is checked first; an invalid one is an `Err` naming the step.
-pub fn recipe_fits_bytes(fits_bytes: Vec<u8>, recipe: Recipe) -> Result<ProcessedImage, String> {
+/// is checked first; an invalid one is an `Err` naming the step. `crop`:
+/// see [`process_fits_bytes`].
+pub fn recipe_fits_bytes(
+    fits_bytes: Vec<u8>,
+    recipe: Recipe,
+    crop: Option<CropRect>,
+) -> Result<ProcessedImage, String> {
     recipe.validate().map_err(|e| e.to_string())?;
     let applied = applied_from_recipe(&recipe, "manual");
-    let (preview, thumbnail) = with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &recipe))?;
+    let (preview, thumbnail) = with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &recipe, crop))?;
     Ok(ProcessedImage {
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
@@ -532,8 +546,15 @@ pub(crate) fn with_temp_fits<T>(
 /// Read → pipeline → preview + thumbnail JPEGs, releasing the f64 planes
 /// before encoding. Each entry is `(jpeg_bytes, (width, height))`.
 pub(crate) type Jpeg = (Vec<u8>, (u32, u32));
-fn render_jpegs(fits_path: &Path, recipe: &Recipe) -> Result<(Jpeg, Jpeg), String> {
+fn render_jpegs(
+    fits_path: &Path,
+    recipe: &Recipe,
+    crop: Option<CropRect>,
+) -> Result<(Jpeg, Jpeg), String> {
     let data = read_fits(fits_path).map_err(|e| format!("FITS read: {e}"))?;
+    // The owner's crop comes first: everything after it, the edge
+    // detection included, sees only the frame they kept
+    let data = crate::crop::cut(data, crop)?;
     let processed = run_recipe(data, recipe).map_err(|e| format!("recipe: {e}"))?;
     let rgb = to_dynamic_image(&processed).to_rgb8();
     // The f64 planes are ~8x the u8 copy; release them before encoding
@@ -593,9 +614,10 @@ fn process_fits_file(
     fits_path: &Path,
     params: &ProcessingParams,
     object_name: Option<&str>,
+    crop: Option<CropRect>,
 ) -> Result<ProcessedImage, String> {
     let (recipe, applied) = params_recipe(params, object_name);
-    let (preview, thumbnail) = render_jpegs(fits_path, &recipe)?;
+    let (preview, thumbnail) = render_jpegs(fits_path, &recipe, crop)?;
     Ok(ProcessedImage {
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
@@ -841,7 +863,7 @@ mod tests {
             star_reduction: true,
             ..ProcessingParams::default()
         };
-        let out = process_fits_bytes(bytes, &params, Some("M42")).unwrap();
+        let out = process_fits_bytes(bytes, &params, Some("M42"), None).unwrap();
 
         assert!(!out.preview_jpeg.is_empty());
         assert!(!out.thumbnail_jpeg.is_empty());
@@ -896,30 +918,47 @@ mod tests {
             star_reduction: true,
             ..ProcessingParams::default()
         };
-        let first = process_fits_bytes(synthetic_fits(), &params, Some("M42")).unwrap();
+        let first = process_fits_bytes(synthetic_fits(), &params, Some("M42"), None).unwrap();
         let stored = serde_json::to_string(&first.recipe).unwrap();
         let again =
-            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
+            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap(), None).unwrap();
         assert_eq!(first.preview_jpeg, again.preview_jpeg);
         assert_eq!(first.thumbnail_jpeg, again.thumbnail_jpeg);
 
-        let first =
-            stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, Some(0.3), Some(1.4), true, None)
-                .unwrap();
+        let first = stretch_fits_bytes(
+            synthetic_fits(),
+            0.2,
+            2.5,
+            Some(0.3),
+            Some(1.4),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         let stored = serde_json::to_string(&first.recipe).unwrap();
         let again =
-            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap()).unwrap();
+            recipe_fits_bytes(synthetic_fits(), Recipe::from_json(&stored).unwrap(), None).unwrap();
         assert_eq!(first.preview_jpeg, again.preview_jpeg);
         // and a different recipe gives a different picture
-        let other =
-            stretch_fits_bytes(synthetic_fits(), 0.3, 2.5, Some(0.3), Some(1.4), true, None)
-                .unwrap();
+        let other = stretch_fits_bytes(
+            synthetic_fits(),
+            0.3,
+            2.5,
+            Some(0.3),
+            Some(1.4),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         assert_ne!(first.preview_jpeg, other.preview_jpeg);
     }
 
     #[test]
     fn live_stretch_summary_is_what_it_always_was() {
-        let out = stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None, true, None).unwrap();
+        let out =
+            stretch_fits_bytes(synthetic_fits(), 0.2, 2.5, None, None, true, None, None).unwrap();
         let lib = PipelineConfig::default();
         let a = &out.applied;
         assert_eq!(a.target_type, "manual");
@@ -945,7 +984,9 @@ mod tests {
             ]
         }))
         .unwrap();
-        let err = recipe_fits_bytes(synthetic_fits(), recipe).err().unwrap();
+        let err = recipe_fits_bytes(synthetic_fits(), recipe, None)
+            .err()
+            .unwrap();
         assert!(err.contains("step 1 (gradient)"), "{err}");
     }
 

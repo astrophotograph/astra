@@ -16,9 +16,11 @@
 use std::path::Path;
 
 use processinator::{
-    build_display_payload_from_fits, build_display_payload_named, DisplayPayloadOptions,
+    build_display_payload, build_display_payload_named, prepare, read_fits, DisplayPayloadOptions,
     NamedPlane, PixelFormat,
 };
+
+use crate::crop::CropRect;
 
 use super::StretchParams;
 
@@ -37,15 +39,25 @@ pub const PAYLOAD_VERSION: u32 = processinator::display::DISPLAY_PAYLOAD_VERSION
 /// autocrop) and the colour sliders' starting values in the header; its
 /// bg/sigma are irrelevant here since the stretch itself happens in the
 /// shader. `max_dim` caps the longer pixel-block edge.
+///
+/// `crop` is the owner's crop of the image (`crate::crop`): the frame is
+/// cut to it before the pre-stretch stages, exactly as Apply does
+/// (`processing::render_jpegs`), so the payload's size, statistics and
+/// histograms are those of the cropped frame.
 pub fn build_stretch_payload(
     fits_path: &Path,
     params: &StretchParams,
     max_dim: u32,
+    crop: Option<CropRect>,
 ) -> Result<Vec<u8>, String> {
     let start = std::time::Instant::now();
-    let payload = build_display_payload_from_fits(
-        fits_path,
-        &params.to_pipeline_config(),
+    // What processinator's `build_display_payload_from_fits` does, with
+    // the crop between the read and the rest
+    let image = read_fits(fits_path).map_err(|e| e.to_string())?;
+    let image = crate::crop::cut(image, crop)?;
+    let prepared = prepare(image, &params.to_pipeline_config());
+    let payload = build_display_payload(
+        &prepared,
         &DisplayPayloadOptions {
             max_dim: max_dim.max(1) as usize,
             hist_bins: HIST_BINS,
@@ -53,8 +65,7 @@ pub fn build_stretch_payload(
             green_removal: params.green_removal,
             saturation: params.saturation,
         },
-    )
-    .map_err(|e| e.to_string())?;
+    );
     log::info!(
         "stretch-data: {} bytes (max_dim {max_dim}) in {:?}",
         payload.len(),
@@ -121,7 +132,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.fits");
         write_fits(&field.data, &path).unwrap();
-        build_stretch_payload(&path, &StretchParams::default(), max_dim).unwrap()
+        build_stretch_payload(&path, &StretchParams::default(), max_dim, None).unwrap()
     }
 
     fn parse(payload: &[u8]) -> (serde_json::Value, usize) {

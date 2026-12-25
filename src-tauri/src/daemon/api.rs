@@ -117,7 +117,10 @@ impl ComponentLinks {
     fn from_rows(rows: Vec<crate::db::models::ImageComponent>) -> Self {
         let mut links = Self::default();
         for row in rows {
-            let feeds = links.of_component.entry(row.component_id.clone()).or_default();
+            let feeds = links
+                .of_component
+                .entry(row.component_id.clone())
+                .or_default();
             if !feeds.contains(&row.composite_id) {
                 feeds.push(row.composite_id.clone());
             }
@@ -773,6 +776,7 @@ pub(crate) async fn variant_response(
 
     let image_id = image.id.clone();
     let composite = crate::composite::is_composite(&image);
+    let crop = crate::crop::CropRect::of(&image).filter(|_| !composite);
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         log::debug!("image {image_id} has no HoardFS path");
         return not_found();
@@ -797,13 +801,32 @@ pub(crate) async fn variant_response(
         // routes must keep serving the bytes the signed digests describe;
         // they pick up new renditions through the re-sign path.
         if backfill && served.1 == Quality::Raw && quality != Quality::Raw {
-            match rt.block_on(hfs.generate_variants(&volume, &hfs_path)) {
-                Ok(made) if !made.is_empty() => {
+            // HoardFS's generator draws the whole frame (it is given bytes,
+            // not the image): an image the owner cropped is drawn here
+            let made = match crop {
+                Some(crop) if served.0.starts_with(b"SIMPLE") => {
+                    super::crop::store_default_renditions(
+                        &rt,
+                        &hfs,
+                        &volume,
+                        &hfs_path,
+                        &served.0,
+                        Some(crop),
+                    )
+                    .map(|()| true)
+                }
+                _ => rt
+                    .block_on(hfs.generate_variants(&volume, &hfs_path))
+                    .map(|made| !made.is_empty())
+                    .map_err(|e| e.to_string()),
+            };
+            match made {
+                Ok(true) => {
                     served = rt
                         .block_on(hfs.get_file_quality(&volume, &hfs_path, quality.clone()))
                         .map_err(|e| e.to_string())?;
                 }
-                Ok(_) => {}
+                Ok(false) => {}
                 Err(e) => log::warn!("rendition generation for {hfs_path}: {e}"),
             }
         }

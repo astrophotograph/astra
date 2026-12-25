@@ -594,6 +594,10 @@ async fn store_asset(
                 images::metadata.eq(Some(&metadata)),
                 images::summary.eq(&summary),
                 images::description.eq(&description),
+                // Other content: a crop was chosen on the pixels of the
+                // file before, and the renditions just made are of the
+                // whole of this one
+                images::crop_rect.eq(None::<String>),
                 images::updated_at.eq(chrono::Utc::now().naive_utc()),
             ))
             .execute(&mut conn)

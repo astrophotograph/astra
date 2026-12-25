@@ -395,6 +395,9 @@ pub async fn process_image(
     let volume = tenancy::volume_name(&user.user_id);
     let path_for_task = hfs_path.clone();
     let params_for_task = params.clone();
+    // The owner's crop is the image's, whatever is run over it: every
+    // form of Apply cuts the frame to it first
+    let crop = crate::crop::CropRect::of(&image);
     let result = tokio::task::spawn_blocking(move || {
         let hfs = hfs_arc
             .lock()
@@ -410,7 +413,7 @@ pub async fn process_image(
         }
 
         let processed = match (recipe, mtf) {
-            (Some(recipe), _) => processing::recipe_fits_bytes(bytes, recipe)?,
+            (Some(recipe), _) => processing::recipe_fits_bytes(bytes, recipe, crop)?,
             (None, Some(m)) => processing::stretch_fits_bytes(
                 bytes,
                 m.bg_percent,
@@ -419,10 +422,14 @@ pub async fn process_image(
                 m.saturation,
                 m.gradient,
                 m.contrast,
+                crop,
             )?,
-            (None, None) => {
-                processing::process_fits_bytes(bytes, &params_for_task, object_name.as_deref())?
-            }
+            (None, None) => processing::process_fits_bytes(
+                bytes,
+                &params_for_task,
+                object_name.as_deref(),
+                crop,
+            )?,
         };
 
         rt.block_on(hfs.add_variant(
@@ -489,6 +496,9 @@ pub async fn process_image(
                     "engine": "processinator-native",
                     "params": applied_for_row,
                     "recipe": recipe_for_row,
+                    // What the frame was cut to for this run (null: the
+                    // whole frame). The crop itself lives on the row
+                    "crop": crop,
                 }),
             );
         }
@@ -617,6 +627,7 @@ pub async fn stretch_data(
             .into_response();
     }
     let hfs_path = resolve_hfs_path(&image).unwrap_or_default();
+    let crop = crate::crop::CropRect::of(&image);
 
     // A trial preparation is read and checked here, before the cache is
     // consulted or anything is loaded: one that cannot be run is a 422.
@@ -668,10 +679,13 @@ pub async fn stretch_data(
                 &blake3::hash(&prep).to_hex()[..12]
             )
         } else {
+            // The owner's crop changes the planes and is not in the blob
             format!(
-                "\"sd{}-{blob}-{max_dim}{}\"",
+                "\"sd{}-{blob}-{max_dim}{}{}\"",
                 crate::stretch::display::PAYLOAD_VERSION,
-                if gradient { "" } else { "-g0" }
+                if gradient { "" } else { "-g0" },
+                crop.map(|c| format!("-c{}.{}.{}.{}", c.x, c.y, c.w, c.h))
+                    .unwrap_or_default()
             )
         }
     });
@@ -746,6 +760,7 @@ pub async fn stretch_data(
                         ..Default::default()
                     },
                     max_dim,
+                    crop,
                 )
             })?
         };
@@ -1002,7 +1017,7 @@ pub(crate) mod tests {
     }
 
     /// GET with extra request headers (conditional / encoding negotiation).
-    async fn get_with_headers(
+    pub(crate) async fn get_with_headers(
         router: &axum::Router,
         token: &str,
         uri: &str,
