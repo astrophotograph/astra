@@ -35,6 +35,19 @@ import { StretchPreview } from "@/components/StretchPreview";
 import { CompositeEditor } from "@/components/CompositeEditor";
 import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
 import { compositePrep, compositeView, isComposite } from "@/lib/composites";
+import { CropBar, CropOverlay } from "@/components/CropTool";
+import {
+  WHOLE,
+  frameSize,
+  isWholeFrame,
+  minFractions,
+  parseCropRect,
+  sameRect,
+  shownRegion,
+  toFrameRect,
+  type CropRect,
+  type Selection,
+} from "@/lib/crop";
 import { useSettings } from "@/hooks/useSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -57,6 +70,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
+  Crop,
   Edit,
   Eye,
   EyeOff,
@@ -159,6 +173,11 @@ export default function ImageViewerPage() {
   const [processingDialogOpen, setProcessingDialogOpen] = useState(false);
   const [detailsPanelOpen, setDetailsPanelOpen] = useState(true);
   const [liveStretch, setLiveStretch] = useState(false);
+  // The crop tool (web): the selection over the picture while it is open,
+  // in fractions of the picture
+  const [cropSelection, setCropSelection] = useState<Selection | null>(null);
+  const [cropBusy, setCropBusy] = useState(false);
+  const [cropError, setCropError] = useState<string | null>(null);
 
   // Zoom and pan state
   const [zoom, setZoom] = useState(1);
@@ -169,6 +188,23 @@ export default function ImageViewerPage() {
 
   const queryClient = useQueryClient();
   const { data: image, isLoading, error, refetch } = useImage(id || "");
+  // The image's frame and the part of it the picture shows: its crop when
+  // it has one (the daemon's pictures are already cut to it), else all
+  const cropFrame = useMemo(() => frameSize(image?.metadata), [image?.metadata]);
+  const cropRegion = useMemo(
+    () => cropFrame && shownRegion(cropFrame, parseCropRect(image?.crop_rect)),
+    [cropFrame, image?.crop_rect],
+  );
+  const isCropped = !!cropFrame && !!cropRegion && !isWholeFrame(cropRegion, cropFrame);
+  // The editors and the crop tool are not open together, and the tool
+  // does not follow to another image
+  useEffect(() => {
+    if (liveStretch) setCropSelection(null);
+  }, [liveStretch]);
+  useEffect(() => {
+    setCropSelection(null);
+    setCropError(null);
+  }, [id]);
   const updateImage = useUpdateImage();
   const deleteImage = useDeleteImage();
   const { equipmentSets } = useEquipment();
@@ -798,6 +834,35 @@ export default function ImageViewerPage() {
     }
   };
 
+  const startCrop = () => {
+    setLiveStretch(false);
+    resetZoom();
+    setCropError(null);
+    setCropSelection(WHOLE);
+  };
+
+  /** Set the image's crop (frame pixels) or remove it (null). The daemon
+   *  draws the picture again before it answers. */
+  const sendCrop = async (rect: CropRect | null) => {
+    if (!image) return;
+    setCropBusy(true);
+    setCropError(null);
+    try {
+      await imageApi.setCrop(image.id, rect);
+      toast.success(rect ? "Cropped" : "Crop removed");
+      setCropSelection(null);
+      await reloadServedPreview();
+    } catch (e) {
+      setCropError(
+        e instanceof HttpError && e.status === 429
+          ? "The server is busy with another run of yours; try again in a moment"
+          : "The crop was not applied: " + (e instanceof Error ? e.message : String(e)),
+      );
+    } finally {
+      setCropBusy(false);
+    }
+  };
+
   const handleAttachRendition = async (file: File) => {
     if (!image) return;
     setIsAttaching(true);
@@ -985,6 +1050,18 @@ export default function ImageViewerPage() {
               Colours
             </Button>
           )}
+          {!isTauri() && (!!image.processable || isComposite(image)) && cropRegion && (
+            <Button
+              variant={cropSelection ? "default" : "outline"}
+              size="sm"
+              onClick={() => (cropSelection ? setCropSelection(null) : startCrop())}
+              disabled={cropBusy}
+              title="Keep only part of the frame: trim a ragged or dark border"
+            >
+              <Crop className="w-4 h-4 mr-2" />
+              Crop
+            </Button>
+          )}
           {!isTauri() && (
             <>
               <input
@@ -1089,6 +1166,19 @@ export default function ImageViewerPage() {
       <div className="grid lg:grid-cols-3 gap-6 relative">
         {/* Image Display */}
         <div className={`${detailsPanelOpen ? "lg:col-span-2" : "lg:col-span-3"} space-y-2 transition-all`}>
+          {cropSelection && cropFrame && cropRegion && !liveStretch && (
+            <CropBar
+              rect={toFrameRect(cropSelection, cropRegion)}
+              frame={cropFrame}
+              hasCrop={isCropped}
+              changed={!sameRect(toFrameRect(cropSelection, cropRegion), cropRegion)}
+              busy={cropBusy}
+              error={cropError}
+              onApply={() => sendCrop(toFrameRect(cropSelection, cropRegion))}
+              onRemove={() => sendCrop(null)}
+              onCancel={() => setCropSelection(null)}
+            />
+          )}
           {liveStretch && isComposite(image) ? (
             <CompositeEditor
               imageId={image.id}
@@ -1201,8 +1291,16 @@ export default function ImageViewerPage() {
                       setImageDisplaySize({ width: img.clientWidth, height: img.clientHeight });
                     }}
                   />
+                  {cropSelection && cropRegion && (
+                    <CropOverlay
+                      selection={cropSelection}
+                      onChange={setCropSelection}
+                      min={minFractions(cropRegion)}
+                      disabled={cropBusy}
+                    />
+                  )}
                   {/* Object overlay — positioned directly over the img, scales with it */}
-                  {showObjectOverlay && plateSolveInfo && imageDisplaySize.width > 0 && (
+                  {showObjectOverlay && !cropSelection && plateSolveInfo && imageDisplaySize.width > 0 && (
                     <svg
                       className="absolute inset-0 w-full h-full pointer-events-none"
                       viewBox={`0 0 1000 ${1000 * imageDisplaySize.height / imageDisplaySize.width}`}
@@ -1505,7 +1603,16 @@ export default function ImageViewerPage() {
                             {imageW && imageH && (
                               <>
                                 <span className="text-muted-foreground">Resolution</span>
-                                <span>{imageW} × {imageH}</span>
+                                {isCropped && cropRegion ? (
+                                  <span>
+                                    {cropRegion.w} × {cropRegion.h}{" "}
+                                    <span className="text-muted-foreground">
+                                      (cropped from {imageW} × {imageH})
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span>{imageW} × {imageH}</span>
+                                )}
                               </>
                             )}
                           </div>

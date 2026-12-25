@@ -409,6 +409,12 @@ export const imageApi = {
     look: { view?: unknown; palette?: string; prep?: unknown },
   ) => invoke<Image>("render_composite", { id, ...look }),
 
+  /** Web: set the owner's crop of an image (a rectangle in pixels of its
+   *  frame, origin top left) or remove it (null). The daemon draws the
+   *  picture again and answers the image. */
+  setCrop: (id: string, rect: { x: number; y: number; w: number; h: number } | null) =>
+    invoke<Image>("set_image_crop", { id, rect }),
+
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),
 

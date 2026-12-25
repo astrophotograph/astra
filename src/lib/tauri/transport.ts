@@ -377,6 +377,11 @@ const WEB_ROUTES = {
       palette: a.palette,
       prep: a.prep,
     }).then(webThumbnail),
+  // The owner's crop of an image (`@/lib/crop`): a rectangle in pixels of
+  // its frame, or null to remove it. The daemon draws the picture again
+  // before it answers, with the image as it then is.
+  set_image_crop: (a: Args) =>
+    json<Image>("POST", `/api/images/${a.id}/crop`, a.rect ?? null).then(webThumbnail),
   regenerate_preview: async (a: Args) => {
     // Desktop Apply runs the MTF pipeline locally; on web the daemon runs
     // the same pipeline via the process endpoint's "mtf" method and
@@ -552,6 +557,7 @@ type InScopeCommand =
   | "get_processing_defaults"
   | "get_stretch_data"
   | "render_composite"
+  | "set_image_crop"
   | "regenerate_preview"
   | "attach_rendition"
   | "revert_rendition"
