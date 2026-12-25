@@ -33,6 +33,7 @@ import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
 import { StretchPreview } from "@/components/StretchPreview";
 import { CompositeEditor } from "@/components/CompositeEditor";
+import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
 import { compositeView, isComposite } from "@/lib/composites";
 import { useSettings } from "@/hooks/useSettings";
 import { Button } from "@/components/ui/button";
@@ -1304,6 +1305,12 @@ export default function ImageViewerPage() {
             )}
           </div>
           )}
+          {/* A composite's stacks, and a stack's composites */}
+          <ChannelStrip
+            components={image.components ?? []}
+            view={compositeView(image.metadata)}
+          />
+          <CompositeLinks compositeIds={image.component_of ?? []} />
         </div>
 
         {/* Panel Toggle */}

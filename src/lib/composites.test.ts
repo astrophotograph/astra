@@ -3,7 +3,9 @@ import type { Image } from "@/lib/tauri/commands";
 import {
   COMPOSITE_CONTENT_TYPE,
   compositeChannels,
+  channelColours,
   compositeView,
+  stackSummary,
   isComposite,
   tuckedImageIds,
   withoutTucked,
@@ -120,5 +122,48 @@ describe("compositeView", () => {
     expect(compositeView(null)).toBeUndefined();
     expect(compositeView(JSON.stringify({ FILTER: "H" }))).toBeUndefined();
     expect(compositeView("not json")).toBeUndefined();
+  });
+});
+
+describe("stackSummary", () => {
+  it("reads frames and sub-exposure in either stored form", () => {
+    expect(
+      stackSummary(
+        JSON.stringify({
+          IMGCOUNT: "Some(IntegerNumber(17))",
+          EXPTIME: "Some(RealFloatingNumber(90.0))",
+        }),
+      ),
+    ).toBe("17 × 90 s");
+    expect(
+      stackSummary(JSON.stringify({ stacked_frames: 120, exposure: 10 })),
+    ).toBe("120 × 10 s");
+    expect(stackSummary(JSON.stringify({ exposure: 0.5 }))).toBe("0.5 s");
+    expect(stackSummary(JSON.stringify({ stacked_frames: 30 }))).toBe(
+      "30 frames",
+    );
+  });
+
+  it("is null when the metadata says neither", () => {
+    expect(stackSummary(null)).toBeNull();
+    expect(stackSummary("not json")).toBeNull();
+    expect(stackSummary(JSON.stringify({ FILTER: "H" }))).toBeNull();
+  });
+});
+
+describe("channelColours", () => {
+  it("gives the colour of each channel that is switched on", () => {
+    expect(
+      channelColours({
+        channels: [
+          { id: "S", enabled: true, color: [1, 0, 0] },
+          { id: "H", enabled: false, color: [0, 1, 0] },
+          { id: "O", color: [0, 0, 1] },
+          { id: "X", enabled: true, color: [1, 2] },
+        ],
+      }),
+    ).toEqual({ S: [1, 0, 0], O: [0, 0, 1] });
+    expect(channelColours(undefined)).toEqual({});
+    expect(channelColours({ channels: "no" })).toEqual({});
   });
 });

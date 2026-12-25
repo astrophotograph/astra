@@ -62,3 +62,75 @@ export function compositeView(metadata: string | null | undefined): unknown {
     return undefined;
   }
 }
+
+/** A number from image metadata, in either stored form: a JSON number, or
+ *  a FITS card as the uploader records it (`Some(IntegerNumber(17))`). */
+function metadataNumber(
+  metadata: Record<string, unknown>,
+  keys: readonly string[],
+): number | null {
+  for (const key of keys) {
+    const value = metadata[key];
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+    if (typeof value === "string") {
+      const found = value.match(/-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?/);
+      if (found) return Number(found[0]);
+    }
+  }
+  return null;
+}
+
+/** What a stack is made of, for a caption: `17 × 90 s`, `90 s`, or null
+ *  when its metadata says neither. */
+export function stackSummary(
+  metadata: string | null | undefined,
+): string | null {
+  if (!metadata) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metadata);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const record = parsed as Record<string, unknown>;
+  const frames = metadataNumber(record, [
+    "stacked_frames",
+    "NCOMBINE",
+    "STACKCNT",
+    "IMGCOUNT",
+  ]);
+  const exposure = metadataNumber(record, ["exposure", "EXPTIME", "EXPOSURE"]);
+  const seconds =
+    exposure !== null && exposure > 0 ? `${+exposure.toFixed(1)} s` : null;
+  if (frames !== null && frames > 1)
+    return seconds ? `${frames} × ${seconds}` : `${frames} frames`;
+  return seconds;
+}
+
+/** The colour each channel is drawn in, from a composite's stored look. */
+export function channelColours(
+  view: unknown,
+): Record<string, [number, number, number]> {
+  const out: Record<string, [number, number, number]> = {};
+  const channels = (view as { channels?: unknown } | null | undefined)
+    ?.channels;
+  if (!Array.isArray(channels)) return out;
+  for (const channel of channels as {
+    id?: unknown;
+    color?: unknown;
+    enabled?: unknown;
+  }[]) {
+    const { id, color } = channel;
+    if (
+      typeof id === "string" &&
+      channel.enabled !== false &&
+      Array.isArray(color) &&
+      color.length === 3 &&
+      color.every((v) => typeof v === "number")
+    ) {
+      out[id] = color as [number, number, number];
+    }
+  }
+  return out;
+}
