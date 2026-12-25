@@ -6,6 +6,7 @@
  */
 
 import type { Image, Collection } from "@/lib/tauri/commands";
+import { shownSolve } from "./cropped-solve";
 
 /**
  * Footprint data for a single plate-solved image
@@ -40,7 +41,15 @@ export function getImageFootprint(
         ? JSON.parse(image.metadata)
         : image.metadata;
 
-    const plateSolve = metadata.plate_solve;
+    // The stored solution is of the whole frame; a cropped image's
+    // picture, and so its footprint, is the crop (`./cropped-solve`)
+    const plateSolve = image.crop_rect
+      ? shownSolve(metadata.plate_solve, {
+          metadata:
+            typeof image.metadata === "string" ? image.metadata : JSON.stringify(metadata),
+          crop_rect: image.crop_rect,
+        })
+      : metadata.plate_solve;
     if (!plateSolve) return null;
 
     // Extract center coordinates

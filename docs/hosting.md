@@ -413,6 +413,17 @@ recipe sent back runs on the image's crop as it is then.
   /api/push/images/{id}/asset` with other bytes) clears the crop: it was
   chosen on other pixels.
 
+**What is stored about the sky stays of the whole frame**: the plate
+solution (`metadata.plate_solve`) and the pixel position of each
+catalogue object (`annotations`) are not rewritten when a crop is set,
+changed or removed. The web app fits them to the crop where it reads
+them (`src/lib/cropped-solve.ts`: the size, field, reference pixel and
+centre of the solution, the same arithmetic as
+`composite::store::cropped_plate_solve`; object positions moved by the
+crop's corner), for the markers over the picture, the solution shown
+beside it and the footprint on sky maps. A client that reads
+`plate_solve` of an image with a `crop_rect` must do the same.
+
 Not cut: plate solving (the solution stays that of the whole frame), a
 composite's reading of its stacks (a stack's crop is the stack's
 picture, not the composite's: the components must stay the same size as

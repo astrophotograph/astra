@@ -503,3 +503,61 @@ describe("formatDuration", () => {
     expect(formatDuration(86460)).toBe("1d 1m");
   });
 });
+
+describe("getImageFootprint of a cropped image", () => {
+  /** A solved 6000 x 4000 stack at 3.6 arcsec a pixel, north up. */
+  const solved = (cropRect: string | null): Image =>
+    makeImage(
+      JSON.stringify({
+        NAXIS1: "Some(IntegerNumber(6000))",
+        NAXIS2: "Some(IntegerNumber(4000))",
+        plate_solve: {
+          center_ra: 60.0,
+          center_dec: 36.0,
+          pixel_scale: 3.6,
+          rotation: 0.0,
+          width_deg: 6.0,
+          height_deg: 4.0,
+          image_width: 6000,
+          image_height: 4000,
+          wcs: {
+            crpix: [3000.0, 2000.0],
+            crval: [60.0, 36.0],
+            cd: [
+              [-0.001, 0.0],
+              [0.0, -0.001],
+            ],
+            pixel_origin: "top-left",
+          },
+        },
+      }),
+      { crop_rect: cropRect },
+    );
+
+  it("is the solved frame without a crop", () => {
+    const footprint = getImageFootprint(solved(null));
+    expect(footprint?.centerRa).toBe(60.0);
+    expect(footprint?.centerDec).toBe(36.0);
+    expect(footprint?.widthDeg).toBe(6.0);
+    expect(footprint?.heightDeg).toBe(4.0);
+  });
+
+  it("is the crop when the image has one", () => {
+    // The right half of the frame
+    const footprint = getImageFootprint(solved('{"x":3000,"y":0,"w":3000,"h":4000}'));
+    expect(footprint?.widthDeg).toBeCloseTo(3.0, 9);
+    expect(footprint?.heightDeg).toBeCloseTo(4.0, 9);
+    // Its middle is 1500 px right of the frame's: west, so RA falls
+    const west = 1.5 / Math.cos((36 * Math.PI) / 180);
+    expect(footprint?.centerRa).toBeCloseTo(60.0 - west, 2);
+    expect(footprint?.centerDec).toBeCloseTo(36.0, 1);
+  });
+
+  it("reads an already-parsed metadata object the same way", () => {
+    const image = solved('{"x":3000,"y":0,"w":3000,"h":4000}');
+    const parsed = makeImage(JSON.parse(image.metadata as string), {
+      crop_rect: image.crop_rect,
+    });
+    expect(getImageFootprint(parsed)?.widthDeg).toBeCloseTo(3.0, 9);
+  });
+});
