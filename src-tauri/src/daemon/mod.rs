@@ -748,7 +748,7 @@ async fn init_backend(data_dir: &Path) -> Result<DaemonState, String> {
         oidc,
         limits,
         session_key,
-        processing: Default::default(),
+        processing: process::ProcessingLocks::from_env(),
         tetra3_db,
         tetra3_cache: Default::default(),
         uploads_dir,

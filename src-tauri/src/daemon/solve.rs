@@ -286,12 +286,9 @@ pub async fn plate_solve_image(
     let body = body.map(|Json(b)| b).unwrap_or_default();
 
     // One CPU-bound run per user at a time, shared with /process
-    let Some(_permit) = state.processing.try_acquire(&user.user_id) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "processing already in progress" })),
-        )
-            .into_response();
+    let _permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
 
     // Owner-scoped lookup: someone else's image id is indistinguishable

@@ -286,12 +286,9 @@ pub async fn set_crop(
     };
     // Drawing the picture again is a pipeline run: one per user at a
     // time, as for /process
-    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "processing already in progress" })),
-        )
-            .into_response();
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
     let rt = tokio::runtime::Handle::current();
     let task_state = state.clone();

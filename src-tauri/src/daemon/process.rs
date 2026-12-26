@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -33,16 +34,51 @@ use crate::db::tenancy;
 use crate::processing;
 use crate::python::image_process::ProcessingParams;
 
-/// Per-user in-flight processing registry. One entry per user currently
-/// processing; a second request 429s instead of queueing a second worker.
+/// Who may run a pipeline now: one run per user, and no more than a few
+/// on the whole server.
+///
+/// One entry per user currently processing; a second request of theirs
+/// 429s instead of queueing a second worker. On top of that the server
+/// has [`ProcessingLocks::slots`] slots for everyone: a run peaks above a
+/// gigabyte and pins the VM's cores for its whole length, so users are
+/// not stacked on each other without limit. A request that finds every
+/// slot taken waits a short while for one ([`ProcessingLocks::acquire`])
+/// before it is refused.
 ///
 /// It also counts the background passes (automation after an upload) that
 /// are queued or running, which wait for a slot here.
-#[derive(Clone, Default)]
-pub struct ProcessingLocks(
-    Arc<Mutex<HashSet<String>>>,
-    Arc<std::sync::atomic::AtomicUsize>,
-);
+#[derive(Clone)]
+pub struct ProcessingLocks {
+    held: Arc<Mutex<HashSet<String>>>,
+    background: Arc<std::sync::atomic::AtomicUsize>,
+    slots: Arc<tokio::sync::Semaphore>,
+    /// How many runs the server takes at once, all users together.
+    capacity: usize,
+    /// How long a request waits for one of them.
+    wait: Duration,
+}
+
+/// Runs at once on the whole server unless `ASTRA_PROCESSING_SLOTS` says
+/// otherwise: the production VM has two cores.
+pub const DEFAULT_SLOTS: usize = 2;
+/// How long a request waits for a slot unless
+/// `ASTRA_PROCESSING_WAIT_SECS` says otherwise: about half a run.
+pub const DEFAULT_SLOT_WAIT: Duration = Duration::from_secs(10);
+
+impl Default for ProcessingLocks {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_SLOTS, DEFAULT_SLOT_WAIT)
+    }
+}
+
+/// Why a processing slot was not given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Busy {
+    /// The user has a run of their own in flight (or waiting for a slot).
+    User,
+    /// Every slot of the server is taken by other runs.
+    Server,
+}
 
 /// A background pass that is queued or running; counted until dropped.
 pub struct BackgroundPass(Arc<std::sync::atomic::AtomicUsize>);
@@ -54,42 +90,138 @@ impl Drop for BackgroundPass {
 }
 
 impl ProcessingLocks {
+    /// `slots` runs at once on the whole server (at least one), and
+    /// requests that wait `wait` for one of them.
+    pub fn with_limits(slots: usize, wait: Duration) -> Self {
+        let capacity = slots.max(1);
+        Self {
+            held: Default::default(),
+            background: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(capacity)),
+            capacity,
+            wait,
+        }
+    }
+
+    /// The limits the environment names (`ASTRA_PROCESSING_SLOTS`,
+    /// `ASTRA_PROCESSING_WAIT_SECS`), else the defaults. A value that is
+    /// not a number (or a slot count of zero) is ignored.
+    pub fn from_env() -> Self {
+        let named = |name: &str| std::env::var(name).ok();
+        Self::from_settings(
+            named("ASTRA_PROCESSING_SLOTS").as_deref(),
+            named("ASTRA_PROCESSING_WAIT_SECS").as_deref(),
+        )
+    }
+
+    /// [`Self::from_env`] of the two values as text.
+    fn from_settings(slots: Option<&str>, wait_secs: Option<&str>) -> Self {
+        let number = |text: Option<&str>| text?.trim().parse::<u64>().ok();
+        let slots = number(slots)
+            .filter(|n| *n > 0)
+            .map_or(DEFAULT_SLOTS, |n| n as usize);
+        let wait = number(wait_secs).map_or(DEFAULT_SLOT_WAIT, Duration::from_secs);
+        Self::with_limits(slots, wait)
+    }
+
+    /// How many runs the server takes at once.
+    pub fn slots(&self) -> usize {
+        self.capacity
+    }
+
     /// Count a background pass from now until the handle is dropped.
     pub fn background_pass(&self) -> BackgroundPass {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        BackgroundPass(self.1.clone())
+        self.background
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BackgroundPass(self.background.clone())
     }
 
     /// Background passes queued or running, for every user.
     pub fn background_passes(&self) -> usize {
-        self.1.load(std::sync::atomic::Ordering::SeqCst)
+        self.background.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Acquire the user's slot; None when a run is already in flight.
-    pub fn try_acquire(&self, user_id: &str) -> Option<ProcessingPermit> {
-        let mut held = self.0.lock().expect("processing lock poisoned");
+    /// The user's own slot, or None when a run of theirs is in flight.
+    fn user_slot(&self, user_id: &str) -> Option<UserSlot> {
+        let mut held = self.held.lock().expect("processing lock poisoned");
         if !held.insert(user_id.to_string()) {
             return None;
         }
-        Some(ProcessingPermit {
-            locks: self.clone(),
+        Some(UserSlot {
+            held: self.held.clone(),
             user_id: user_id.to_string(),
         })
     }
+
+    /// A slot for a run of this user's, here and now: None when a run of
+    /// theirs is in flight or the server is full. For callers that poll
+    /// (background passes); a request waits with [`Self::acquire`].
+    pub fn try_acquire(&self, user_id: &str) -> Option<ProcessingPermit> {
+        let user = self.user_slot(user_id)?;
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        Some(ProcessingPermit { user, _slot: slot })
+    }
+
+    /// A slot for a run of this user's. Refused at once when a run of
+    /// theirs is in flight; when it is the server that is full, waits for
+    /// a slot for as long as these locks allow and is refused after that.
+    ///
+    /// The user's own slot is held while waiting (a second request of
+    /// theirs is refused meanwhile) and given back if the wait ends
+    /// without a slot or the request goes away.
+    pub async fn acquire(&self, user_id: &str) -> Result<ProcessingPermit, Busy> {
+        let user = self.user_slot(user_id).ok_or(Busy::User)?;
+        match tokio::time::timeout(self.wait, self.slots.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => Ok(ProcessingPermit { user, _slot: slot }),
+            _ => Err(Busy::Server),
+        }
+    }
 }
 
-/// RAII slot handle — releases the user's slot on drop (including panics
-/// and early returns).
-pub struct ProcessingPermit {
-    locks: ProcessingLocks,
+/// A user's own slot — given back on drop.
+struct UserSlot {
+    held: Arc<Mutex<HashSet<String>>>,
     user_id: String,
 }
 
-impl Drop for ProcessingPermit {
+impl Drop for UserSlot {
     fn drop(&mut self) {
-        if let Ok(mut held) = self.locks.0.lock() {
+        if let Ok(mut held) = self.held.lock() {
             held.remove(&self.user_id);
         }
+    }
+}
+
+/// RAII slot handle — releases the user's slot and the server's on drop
+/// (including panics and early returns).
+pub struct ProcessingPermit {
+    #[allow(dead_code)]
+    user: UserSlot,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// The answer to a request that got no slot: 429 either way, saying which
+/// (`reason`: `user_busy` or `server_busy`). A full server also says when
+/// to come back.
+pub(crate) fn busy_response(busy: Busy) -> Response {
+    match busy {
+        Busy::User => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({
+                "error": "processing already in progress",
+                "reason": "user_busy",
+            })),
+        )
+            .into_response(),
+        Busy::Server => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, HeaderValue::from_static("10"))],
+            Json(serde_json::json!({
+                "error": "the server is busy processing other images: try again in a moment",
+                "reason": "server_busy",
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -339,12 +471,9 @@ pub async fn process_image(
 
     // One run per user at a time — the permit lives until this handler
     // returns, covering the fetch + pipeline + store sequence
-    let Some(_permit) = state.processing.try_acquire(&user.user_id) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "processing already in progress" })),
-        )
-            .into_response();
+    let _permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return busy_response(busy),
     };
 
     // Owner-scoped lookup: someone else's image id is indistinguishable
@@ -717,12 +846,9 @@ pub async fn stretch_data(
 
     // Payload generation is seconds-scale CPU — share the per-user slot
     // with /process so one user can't stack pipeline runs on the VM
-    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({ "error": "processing already in progress" })),
-        )
-            .into_response();
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return busy_response(busy),
     };
 
     let accepts_gzip = headers
@@ -1247,13 +1373,161 @@ pub(crate) mod tests {
         assert!(err["error"].as_str().unwrap().contains("original"), "{err}");
     }
 
+    #[tokio::test]
+    async fn the_server_takes_only_so_many_runs_at_once() {
+        let short = Duration::from_millis(40);
+        let locks = ProcessingLocks::with_limits(2, short);
+        assert_eq!(locks.slots(), 2);
+        let alice = locks.acquire("alice").await.unwrap();
+        let bob = locks.acquire("bob").await.unwrap();
+
+        // A third user: nothing here and now, and nothing after the wait
+        assert!(locks.try_acquire("carol").is_none());
+        let asked = std::time::Instant::now();
+        assert_eq!(locks.acquire("carol").await.err(), Some(Busy::Server));
+        assert!(asked.elapsed() >= short, "waited for a slot first");
+        // A user's own second run is refused at once, full server or not
+        let asked = std::time::Instant::now();
+        assert_eq!(locks.acquire("alice").await.err(), Some(Busy::User));
+        assert!(asked.elapsed() < short);
+
+        // Being refused left nothing held: a slot that frees is carol's
+        drop(bob);
+        let carol = locks.acquire("carol").await.unwrap();
+        assert!(locks.try_acquire("bob").is_none(), "full again");
+        // Every permit gives both of its slots back, however it ends
+        drop(alice);
+        let panicked = {
+            let locks = locks.clone();
+            tokio::spawn(async move {
+                let _permit = locks.acquire("dave").await.unwrap();
+                panic!("a run that dies");
+            })
+            .await
+        };
+        assert!(panicked.is_err());
+        drop(carol);
+        let all: Vec<_> = ["alice", "dave"]
+            .iter()
+            .map(|user| locks.try_acquire(user).expect("free again"))
+            .collect();
+        assert_eq!(all.len(), 2);
+        assert!(locks.try_acquire("carol").is_none());
+
+        // Never fewer than one slot
+        assert_eq!(ProcessingLocks::with_limits(0, short).slots(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_slot_that_frees_up() {
+        let locks = ProcessingLocks::with_limits(1, Duration::from_secs(30));
+        let alice = locks.acquire("alice").await.unwrap();
+        let waiting = {
+            let locks = locks.clone();
+            tokio::spawn(async move { locks.acquire("bob").await.map(|_permit| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished(), "bob waits while alice runs");
+        // While bob waits, a second request of bob's is his own run
+        assert_eq!(locks.acquire("bob").await.err(), Some(Busy::User));
+        drop(alice);
+        assert_eq!(waiting.await.unwrap(), Ok(()));
+        // And bob's permit, dropped with his task, left the server free
+        assert!(locks.try_acquire("alice").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_that_goes_away_holds_nothing() {
+        let locks = ProcessingLocks::with_limits(1, Duration::from_secs(30));
+        let alice = locks.acquire("alice").await.unwrap();
+        // Bob's request is dropped mid-wait (the client went away)
+        let gone = tokio::time::timeout(Duration::from_millis(30), locks.acquire("bob")).await;
+        assert!(gone.is_err());
+        drop(alice);
+        assert!(locks.try_acquire("bob").is_some());
+    }
+
+    #[test]
+    fn the_limits_come_from_the_environment_when_it_names_them() {
+        let limits = |slots, wait| {
+            let locks = ProcessingLocks::from_settings(slots, wait);
+            (locks.slots(), locks.wait)
+        };
+        assert_eq!(limits(None, None), (DEFAULT_SLOTS, DEFAULT_SLOT_WAIT));
+        assert_eq!(limits(Some("4"), Some(" 3 ")), (4, Duration::from_secs(3)));
+        // No waiting at all is a choice; no slots at all is not
+        assert_eq!(
+            limits(Some("0"), Some("0")),
+            (DEFAULT_SLOTS, Duration::ZERO)
+        );
+        assert_eq!(
+            limits(Some("many"), Some("-1")),
+            (DEFAULT_SLOTS, DEFAULT_SLOT_WAIT)
+        );
+        assert_eq!(ProcessingLocks::default().slots(), DEFAULT_SLOTS);
+    }
+
+    /// A third user's request, with the server's slots all taken by two
+    /// others: refused after the wait, told why and when to come back,
+    /// and served once a slot is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_beyond_the_servers_slots_is_429_until_one_frees() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let full = Arc::new(DaemonState {
+            db: state.db.clone(),
+            hoardfs: state.hoardfs.clone(),
+            oidc: None,
+            limits: Default::default(),
+            session_key: [7u8; 32],
+            processing: ProcessingLocks::with_limits(2, Duration::from_millis(40)),
+            tetra3_db: None,
+            tetra3_cache: Default::default(),
+            uploads_dir: state.uploads_dir.clone(),
+            handles: Default::default(),
+            signer: None,
+            mailer: Arc::new(crate::mail::LogMailer::default()),
+            magic: Default::default(),
+        });
+        let router = crate::daemon::router(full.clone());
+        let others = [
+            full.processing.try_acquire("bob").unwrap(),
+            full.processing.try_acquire("carol").unwrap(),
+        ];
+
+        for (method, uri) in [
+            ("POST", format!("/api/images/{}/process", img.id)),
+            ("GET", format!("/api/images/{}/stretch-data", img.id)),
+            ("POST", format!("/api/images/{}/plate-solve", img.id)),
+        ] {
+            let (status, headers, body) = request(&router, method, &alice, &uri, None).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+            assert_eq!(json(&body)["reason"], "server_busy", "{uri}");
+            assert_eq!(headers.get(header::RETRY_AFTER).unwrap(), "10", "{uri}");
+            // Nothing of alice's is left held by the refusal
+            assert!(!full.processing.held.lock().unwrap().contains("alice"));
+        }
+
+        drop(others);
+        let (status, _, body) = request(
+            &router,
+            "POST",
+            &alice,
+            &format!("/api/images/{}/process", img.id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        // The run gave its slots back
+        assert_eq!(full.processing.slots.available_permits(), 2);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_run_from_same_user_is_429() {
         let (state, _tmp, alice, _bob, img) = seeded().await;
         let router = crate::daemon::router(state.clone());
 
         let _held = state.processing.try_acquire("alice").unwrap();
-        let (status, _, _) = request(
+        let (status, headers, body) = request(
             &router,
             "POST",
             &alice,
@@ -1262,6 +1536,9 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json(&body)["error"], "processing already in progress");
+        assert_eq!(json(&body)["reason"], "user_busy");
+        assert!(headers.get(header::RETRY_AFTER).is_none());
 
         // Slot frees on drop
         drop(_held);

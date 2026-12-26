@@ -51,14 +51,6 @@ fn unprocessable(error: &str, message: String) -> Response {
         .into_response()
 }
 
-fn busy() -> Response {
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        Json(serde_json::json!({ "error": "processing already in progress" })),
-    )
-        .into_response()
-}
-
 fn error_response(context: &str, error: CompositeError) -> Response {
     match error {
         CompositeError::NotFound => not_found(),
@@ -97,8 +89,9 @@ pub async fn create_composite(
         Ok(prep) => prep,
         Err(refusal) => return refusal,
     };
-    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
-        return busy();
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
     let rt = tokio::runtime::Handle::current();
     let task_state = state.clone();
@@ -177,8 +170,9 @@ pub async fn render_composite(
         Ok(prep) => prep,
         Err(refusal) => return refusal,
     };
-    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
-        return busy();
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
     let rt = tokio::runtime::Handle::current();
     let task_state = state.clone();
@@ -202,8 +196,9 @@ pub async fn align_composite(
     user: AuthedUser,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(permit) = state.processing.try_acquire(&user.user_id) else {
-        return busy();
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
     let rt = tokio::runtime::Handle::current();
     let task_state = state.clone();

@@ -12,7 +12,7 @@
 
 import { invoke } from "./transport";
 
-export { DesktopOnlyError, HttpError, isTauri, listen } from "./transport";
+export { DesktopOnlyError, HttpError, isServerBusy, isTauri, listen } from "./transport";
 
 // =============================================================================
 // Types

@@ -61,6 +61,18 @@ dedicated VM with egress filtering so a compromise can't move laterally.
   plus `ASTRA_MAIL_FROM`) enables magic-link sign-in emails; without it
   the daemon logs the message it would have sent (see "Magic-link
   sign-in" below).
+- Pipeline runs are limited: one at a time per user, and
+  `ASTRA_PROCESSING_SLOTS` (default 2) at a time on the whole server, all
+  users together. A run peaks above a gigabyte on a 26 MP frame and pins
+  the cores for its length, so size the slots to the machine. Everything
+  that reads an original and computes takes a slot: `/process`,
+  `/stretch-data`, `/plate-solve`, `/crop`, the rendition routes, the
+  composite routes and the composite automation after an upload. A
+  request that finds the server full waits up to
+  `ASTRA_PROCESSING_WAIT_SECS` (default 10) for a slot, then gets 429
+  with `Retry-After` and `"reason": "server_busy"`; a second run of the
+  caller's own gets 429 with `"reason": "user_busy"` at once. Background
+  passes wait their turn without a deadline of this kind.
 
 ## Public surface
 
@@ -383,7 +395,7 @@ clearing moves `updated_at`.
 | 422 `not_croppable` | neither a FITS image the server can process nor a composite: nothing to draw again from |
 | 422 `invalid_crop` | not a rectangle, a side under 32 px, not inside the frame, or the frame's size is not in the metadata; `message` says which |
 | 422 (as `/process`) | the original FITS is not reachable from this server |
-| 429 | another run of the caller's is in flight; nothing is stored |
+| 429 | another run of the caller's is in flight (`reason: user_busy`), or the server's slots are all taken (`reason: server_busy`, see "Daemon requirements"); nothing is stored |
 
 **Everything that draws the image cuts the frame to it first**
 (`crop::cut`, between reading the file and running anything), so the

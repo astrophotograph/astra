@@ -19,6 +19,7 @@ import {
 import {
   HttpError,
   imageApi,
+  isServerBusy,
   isTauri,
   listen,
   plateSolveApi,
@@ -872,7 +873,9 @@ export default function ImageViewerPage() {
       return true;
     } catch (e) {
       toast.error(
-        e instanceof HttpError && e.status === 429
+        isServerBusy(e)
+          ? "The server is busy with other people's images; try again in a moment"
+          : e instanceof HttpError && e.status === 429
           ? "The server is busy with another render of yours; try again in a moment"
           : "Failed to render the composite: " + (e instanceof Error ? e.message : String(e)),
       );
@@ -902,7 +905,9 @@ export default function ImageViewerPage() {
       await reloadServedPreview();
     } catch (e) {
       setCropError(
-        e instanceof HttpError && e.status === 429
+        isServerBusy(e)
+          ? "The server is busy with other people's images; try again in a moment"
+          : e instanceof HttpError && e.status === 429
           ? "The server is busy with another run of yours; try again in a moment"
           : "The crop was not applied: " + (e instanceof Error ? e.message : String(e)),
       );

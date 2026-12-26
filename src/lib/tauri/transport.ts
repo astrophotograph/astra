@@ -88,6 +88,17 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
   return fetch(path, init);
 }
 
+/** Whether a refusal is the server saying its processing slots are all
+ *  taken by other runs (429 `reason: "server_busy"`), as against a run of
+ *  the caller's own being in flight (429 `reason: "user_busy"`). */
+export function isServerBusy(e: unknown): boolean {
+  return (
+    e instanceof HttpError &&
+    e.status === 429 &&
+    (e.body as { reason?: unknown } | null)?.reason === "server_busy"
+  );
+}
+
 async function fail(resp: Response): Promise<never> {
   let detail = `${resp.status} ${resp.statusText}`;
   let body: unknown;

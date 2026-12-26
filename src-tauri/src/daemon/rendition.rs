@@ -129,14 +129,6 @@ fn unprocessable(message: &str) -> Response {
         .into_response()
 }
 
-fn busy() -> Response {
-    (
-        StatusCode::TOO_MANY_REQUESTS,
-        Json(serde_json::json!({ "error": "processing already in progress" })),
-    )
-        .into_response()
-}
-
 /// Owner-scoped lookup: someone else's image id is indistinguishable from
 /// a missing one.
 async fn owned_image(state: &DaemonState, user_id: &str, id: &str) -> Result<Image, Response> {
@@ -330,8 +322,9 @@ pub async fn attach_rendition(
 
     // Same slot as the process route: never two writers on one user's
     // variants at once
-    let Some(_permit) = state.processing.try_acquire(&user.user_id) else {
-        return busy();
+    let _permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
 
     let image = match owned_image(&state, &user.user_id, &id).await {
@@ -456,8 +449,9 @@ pub async fn revert_rendition(
     Path(id): Path<String>,
 ) -> Response {
     let started = std::time::Instant::now();
-    let Some(_permit) = state.processing.try_acquire(&user.user_id) else {
-        return busy();
+    let _permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
     };
     let image = match owned_image(&state, &user.user_id, &id).await {
         Ok(image) => image,
