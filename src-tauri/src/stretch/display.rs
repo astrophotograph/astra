@@ -16,8 +16,8 @@
 use std::path::Path;
 
 use processinator::{
-    build_display_payload, build_display_payload_named, prepare, read_fits, DisplayPayloadOptions,
-    NamedPlane, PixelFormat,
+    build_display_payload, build_display_payload_named, prepare_with_bounds, read_fits,
+    DisplayPayloadOptions, NamedPlane, PixelFormat,
 };
 
 use crate::crop::CropRect;
@@ -36,7 +36,7 @@ pub const PAYLOAD_VERSION: u32 = processinator::display::DISPLAY_PAYLOAD_VERSION
 /// Build the live-stretch payload for a FITS file.
 ///
 /// `params` selects the pre-stretch pipeline stages (gradient removal,
-/// autocrop) and the colour sliders' starting values in the header; its
+/// colour calibration, autocrop) and the colour sliders' starting values in the header; its
 /// bg/sigma are irrelevant here since the stretch itself happens in the
 /// shader. `max_dim` caps the longer pixel-block edge.
 ///
@@ -55,7 +55,13 @@ pub fn build_stretch_payload(
     // the crop between the read and the rest
     let image = read_fits(fits_path).map_err(|e| e.to_string())?;
     let image = crate::crop::cut(image, crop)?;
-    let prepared = prepare(image, &params.to_pipeline_config());
+    // The steps before the stretch, in the order a recipe runs them
+    // (`processinator::prepare_recipe`): gradient removal, then colour
+    // calibration over the same interior
+    let (mut prepared, bounds) = prepare_with_bounds(image, &params.to_pipeline_config());
+    if params.color_calibration {
+        processinator::color_calibrate(&mut prepared, bounds);
+    }
     let payload = build_display_payload(
         &prepared,
         &DisplayPayloadOptions {

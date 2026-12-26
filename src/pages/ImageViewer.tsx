@@ -1243,6 +1243,7 @@ export default function ImageViewerPage() {
                       complete: lastStretch.complete,
                       view: lastStretch.values.view,
                       gradient: lastStretch.values.gradient,
+                      calibrate: webStretch?.values.calibrate,
                       contrast: lastStretch.values.contrast,
                     }
                   : undefined

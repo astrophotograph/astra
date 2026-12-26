@@ -26,6 +26,10 @@ pub struct StretchParams {
     pub green_removal: f64,
     /// Chroma scale around per-pixel luminance; 1.0 is a no-op.
     pub saturation: f64,
+    /// Background-neutralising colour calibration on the linear data, after
+    /// gradient removal (processinator `color_calibrate`). Off unless asked
+    /// for: the live editor's "Colour calibration" switch.
+    pub color_calibration: bool,
 }
 
 impl Default for StretchParams {
@@ -41,6 +45,7 @@ impl Default for StretchParams {
             autocrop: true,
             green_removal: lib.green_removal,
             saturation: lib.saturation,
+            color_calibration: false,
         }
     }
 }
@@ -59,6 +64,7 @@ impl StretchParams {
             },
             green_removal: self.green_removal,
             saturation: self.saturation,
+            color_calibration: self.color_calibration,
             ..Default::default()
         }
     }

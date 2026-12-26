@@ -362,11 +362,13 @@ const WEB_ROUTES = {
   // ---- live stretch (WebGL preview fed by the daemon) --------------------
   get_stretch_data: (a: Args) => {
     // gradient=0 is another payload (and another ETag): the steps before
-    // the stretch without gradient removal. prep is a composite's channels
+    // the stretch without gradient removal; calibrate=1 is another again,
+    // with colour calibration after it. prep is a composite's channels
     // prepared another way than stored, for the editor to try.
     const params = [
       a.maxDim ? `maxDim=${encodeURIComponent(String(a.maxDim))}` : "",
       a.gradient === false ? "gradient=0" : "",
+      a.calibrate === true ? "calibrate=1" : "",
       a.prep ? `prep=${encodeURIComponent(JSON.stringify(a.prep))}` : "",
     ].filter(Boolean);
     const q = params.length ? `?${params.join("&")}` : "";

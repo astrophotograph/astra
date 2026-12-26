@@ -35,7 +35,8 @@ export interface StepList {
   linkedNormalization: boolean;
   /** Steps before the stretch, as stored. A `gradient` step here is the
    *  editor's gradient switch: its numbers are kept, `enabled` is the
-   *  switch's. */
+   *  switch's. The same goes for a `colorCalibrate` step and the
+   *  calibration switch, when the editor owns it (`ownsCalibrate`). */
   before: RecipeStep[];
   /** Whether the stored stretch was a `view` step. A view is sent again as
    *  a view, even one the plain sliders could say. */
@@ -54,6 +55,9 @@ export interface EditorValues {
    *  saturation. */
   view: View;
   gradient: boolean;
+  /** The colour-calibration switch. It says something only while the
+   *  editor owns the step (`ownsCalibrate`). */
+  calibrate: boolean;
   contrast: number;
 }
 
@@ -72,8 +76,25 @@ export function defaultList(): StepList {
 
 /** Where the editor opens, and the list it carries. */
 export interface ListStart {
-  values: StretchStart;
+  /** `calibrate`: whether that run calibrated colour, where the editor's
+   *  switch can say so. */
+  values: StretchStart & { calibrate: boolean };
   list: StepList;
+}
+
+/**
+ * Whether the calibration switch owns the recipe's `colorCalibrate` step.
+ * The preview's payload is gradient removal, then calibration; a recipe
+ * that calibrates before a gradient step, or twice, is not that, so its
+ * steps are carried as they are and marked as missing from the preview.
+ */
+export function ownsCalibrate(list: Pick<StepList, "before">): boolean {
+  const at = list.before
+    .map((s, i) => (s.op === "colorCalibrate" ? i : -1))
+    .filter((i) => i >= 0);
+  if (at.length === 0) return true;
+  if (at.length > 1) return false;
+  return !list.before.slice(at[0] + 1).some((s) => s.op === "gradient");
 }
 
 /**
@@ -90,6 +111,9 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
   const before = recipe.steps.slice(0, at);
   let after = recipe.steps.slice(at + 1);
   const gradient = before.some((s) => s.op === "gradient" && s.enabled);
+  const calibrate =
+    ownsCalibrate({ before }) &&
+    before.some((s) => s.op === "colorCalibrate" && s.enabled);
 
   // The steps right after the stretch that the editor's sliders are: in the
   // order its canvas draws them, each at most once, switched on
@@ -117,6 +141,7 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
         saturation: tone.view.saturation,
         view: tone.view,
         gradient,
+        calibrate,
         contrast,
       },
       list: {
@@ -141,6 +166,7 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
       greenRemoval,
       saturation,
       gradient,
+      calibrate,
       contrast,
     },
     list: {
@@ -170,7 +196,7 @@ export function listStart(
   }
   return legacy
     ? {
-        values: legacy.values,
+        values: { ...legacy.values, calibrate: false },
         list: defaultList(),
         processedAt: legacy.processedAt,
       }
@@ -180,26 +206,71 @@ export function listStart(
 /** Whether the four sliders say the whole stretch: linked, no curves. */
 const isPlain = (view: View) => view.linked && !hasCurves(view);
 
-/** The steps before the stretch, with the gradient switch applied. */
-function beforeSteps(list: StepList, gradient: boolean): RecipeStep[] {
-  if (list.before.some((s) => s.op === "gradient")) {
-    // Every gradient step follows the switch; there is normally one
-    return list.before.map((s) =>
-      s.op === "gradient" ? { ...s, enabled: gradient } : s,
-    );
-  }
-  if (!gradient) return list.before;
-  // None stored and the switch is on: it goes first, or right after star
-  // white balance, which has to stay the first step
-  const step: RecipeStep = {
-    op: "gradient",
-    order: 2,
-    sigma: 2.5,
-    enabled: true,
-  };
-  const head = list.before[0]?.op === "whiteBalanceStars" ? 1 : 0;
-  return [...list.before.slice(0, head), step, ...list.before.slice(head)];
+/** A step before the stretch as the recipe has it, and where it is from. */
+interface BeforeItem {
+  step: RecipeStep;
+  /** The switch that owns it, when one does. */
+  owner: "gradient" | "calibrate" | null;
+  /** Its index in `list.before`; null for a step a switch added. */
+  stored: number | null;
 }
+
+/** The steps before the stretch, with the editor's two switches applied. */
+function beforeItems(
+  list: StepList,
+  values: Pick<EditorValues, "gradient" | "calibrate">,
+): BeforeItem[] {
+  const owned = ownsCalibrate(list);
+  const items: BeforeItem[] = list.before.map((step, stored) => {
+    // Every gradient step follows the switch; there is normally one
+    if (step.op === "gradient") {
+      return {
+        step: { ...step, enabled: values.gradient },
+        owner: "gradient",
+        stored,
+      };
+    }
+    if (step.op === "colorCalibrate" && owned) {
+      return {
+        step: { ...step, enabled: values.calibrate },
+        owner: "calibrate",
+        stored,
+      };
+    }
+    return { step, owner: null, stored };
+  });
+  if (values.gradient && !items.some((i) => i.owner === "gradient")) {
+    // None stored and the switch is on: it goes first, or right after star
+    // white balance, which has to stay the first step
+    const head = items[0]?.step.op === "whiteBalanceStars" ? 1 : 0;
+    items.splice(head, 0, {
+      step: { op: "gradient", order: 2, sigma: 2.5, enabled: true },
+      owner: "gradient",
+      stored: null,
+    });
+  }
+  if (
+    owned &&
+    values.calibrate &&
+    !items.some((i) => i.owner === "calibrate")
+  ) {
+    // After the gradient steps, as the payload has it; with none, where a
+    // gradient step would go
+    const last = items.map((i) => i.owner).lastIndexOf("gradient");
+    const head = items[0]?.step.op === "whiteBalanceStars" ? 1 : 0;
+    items.splice(last >= 0 ? last + 1 : head, 0, {
+      step: { op: "colorCalibrate", enabled: true },
+      owner: "calibrate",
+      stored: null,
+    });
+  }
+  return items;
+}
+
+const beforeSteps = (
+  list: StepList,
+  values: Pick<EditorValues, "gradient" | "calibrate">,
+): RecipeStep[] => beforeItems(list, values).map((i) => i.step);
 
 /** The steps the editor's own controls make, from the stretch on. */
 function editorSteps(list: StepList, values: EditorValues): RecipeStep[] {
@@ -252,7 +323,7 @@ export function recipeFromList(list: StepList, values: EditorValues): Recipe {
     autocrop: list.autocrop,
     linkedNormalization: list.linkedNormalization,
     steps: [
-      ...beforeSteps(list, values.gradient),
+      ...beforeSteps(list, values),
       ...editorSteps(list, values),
       ...list.after,
     ],
@@ -347,9 +418,9 @@ function detail(step: RecipeStep): string {
 
 /**
  * The recipe as rows, in order, for showing. The payload the canvas draws
- * was made with gradient removal and nothing else before the stretch, so
- * any other step before the stretch is not in the preview; after the
- * stretch, only the editor's own steps are.
+ * was made with the steps the editor's two switches own, gradient removal
+ * and colour calibration, so any other step before the stretch is not in
+ * the preview; after the stretch, only the editor's own steps are.
  */
 export function rows(list: StepList, values: EditorValues): StepRow[] {
   const row = (
@@ -369,8 +440,8 @@ export function rows(list: StepList, values: EditorValues): StepRow[] {
     can: { toggle: false, remove: false, up: false, down: false },
   });
   const all = [
-    ...beforeSteps(list, values.gradient).map((s) =>
-      row("before", s, s.op === "gradient"),
+    ...beforeItems(list, values).map((i) =>
+      row("before", i.step, i.owner !== null),
     ),
     ...editorSteps(list, values).map((s) =>
       row(s.op === "stretch" || s.op === "view" ? "stretch" : "after", s, true),
@@ -454,6 +525,7 @@ function fresh(op: AddableOp): RecipeStep {
 export interface ListEdit {
   list: StepList;
   gradient: boolean;
+  calibrate: boolean;
   greenRemoval: number;
   saturation: number;
   contrast: number;
@@ -466,7 +538,7 @@ type Place =
   | { group: "after"; at: number };
 
 function place(list: StepList, values: EditorValues, index: number): Place {
-  const before = beforeSteps(list, values.gradient).length;
+  const before = beforeSteps(list, values).length;
   if (index < before) return { group: "before", at: index };
   if (index === before) return { group: "stretch" };
   return { group: "after", at: index - before - 1 };
@@ -511,6 +583,7 @@ function resplit(
   return {
     list: { ...list, after },
     gradient: values.gradient,
+    calibrate: values.calibrate,
     greenRemoval,
     saturation,
     contrast,
@@ -522,22 +595,7 @@ const countWith = (
   list: StepList,
   values: EditorValues,
   after: RecipeStep[],
-): number => beforeSteps(list, values.gradient).length + 1 + after.length;
-
-/** `list.before`'s index of the row at `at`, or "switch" for the gradient
- *  step, which the editor's switch owns. */
-function storedBefore(
-  list: StepList,
-  gradient: boolean,
-  at: number,
-): number | "switch" {
-  const shown = beforeSteps(list, gradient);
-  if (shown[at].op === "gradient") return "switch";
-  // A gradient step the switch added is in the rows and not in the list
-  const added = shown.length - list.before.length;
-  const head = list.before[0]?.op === "whiteBalanceStars" ? 1 : 0;
-  return added && at > head ? at - 1 : at;
-}
+): number => beforeSteps(list, values).length + 1 + after.length;
 
 /**
  * Switches row `index` on or off. Null when that row cannot be switched:
@@ -551,19 +609,23 @@ export function toggleStep(
   const at = place(list, values, index);
   const same = {
     gradient: values.gradient,
+    calibrate: values.calibrate,
     greenRemoval: values.view.greenRemoval,
     saturation: values.view.saturation,
     contrast: values.contrast,
   };
   if (at.group === "stretch") return null;
   if (at.group === "before") {
-    const stored = storedBefore(list, values.gradient, at.at);
-    if (stored === "switch")
+    const item = beforeItems(list, values)[at.at];
+    // The rows the switches own are the switches
+    if (item.owner === "gradient")
       return { ...same, list, gradient: !values.gradient };
-    const step = list.before[stored];
-    if (!step || step.op === "whiteBalanceStars") return null;
+    if (item.owner === "calibrate")
+      return { ...same, list, calibrate: !values.calibrate };
+    if (item.stored === null || item.step.op === "whiteBalanceStars")
+      return null;
     const before = list.before.map((s, i) =>
-      i === stored ? { ...s, enabled: !s.enabled } : s,
+      i === item.stored ? { ...s, enabled: !s.enabled } : s,
     );
     return { ...same, list: { ...list, before } };
   }

@@ -43,6 +43,7 @@ import {
   toggleStep,
   type ListEdit,
   type StepList,
+  ownsCalibrate,
 } from "@/lib/recipe/step-list";
 import {
   applyRequest,
@@ -79,6 +80,9 @@ interface StretchPreviewProps {
     view?: unknown;
     /** Whether that run removed the background gradient; absent means yes. */
     gradient?: boolean;
+    /** Whether that run calibrated colour before the stretch, where the
+     *  editor's switch can say so; absent means no. */
+    calibrate?: boolean;
     /** That run's contrast; absent or 1 means none. */
     contrast?: number;
   };
@@ -132,11 +136,20 @@ export function StretchPreview({
   // Background gradient removal. It happens before the stretch, in the
   // payload's own pixels, so changing it fetches another payload
   const [gradient, setGradient] = useState(lastUsed?.gradient ?? true);
+  // Colour calibration, the other step before the stretch with a switch:
+  // also in the payload's own pixels, also another payload. Web only (it is
+  // a step of the recipe the web editor sends), and off unless asked for
+  const [calibrate, setCalibrate] = useState(lastUsed?.calibrate ?? false);
   // Contrast is not in the view: the canvas draws it last, around the
   // picture's mean, and Apply sends it as a step after everything else
   const [contrast, setContrast] = useState(lastUsed?.contrast ?? 1);
   // The steps carried around the editor's own; null on the desktop
   const [list, setList] = useState<StepList | null>(steps ?? null);
+  // What the payload is asked for: the switch, while the editor owns the
+  // recipe's calibration step (a recipe that calibrates twice, or before a
+  // gradient step, is not what the payload can be; its steps are carried)
+  const ownsCalibration = !!list && ownsCalibrate(list);
+  const calibrating = calibrate && ownsCalibration;
   // The editor as it stands, for carrying over a payload change
   // The image whose payload the editor has shown: a later fetch for the
   // same image is the gradient switch, not a fresh start
@@ -167,14 +180,14 @@ export function StretchPreview({
     setPayload(null);
     setState(null);
     imageApi
-      .getStretchData(imageId, undefined, gradient)
+      .getStretchData(imageId, undefined, gradient, undefined, calibrating)
       .then((buf) => {
         if (cancelled) return;
         const parsed = parseDisplayPayload(buf);
         const start = startRef.current;
         const current = stateRef.current;
         if (current && loadedRef.current === imageId) {
-          // The gradient switch changed: same sliders and curves over the
+          // A switch before the stretch changed: same sliders and curves over the
           // new pixels. A linked stretch is solved again, because the
           // channels' statistics moved
           setState(
@@ -209,7 +222,7 @@ export function StretchPreview({
     return () => {
       cancelled = true;
     };
-  }, [imageId, gradient]);
+  }, [imageId, gradient, calibrating]);
 
   const channel =
     selected === "master"
@@ -243,6 +256,7 @@ export function StretchPreview({
     setSelected("master");
     setFromLast(false);
     setGradient(true);
+    setCalibrate(false);
     setContrast(1);
     // The defaults are the editor's own recipe: nothing carried
     setList((current) => (current ? defaultList() : null));
@@ -250,13 +264,14 @@ export function StretchPreview({
 
   // The list and the controls together are the recipe. An edit of the list
   // can hand a step to a slider or take one from it, so it sets both
-  const values = state ? { ...state, gradient, contrast } : null;
+  const values = state ? { ...state, gradient, calibrate, contrast } : null;
   const listRows = list && values ? rows(list, values) : null;
   const problem = list && values ? recipeProblem(list, values) : null;
   const edit = (change: ListEdit | null): boolean => {
     if (!change || !state) return false;
     setList(change.list);
     setGradient(change.gradient);
+    setCalibrate(change.calibrate);
     setContrast(change.contrast);
     if (
       change.greenRemoval !== state.view.greenRemoval ||
@@ -585,6 +600,22 @@ export function StretchPreview({
             </span>
           </Row>
 
+          {isColor && ownsCalibration && (
+            <Row label="Colour calibration">
+              <Switch
+                checked={calibrate}
+                onCheckedChange={setCalibrate}
+                disabled={disabled}
+                aria-label="Colour calibration"
+              />
+              <span className="text-xs text-muted-foreground">
+                {calibrate
+                  ? "The channels' backgrounds are made equal before the stretch."
+                  : "Off: the channels keep their own background levels."}
+              </span>
+            </Row>
+          )}
+
           <div className="flex items-center gap-2 ml-auto mt-auto">
             <Button
               variant="ghost"
@@ -611,6 +642,7 @@ export function StretchPreview({
                         recipe: recipeFromList(list, {
                           ...state,
                           gradient,
+                          calibrate,
                           contrast,
                         }),
                       }

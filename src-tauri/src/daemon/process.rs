@@ -571,6 +571,10 @@ pub struct StretchDataQuery {
     /// step, for the editor's gradient switch. Anything else, or absent,
     /// keeps it. A string, so `0`/`1` work as well as `false`/`true`.
     gradient: Option<String>,
+    /// `calibrate=1` (or `true`): colour calibration after the gradient
+    /// step, for the editor's colour-calibration switch. Anything else, or
+    /// absent, leaves it out, which is what an upload's own look does.
+    calibrate: Option<String>,
     /// A composite only: what to prepare each channel with for this
     /// payload, in place of what is stored (`metadata.composite.prep`,
     /// the same JSON). The composite editor tries settings with it;
@@ -601,6 +605,7 @@ pub async fn stretch_data(
         .unwrap_or(STRETCH_MAX_DIM_DEFAULT)
         .clamp(STRETCH_MAX_DIM_MIN, STRETCH_MAX_DIM_MAX);
     let gradient = !matches!(q.gradient.as_deref(), Some("0") | Some("false"));
+    let calibrate = matches!(q.calibrate.as_deref(), Some("1") | Some("true"));
 
     // Owner-scoped lookup, same as /process: someone else's image id is
     // indistinguishable from a missing one
@@ -651,7 +656,8 @@ pub async fn stretch_data(
 
     // The payload is a pure function of the FITS blob, the fixed prepare
     // config, the payload version (a browser must never parse a cached
-    // body of one version as another), max_dim and the gradient switch —
+    // body of one version as another), max_dim and the gradient and
+    // colour-calibration switches —
     // deliberately NOT keyed on the row's updated_at,
     // so an Apply (which bumps the row) can't invalidate a cached payload.
     // A conditional hit exits before any HoardFS or pipeline work; paired
@@ -663,8 +669,8 @@ pub async fn stretch_data(
     // channel is prepared with (`metadata.composite.prep`, or the trial
     // preparation of the request), which is not in the manifest, so that
     // is part of the key: a trial equal to what is stored is the same
-    // payload. The gradient switch of the request is not: it has no
-    // effect on a composite.
+    // payload. The gradient and calibration switches of the request are
+    // not: they have no effect on a composite.
     let crop_key = crop
         .map(|c| format!("-c{}.{}.{}.{}", c.x, c.y, c.w, c.h))
         .unwrap_or_default();
@@ -686,9 +692,10 @@ pub async fn stretch_data(
         } else {
             // The owner's crop changes the planes and is not in the blob
             format!(
-                "\"sd{}-{blob}-{max_dim}{}{}\"",
+                "\"sd{}-{blob}-{max_dim}{}{}{}\"",
                 crate::stretch::display::PAYLOAD_VERSION,
                 if gradient { "" } else { "-g0" },
+                if calibrate { "-k1" } else { "" },
                 crop_key
             )
         }
@@ -754,13 +761,15 @@ pub async fn stretch_data(
 
             // Same pipeline stages as Apply: StretchParams::default() has
             // gradient removal + autocrop on, and the gradient switch is the
-            // one Apply gets as `backgroundRemoval`; bg/sigma are irrelevant
+            // one Apply gets as `backgroundRemoval`; colour calibration is
+            // the recipe's `colorCalibrate` step; bg/sigma are irrelevant
             // here since the stretch itself happens in the shader
             processing::with_temp_fits(bytes, |tmp| {
                 crate::stretch::display::build_stretch_payload(
                     tmp,
                     &crate::stretch::StretchParams {
                         gradient_removal: gradient,
+                        color_calibration: calibrate,
                         ..Default::default()
                     },
                     max_dim,
@@ -1412,6 +1421,90 @@ pub(crate) mod tests {
         assert_eq!(recipe["steps"][0]["enabled"], false);
         let (_, _, off) = request(&router, "GET", &alice, &preview_uri, None).await;
         assert_ne!(on, off);
+    }
+
+    /// The editor's colour-calibration switch: `calibrate=1` is another
+    /// payload under another ETag, it is what a recipe's linear phase makes
+    /// for `gradient` then `colorCalibrate`, and it combines with the
+    /// gradient switch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_calibration_switch_reaches_the_payload() {
+        let (state, _tmp, alice, _bob, img) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        let uri = format!("/api/images/{}/stretch-data", img.id);
+        let etag_of = |headers: &HeaderMap| {
+            headers
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let (_, plain_headers, plain) = request(&router, "GET", &alice, &uri, None).await;
+        let (status, on_headers, on) =
+            request(&router, "GET", &alice, &format!("{uri}?calibrate=1"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(etag_of(&on_headers).ends_with("-k1\""));
+        assert_ne!(etag_of(&plain_headers), etag_of(&on_headers));
+        assert_ne!(
+            plain, on,
+            "calibration changes the pixels of a colour frame"
+        );
+        // `true` is the same switch; anything else, and absent, leave it out
+        let (_, h, _) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("{uri}?calibrate=true"),
+            None,
+        )
+        .await;
+        assert_eq!(etag_of(&h), etag_of(&on_headers));
+        let (_, h, body) =
+            request(&router, "GET", &alice, &format!("{uri}?calibrate=0"), None).await;
+        assert_eq!(etag_of(&h), etag_of(&plain_headers));
+        assert_eq!(body, plain);
+        // Both switches: gradient off, calibration on
+        let (_, h, both) = request(
+            &router,
+            "GET",
+            &alice,
+            &format!("{uri}?gradient=0&calibrate=1"),
+            None,
+        )
+        .await;
+        assert!(etag_of(&h).ends_with("-g0-k1\""));
+        assert_ne!(both, on);
+
+        // The payload's pixels are what the recipe's steps before the
+        // stretch make: Apply and the preview start from the same data
+        let recipe: processinator::Recipe = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "steps": [
+                { "op": "gradient" },
+                { "op": "colorCalibrate" },
+                { "op": "stretch", "algorithm": { "method": "mtf", "bgPercent": 0.15, "sigma": 3.0, "linked": true } },
+            ],
+        }))
+        .unwrap();
+        let wanted = processing::with_temp_fits(synthetic_fits(), |tmp| {
+            let image = processinator::read_fits(tmp).map_err(|e| e.to_string())?;
+            let prepared =
+                processinator::prepare_recipe(image, &recipe).map_err(|e| e.to_string())?;
+            Ok(processinator::build_display_payload(
+                &prepared,
+                &processinator::DisplayPayloadOptions {
+                    max_dim: STRETCH_MAX_DIM_DEFAULT as usize,
+                    hist_bins: 1 << 16,
+                    pixel_format: processinator::PixelFormat::F32,
+                    green_removal: processinator::PipelineConfig::default().green_removal,
+                    saturation: processinator::PipelineConfig::default().saturation,
+                },
+            ))
+        })
+        .unwrap();
+        assert_eq!(on, wanted, "the payload is the recipe's linear phase");
     }
 
     #[tokio::test(flavor = "multi_thread")]

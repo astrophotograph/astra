@@ -399,7 +399,17 @@ export const imageApi = {
     maxDim?: number,
     gradient?: boolean,
     prep?: unknown,
-  ) => invoke<ArrayBuffer>("get_stretch_data", { id, maxDim, gradient, prep }),
+    /** Web: with colour calibration after the gradient step (the live
+     *  stretch's calibration switch). Another payload, like `gradient`. */
+    calibrate?: boolean,
+  ) =>
+    invoke<ArrayBuffer>("get_stretch_data", {
+      id,
+      maxDim,
+      gradient,
+      prep,
+      calibrate,
+    }),
 
   /** Web: draw a composite again with this look (a stretchinator view, or
    *  a palette name) and replace its preview. `prep` sets what each

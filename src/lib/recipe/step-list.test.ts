@@ -8,6 +8,7 @@ import {
   listFromRecipe,
   listStart,
   moveStep,
+  ownsCalibrate,
   recipeFromList,
   recipeProblem,
   removeStep,
@@ -64,6 +65,7 @@ function untouched(recipe: Recipe): {
       sigma: v.sigma,
       view: (v.view as View) ?? plainView(v.greenRemoval, v.saturation),
       gradient: v.gradient,
+      calibrate: v.calibrate,
       contrast: v.contrast,
     },
   };
@@ -83,6 +85,7 @@ describe("recipeFromList makes the daemon's recipes", () => {
       sigma: c.sigma,
       view: (c.view as View | null) ?? plainView(c.greenRemoval, c.saturation),
       gradient: c.gradient,
+      calibrate: false,
       contrast: c.contrast,
     };
     expect(recipeFromList(defaultList(), values)).toEqual(
@@ -354,7 +357,8 @@ describe("rows", () => {
     ]);
     expect(got).toEqual([
       ["before", "gradient", true, true, true],
-      ["before", "colorCalibrate", true, false, false],
+      // The calibration switch's step: in the payload the canvas draws
+      ["before", "colorCalibrate", true, true, true],
       ["stretch", "stretch", true, true, true],
       ["after", "greenRemoval", true, true, true],
       ["after", "contrast", true, true, true],
@@ -393,6 +397,7 @@ function after(held: Held, edit: ListEdit | null): Held {
     values: {
       ...held.values,
       gradient: edit.gradient,
+      calibrate: edit.calibrate,
       contrast: edit.contrast,
       view: {
         ...held.values.view,
@@ -528,7 +533,7 @@ describe("switching a step off and on", () => {
       "contrast",
       "denoise (off)",
     ]);
-    expect(unseen(off)).toEqual(["colorCalibrate"]);
+    expect(unseen(off)).toEqual([]);
     const on = after(off, toggleStep(off.list, off.values, 5));
     expect(recipeFromList(on.list, on.values)).toEqual(stored);
   });
@@ -548,7 +553,7 @@ describe("switching a step off and on", () => {
     expect(off.values.view.saturation).toBe(1);
     // Contrast now sits after a step the slider cannot be before
     expect(off.values.contrast).toBe(1);
-    expect(unseen(off)).toEqual(["colorCalibrate", "contrast", "denoise"]);
+    expect(unseen(off)).toEqual(["contrast", "denoise"]);
     // Back on: the same recipe, and the sliders have their steps again
     const on = after(off, toggleStep(off.list, off.values, 3));
     expect(recipeFromList(on.list, on.values)).toEqual(stored);
@@ -563,14 +568,18 @@ describe("switching a step off and on", () => {
     expect(ops(off)[0]).toBe("gradient (off)");
   });
 
-  it("colour calibration can be switched off", () => {
+  it("the colour calibration row is the calibration switch", () => {
     const held = untouched(stored);
+    expect(held.values.calibrate).toBe(true);
     const off = after(held, toggleStep(held.list, held.values, 1));
+    expect(off.values.calibrate).toBe(false);
+    // The step stays where it was, switched off, as the gradient step does
     expect(ops(off).slice(0, 3)).toEqual([
       "gradient",
       "colorCalibrate (off)",
       "stretch",
     ]);
+    expect(off.list.before).toEqual(held.list.before);
     expect(unseen(off)).toEqual(["denoise"]);
   });
 
@@ -894,6 +903,105 @@ describe("every edit leaves a recipe the route accepts", () => {
       expect(rows(held.list, held.values).map((r) => r.step)).toEqual(
         sent.steps,
       );
+    }
+  });
+});
+
+describe("the colour calibration switch", () => {
+  const values = (calibrate: boolean): EditorValues => ({
+    bgPercent: 0.2,
+    sigma: 2.5,
+    view: plainView(0, 1),
+    gradient: true,
+    calibrate,
+    contrast: 1,
+  });
+
+  it("is off in a fresh editor, and on adds the step after gradient removal", () => {
+    const list = defaultList();
+    expect(ownsCalibrate(list)).toBe(true);
+    expect(recipeFromList(list, values(false)).steps.map((s) => s.op)).toEqual([
+      "gradient",
+      "stretch",
+    ]);
+    const on = recipeFromList(list, values(true));
+    expect(on.steps.map((s) => s.op)).toEqual([
+      "gradient",
+      "colorCalibrate",
+      "stretch",
+    ]);
+    expect(on.steps[1]).toEqual({ op: "colorCalibrate", enabled: true });
+    // The canvas draws it: the payload was asked for with calibration
+    expect(rows(list, values(true)).map((r) => r.previewed)).toEqual([
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("opens on what the stored recipe did", () => {
+    const on = listFromRecipe(
+      recipe([{ op: "gradient" }, { op: "colorCalibrate" }, stretch()]),
+    )!;
+    expect(on.values.calibrate).toBe(true);
+    const off = listFromRecipe(
+      recipe([
+        { op: "gradient" },
+        { op: "colorCalibrate", enabled: false },
+        stretch(),
+      ]),
+    )!;
+    expect(off.values.calibrate).toBe(false);
+    const none = listFromRecipe(recipe([{ op: "gradient" }, stretch()]))!;
+    expect(none.values.calibrate).toBe(false);
+  });
+
+  it("goes after star white balance when there is no gradient step", () => {
+    const start = listFromRecipe(
+      recipe([{ op: "whiteBalanceStars" }, stretch()]),
+    )!;
+    const sent = recipeFromList(start.list, {
+      ...values(true),
+      gradient: false,
+    });
+    expect(sent.steps.map((s) => s.op)).toEqual([
+      "whiteBalanceStars",
+      "colorCalibrate",
+      "stretch",
+    ]);
+    // And with the gradient switch on as well: gradient, then calibration
+    const both = recipeFromList(start.list, values(true));
+    expect(both.steps.map((s) => s.op)).toEqual([
+      "whiteBalanceStars",
+      "gradient",
+      "colorCalibrate",
+      "stretch",
+    ]);
+  });
+
+  it("does not own a recipe that calibrates before a gradient step, or twice", () => {
+    for (const before of [
+      [{ op: "colorCalibrate" }, { op: "gradient" }],
+      [{ op: "gradient" }, { op: "colorCalibrate" }, { op: "colorCalibrate" }],
+    ]) {
+      const stored = recipe([...before, stretch()]);
+      const held = untouched(stored);
+      expect(ownsCalibrate(held.list)).toBe(false);
+      // The switch says nothing; the steps are carried and say so
+      expect(held.values.calibrate).toBe(false);
+      expect(recipeFromList(held.list, held.values)).toEqual(stored);
+      expect(unseen(held)).toEqual(
+        before.filter((s) => s.op === "colorCalibrate").map((s) => s.op),
+      );
+      // Whatever the switch holds, the recipe is the stored one
+      expect(
+        recipeFromList(held.list, { ...held.values, calibrate: true }),
+      ).toEqual(stored);
+      // A carried calibration step still switches off in the list
+      const at = index(held, "colorCalibrate");
+      const off = after(held, toggleStep(held.list, held.values, at));
+      expect(ops(off)[at]).toBe("colorCalibrate (off)");
+      expect(off.values.calibrate).toBe(false);
     }
   });
 });

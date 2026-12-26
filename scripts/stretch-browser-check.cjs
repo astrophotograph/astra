@@ -465,7 +465,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   await open();
   check("a stored recipe opens with every step listed", JSON.stringify(await listed()) === JSON.stringify(carried.steps.map((s) => s.op)), JSON.stringify(await listed()));
   const marks = await steps.locator("li").evaluateAll((items) => items.filter((li) => li.innerText.includes("not in the preview")).map((li) => li.getAttribute("data-step")));
-  check("the steps the canvas does not draw say so, the switched-off one does not", JSON.stringify(marks) === JSON.stringify(["colorCalibrate", "denoise"]), JSON.stringify(marks));
+  check("the steps the canvas does not draw say so, the switched-off one does not", JSON.stringify(marks) === JSON.stringify(["denoise"]), JSON.stringify(marks));
   check("and the editor no longer says that run had steps it doesn't show", !(await bodyText()).includes("doesn't show"));
   await shot("7-step-list");
   body = await apply();
@@ -482,7 +482,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   const marked = async () => steps.locator("li").evaluateAll((items) => items.filter((li) => li.innerText.includes("not in the preview")).map((li) => li.getAttribute("data-step")));
   await open();
   await steps.getByLabel("Noise reduction on").click();
-  check("switching a carried step off leaves it listed, unmarked", JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate"]), JSON.stringify(await marked()));
+  check("switching a carried step off leaves it listed, unmarked", JSON.stringify(await marked()) === JSON.stringify([]), JSON.stringify(await marked()));
   body = await apply();
   check("and Apply sends it switched off, numbers kept",
     !!body && JSON.stringify(body.recipe.steps[5]) === JSON.stringify({ ...carried.steps[5], enabled: false }) && body.recipe.steps.length === 7,
@@ -492,7 +492,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   await steps.getByLabel("Add a step").selectOption("contrast");
   check("an added step goes last, and after steps the canvas does not draw it is not drawn either",
     JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "denoise", "starReduction", "contrast"])
-      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "denoise", "contrast"]),
+      && JSON.stringify(await marked()) === JSON.stringify(["denoise", "contrast"]),
     `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
   check("it has a field for its number", (await steps.getByLabel("Contrast: amount").inputValue()) === "1.2");
   await steps.getByLabel("Move Contrast up").click();
@@ -500,7 +500,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   await page.waitForTimeout(200);
   check("moved up to where the slider puts contrast, it is the slider's: drawn, and the slider reads it",
     JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction"])
-      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "denoise"])
+      && JSON.stringify(await marked()) === JSON.stringify(["denoise"])
       && (await bodyText()).includes("Contrast 1.20") && (await steps.getByLabel("Contrast: amount").count()) === 0,
     `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
   const colourfulness = async () => meanColour(await page.locator("canvas").screenshot(), 0, 1, true);
@@ -509,7 +509,7 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   await page.waitForTimeout(200);
   check("moved above saturation, contrast is still drawn and the saturation after it is not",
     JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "contrast", "saturation", "denoise", "starReduction"])
-      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "saturation", "denoise"]),
+      && JSON.stringify(await marked()) === JSON.stringify(["saturation", "denoise"]),
     `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
   const withoutSaturation = await colourfulness();
   check("the saturation slider went to 1 and the picture is less colourful, as 1.25 to 1 makes it", (await bodyText()).includes("Saturation 1.00") && withoutSaturation < withSaturation * 0.9,
@@ -548,6 +548,43 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   check("the mark goes once the recipe is another one", (await steps.locator('li[data-fault="true"]').count()) === 0);
   body = await apply();
   check("and Apply then goes through", !!body && JSON.stringify(ops(body.recipe)).includes("denoise(off)"), JSON.stringify(body && ops(body.recipe)));
+
+  // --- the colour calibration switch
+  metadata = {};
+  await open();
+  const calibrationSwitch = page.getByRole("switch", { name: "Colour calibration" });
+  check("the calibration switch opens off in a fresh editor", (await calibrationSwitch.getAttribute("aria-checked")) === "false");
+  payloadQueries.length = 0;
+  await calibrationSwitch.click();
+  await page.waitForSelector("canvas");
+  await page.waitForTimeout(400);
+  check("switching it on fetches the payload again, with calibration",
+    payloadQueries.length === 1 && payloadQueries[0].includes("calibrate=1") && !payloadQueries[0].includes("gradient=0"), JSON.stringify(payloadQueries));
+  check("the step is listed after gradient removal, as drawn",
+    JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation"]) && JSON.stringify(await marked()) === JSON.stringify([]),
+    `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
+  body = await apply();
+  check("and Apply sends it in the recipe",
+    !!body && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation"]),
+    JSON.stringify(body && ops(body.recipe)));
+  // A run stored with calibration opens with the switch on and that payload
+  metadata = { processing: { engine: "processinator-native", processed_at: "2026-12-19T22:00:00Z", recipe: carried } };
+  payloadQueries.length = 0;
+  await open();
+  check("a run stored with calibration opens with the switch on and asks for that payload",
+    (await calibrationSwitch.getAttribute("aria-checked")) === "true" && payloadQueries.length >= 1 && payloadQueries.every((q) => q.includes("calibrate=1")),
+    JSON.stringify(payloadQueries));
+  payloadQueries.length = 0;
+  await steps.getByLabel("Colour calibration on").click();
+  await page.waitForSelector("canvas");
+  await page.waitForTimeout(400);
+  check("its row in the list is the same switch: off there fetches the payload without it",
+    (await calibrationSwitch.getAttribute("aria-checked")) === "false" && payloadQueries.length === 1 && !payloadQueries[0].includes("calibrate"),
+    JSON.stringify(payloadQueries));
+  body = await apply();
+  check("and Apply keeps the step, switched off",
+    !!body && JSON.stringify(body.recipe.steps[1]) === JSON.stringify({ op: "colorCalibrate", enabled: false }),
+    JSON.stringify(body && body.recipe.steps[1]));
 
   // "Use defaults" is the editor's own recipe again
   await open();

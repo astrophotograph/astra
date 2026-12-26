@@ -216,10 +216,24 @@ changes.
     for this.)
   - Since the same change, a live-stretch Apply that fails for any reason
     leaves the editor open on what was asked for; it used to close.
-  - Still to do: colour calibration as a second switch with its own
-    payload (`stretch-data?calibrate=1`), so that it is drawn. Today a
-    `colorCalibrate` step can be switched off and on in the list and is
-    marked "not in the preview"; it cannot be added there.
+- The live stretch has a second switch over the steps before the stretch:
+  "Colour calibration" (since 2026-12-25, slice 3; web only, colour images,
+  off unless asked for). It is the recipe's `colorCalibrate` step, after
+  the gradient step: on, the step is added there (or kept, switched on);
+  off, a stored step stays with `"enabled": false`, as the gradient step
+  does. Like the gradient switch it changes the payload's own pixels, so
+  it fetches another payload: `stretch-data?calibrate=1` (ETag part `-k1`,
+  after `-g0`), built by `stretch::display::build_stretch_payload` with
+  `StretchParams.color_calibration`, which runs `color_calibrate` over the
+  interior after `prepare`. A route test holds that payload to
+  `processinator::prepare_recipe` for `gradient`, `colorCalibrate`: the
+  preview and Apply start from the same pixels. The step's row in the
+  list is the same switch and is no longer marked "not in the preview".
+  The switch owns the step only where the payload can say it
+  (`ownsCalibrate`): a recipe that calibrates twice, or before a gradient
+  step, keeps those steps as they are, marked, and shows no switch.
+  An earlier revision of this list said a `colorCalibrate` step was
+  carried and marked "not in the preview" and could not be added.
 - The live stretch has one switch over the steps before the stretch:
   "Remove gradient" (since 2026-12-19). Off, the `gradient` step stays in
   the recipe with `"enabled": false`, and the editor opens that way again.

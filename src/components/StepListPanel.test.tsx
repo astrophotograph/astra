@@ -71,6 +71,7 @@ function Panel({
     sigma: start.values.sigma,
     view: plainView(start.values.greenRemoval, start.values.saturation),
     gradient: start.values.gradient,
+    calibrate: start.values.calibrate,
     contrast: start.values.contrast,
   });
   const edit = (change: ListEdit | null) => {
@@ -79,6 +80,7 @@ function Panel({
     setValues((v) => ({
       ...v,
       gradient: change.gradient,
+      calibrate: change.calibrate,
       contrast: change.contrast,
       view: {
         ...v.view,
@@ -131,7 +133,7 @@ describe("the step list", () => {
     expect(listed()).toEqual(ops());
     expect(screen.getByText("Before the stretch")).toBeInTheDocument();
     expect(screen.getByText("After the stretch")).toBeInTheDocument();
-    expect(marked()).toEqual(["colorCalibrate", "denoise"]);
+    expect(marked()).toEqual(["denoise"]);
     // The sliders' steps say their numbers in words; the carried one after
     // the stretch has fields
     expect(screen.getByText("1.50")).toBeInTheDocument();
@@ -161,7 +163,7 @@ describe("the step list", () => {
       "denoise (off)",
     ]);
     expect(screen.getByLabelText("Noise reduction on")).not.toBeChecked();
-    expect(marked()).toEqual(["colorCalibrate"]);
+    expect(marked()).toEqual([]);
     fireEvent.click(screen.getByLabelText("Noise reduction on"));
     expect(sent).toEqual(stored);
   });
@@ -190,7 +192,7 @@ describe("the step list", () => {
       "denoise",
       "contrast",
     ]);
-    expect(marked()).toEqual(["colorCalibrate", "denoise", "contrast"]);
+    expect(marked()).toEqual(["denoise", "contrast"]);
     expect(sliders.contrast).toBe(1);
     expect(screen.getByLabelText("Contrast: amount")).toHaveValue(1.5);
     // The ends do not move further
