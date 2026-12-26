@@ -50,11 +50,15 @@ export class DesktopOnlyError extends Error {
 
 export class HttpError extends Error {
   readonly status: number;
+  /** The response's JSON body, when it had one: routes that refuse with
+   *  detail (`invalid_recipe` names the step) put it there. */
+  readonly body: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body?: unknown) {
     super(message);
     this.name = "HttpError";
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -86,13 +90,15 @@ async function send(method: string, path: string, body?: unknown): Promise<Respo
 
 async function fail(resp: Response): Promise<never> {
   let detail = `${resp.status} ${resp.statusText}`;
+  let body: unknown;
   try {
-    const body = (await resp.json()) as { error?: string };
-    if (body.error) detail = `${detail}: ${body.error}`;
+    body = await resp.json();
+    const error = (body as { error?: string } | null)?.error;
+    if (error) detail = `${detail}: ${error}`;
   } catch {
     // non-JSON error body; status line is enough
   }
-  throw new HttpError(resp.status, detail);
+  throw new HttpError(resp.status, detail, body);
 }
 
 async function json<T>(method: string, path: string, body?: unknown): Promise<T> {

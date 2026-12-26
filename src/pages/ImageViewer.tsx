@@ -32,6 +32,7 @@ import { isSolveWcs, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
 import { StretchPreview } from "@/components/StretchPreview";
+import type { StepFault } from "@/components/StepListPanel";
 import { CompositeEditor } from "@/components/CompositeEditor";
 import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
 import { compositePrep, compositeView, isComposite } from "@/lib/composites";
@@ -148,7 +149,7 @@ export default function ImageViewerPage() {
   // step when an Astra action would replace one (daemon answers 409)
   const [isAttaching, setIsAttaching] = useState(false);
   const renditionInputRef = useRef<HTMLInputElement>(null);
-  const [replaceExternalPrompt, setReplaceExternalPrompt] = useState<(() => Promise<void>) | null>(null);
+  const [replaceExternalPrompt, setReplaceExternalPrompt] = useState<(() => Promise<unknown>) | null>(null);
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [isLoadingImage, setIsLoadingImage] = useState(false);
   const [plateSolveDialogOpen, setPlateSolveDialogOpen] = useState(false);
@@ -174,6 +175,8 @@ export default function ImageViewerPage() {
   const [processingDialogOpen, setProcessingDialogOpen] = useState(false);
   const [detailsPanelOpen, setDetailsPanelOpen] = useState(true);
   const [liveStretch, setLiveStretch] = useState(false);
+  // What the route said when it refused the live stretch's recipe
+  const [stretchFault, setStretchFault] = useState<StepFault | null>(null);
   // The crop tool (web): the selection over the picture while it is open,
   // in fractions of the picture
   const [cropSelection, setCropSelection] = useState<Selection | null>(null);
@@ -804,23 +807,37 @@ export default function ImageViewerPage() {
     gradient?: boolean,
     contrast?: number,
     recipe?: unknown,
-  ) => {
-    if (!image) return;
+  ): Promise<boolean> => {
+    if (!image) return false;
     setIsRegenerating(true);
+    setStretchFault(null);
     toast.info("Regenerating preview...");
     try {
       await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe);
       toast.success("Preview regenerated");
       await reloadServedPreview();
+      return true;
     } catch (e) {
       if (e instanceof HttpError && e.status === 409 && !force) {
-        // An externally attached rendition is in the way: ask first
+        // An externally attached rendition is in the way: ask first. The
+        // editor closes, as it always has; the answer runs this again
         setReplaceExternalPrompt(
           () => () => handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, true, view, gradient, contrast, recipe),
         );
-        return;
+        return true;
+      }
+      const refused = e instanceof HttpError ? (e.body as { error?: string; message?: string; step?: number | null } | null) : null;
+      if (refused?.error === "invalid_recipe") {
+        // Nothing was applied. The editor stays open and marks the step
+        setStretchFault({
+          step: typeof refused.step === "number" ? refused.step : null,
+          message: refused.message ?? "The recipe was refused.",
+        });
+        toast.error("The recipe was refused: " + (refused.message ?? "invalid recipe"));
+        return false;
       }
       toast.error("Failed to regenerate preview: " + e);
+      return false;
     } finally {
       setIsRegenerating(false);
     }
@@ -1231,11 +1248,14 @@ export default function ImageViewerPage() {
                   : undefined
               }
               steps={stretchSteps}
+              fault={stretchFault}
               defaults={defaultStretch}
               isApplying={isRegenerating}
               onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast, recipe }) => {
-                await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast, recipe);
-                setLiveStretch(false);
+                // A run that failed leaves the editor open on what was
+                // asked for, so it can be changed and sent again
+                if (await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast, recipe))
+                  setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}
               onUnavailable={(reason) => {

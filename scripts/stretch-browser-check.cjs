@@ -83,7 +83,7 @@ const image = (metadata) => ({
 
 // The mean colour of a PNG screenshot's pixels that are not the black letterbox;
 // `from`..`to` picks a band of columns, as fractions of the width
-function meanColour(png, from = 0, to = 1) {
+function meanColour(png, from = 0, to = 1, chroma = false) {
   // Minimal PNG reader: 8-bit RGB or RGBA, no interlace (what Chromium writes)
   let at = 8;
   let width = 0, height = 0, type = 0;
@@ -119,8 +119,20 @@ function meanColour(png, from = 0, to = 1) {
       rows[y * stride + x] = (v + predicted) & 255;
     }
   }
-  const sum = [0, 0, 0];
   const x0 = Math.round(from * width), x1 = Math.round(to * width);
+  if (chroma) {
+    // How far apart a pixel's channels are, averaged: what saturation moves
+    // and the mean colour hardly shows
+    let spread = 0;
+    for (let y = 0; y < height; y++) {
+      for (let x = x0; x < x1; x++) {
+        const px = rows.subarray((y * width + x) * bpp, (y * width + x) * bpp + 3);
+        spread += Math.max(px[0], px[1], px[2]) - Math.min(px[0], px[1], px[2]);
+      }
+    }
+    return spread / ((x1 - x0) * height);
+  }
+  const sum = [0, 0, 0];
   for (let y = 0; y < height; y++) {
     for (let x = x0; x < x1; x++) for (let c = 0; c < 3; c++) sum[c] += rows[(y * width + x) * bpp + c];
   }
@@ -171,6 +183,8 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(String(error)));
   let metadata = {};
+  // When set, the next Apply is answered 422 `invalid_recipe` with this
+  let refusal = null;
   const posted = [];
   const payloadQueries = [];
   await context.route("**/*", (route) => {
@@ -187,6 +201,11 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
     }
     if (p === "/api/images/img-1/process") {
       posted.push(route.request().postDataJSON());
+      if (refusal) {
+        const answer = refusal;
+        refusal = null;
+        return send({ error: "invalid_recipe", ...answer }, 422);
+      }
       return send({ success: true, recipe: {} });
     }
     if (p.startsWith("/api/")) return send(route.request().method() === "GET" ? [] : {});
@@ -459,6 +478,77 @@ const fmt = (c) => c.map((v) => v.toFixed(1)).join(",");
   check("moving a slider adds its step to the list, before the carried ones", JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction"]), JSON.stringify(await listed()));
   body = await apply();
   check("and to the recipe", !!body && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction(off)"]) && Math.abs(body.contrast - 1.2) < 1e-9, JSON.stringify(body && ops(body.recipe)));
+  // --- editing the list
+  const marked = async () => steps.locator("li").evaluateAll((items) => items.filter((li) => li.innerText.includes("not in the preview")).map((li) => li.getAttribute("data-step")));
+  await open();
+  await steps.getByLabel("Noise reduction on").click();
+  check("switching a carried step off leaves it listed, unmarked", JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate"]), JSON.stringify(await marked()));
+  body = await apply();
+  check("and Apply sends it switched off, numbers kept",
+    !!body && JSON.stringify(body.recipe.steps[5]) === JSON.stringify({ ...carried.steps[5], enabled: false }) && body.recipe.steps.length === 7,
+    JSON.stringify(body && body.recipe.steps[5]));
+
+  await open();
+  await steps.getByLabel("Add a step").selectOption("contrast");
+  check("an added step goes last, and after steps the canvas does not draw it is not drawn either",
+    JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "denoise", "starReduction", "contrast"])
+      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "denoise", "contrast"]),
+    `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
+  check("it has a field for its number", (await steps.getByLabel("Contrast: amount").inputValue()) === "1.2");
+  await steps.getByLabel("Move Contrast up").click();
+  await steps.getByLabel("Move Contrast up").click();
+  await page.waitForTimeout(200);
+  check("moved up to where the slider puts contrast, it is the slider's: drawn, and the slider reads it",
+    JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "contrast", "denoise", "starReduction"])
+      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "denoise"])
+      && (await bodyText()).includes("Contrast 1.20") && (await steps.getByLabel("Contrast: amount").count()) === 0,
+    `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
+  const colourfulness = async () => meanColour(await page.locator("canvas").screenshot(), 0, 1, true);
+  const withSaturation = await colourfulness();
+  await steps.getByLabel("Move Contrast up").click();
+  await page.waitForTimeout(200);
+  check("moved above saturation, contrast is still drawn and the saturation after it is not",
+    JSON.stringify(await listed()) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "contrast", "saturation", "denoise", "starReduction"])
+      && JSON.stringify(await marked()) === JSON.stringify(["colorCalibrate", "saturation", "denoise"]),
+    `${JSON.stringify(await listed())} ${JSON.stringify(await marked())}`);
+  const withoutSaturation = await colourfulness();
+  check("the saturation slider went to 1 and the picture is less colourful, as 1.25 to 1 makes it", (await bodyText()).includes("Saturation 1.00") && withoutSaturation < withSaturation * 0.9,
+    `channel spread ${withoutSaturation.toFixed(2)} vs ${withSaturation.toFixed(2)} with saturation`);
+  await shot("8-step-list-edited");
+  body = await apply();
+  check("Apply sends the steps in the listed order, saturation with the number it had",
+    !!body && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "contrast", "saturation", "denoise", "starReduction(off)"])
+      && body.recipe.steps[4].amount === 1.2 && body.recipe.steps[5].amount === 1.25,
+    JSON.stringify(body && body.recipe.steps.slice(3, 6)));
+
+  await open();
+  const scales = steps.getByLabel("Noise reduction: scales");
+  await scales.fill("12");
+  check("a number out of range is marked in its field", (await scales.getAttribute("aria-invalid")) === "true" && (await steps.innerText()).includes("1 to 8"));
+  await scales.fill("6");
+  check("one in range is taken", (await scales.getAttribute("aria-invalid")) === "false");
+  await steps.getByLabel("Remove Star reduction").click();
+  body = await apply();
+  check("Apply sends the number that was accepted, and not the removed step",
+    !!body && body.recipe.steps[5].scales === 6 && JSON.stringify(ops(body.recipe)) === JSON.stringify(["gradient", "colorCalibrate", "stretch", "greenRemoval", "saturation", "denoise"]),
+    JSON.stringify(body && ops(body.recipe)));
+
+  // The route refuses the recipe: nothing is applied, the editor stays
+  await open();
+  refusal = { step: 5, message: "step 5 (denoise): threshold is not usable here" };
+  const sentBefore = posted.length;
+  await page.getByRole("button", { name: "Apply" }).click();
+  await page.waitForSelector('li[data-fault="true"]');
+  check("a refused recipe leaves the editor open", posted.length === sentBefore + 1 && (await page.locator("canvas").count()) === 1);
+  check("and marks the step at fault with what the route said",
+    (await steps.locator('li[data-fault="true"]').getAttribute("data-step")) === "denoise" && (await steps.innerText()).includes("threshold is not usable here"),
+    await steps.innerText());
+  await steps.getByLabel("Noise reduction on").click();
+  await page.waitForTimeout(200);
+  check("the mark goes once the recipe is another one", (await steps.locator('li[data-fault="true"]').count()) === 0);
+  body = await apply();
+  check("and Apply then goes through", !!body && JSON.stringify(ops(body.recipe)).includes("denoise(off)"), JSON.stringify(body && ops(body.recipe)));
+
   // "Use defaults" is the editor's own recipe again
   await open();
   await page.getByRole("button", { name: /defaults/i }).click();

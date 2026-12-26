@@ -17,7 +17,9 @@
 import type { View } from "stretchinator";
 import { hasCurves } from "@/lib/stretch/view-state";
 import {
+  MAX_RECIPE_STEPS,
   parseRecipe,
+  stepSchema,
   storedRecipe,
   stretchStart,
   type Recipe,
@@ -262,7 +264,8 @@ export function recipeFromList(list: StepList, values: EditorValues): Recipe {
   return parsed;
 }
 
-/** One row of the list as the editor shows it. */
+/** One row of the list as the editor shows it. Row `i` is step `i` of the
+ *  recipe Apply sends, which is also how the route names a step at fault. */
 export interface StepRow {
   group: "before" | "stretch" | "after";
   op: StepOp;
@@ -274,6 +277,15 @@ export interface StepRow {
   previewed: boolean;
   /** Whether one of the editor's own controls sets it. */
   editable: boolean;
+  /** The step itself, for a form over its numbers. */
+  step: RecipeStep;
+  /** What the list lets the user do with this row. */
+  can: {
+    toggle: boolean;
+    remove: boolean;
+    up: boolean;
+    down: boolean;
+  };
 }
 
 const LABELS: Record<StepOp, string> = {
@@ -353,8 +365,10 @@ export function rows(list: StepList, values: EditorValues): StepRow[] {
     // A switched-off step is not in the picture either way; do not flag it
     previewed: own || !step.enabled,
     editable: own,
+    step,
+    can: { toggle: false, remove: false, up: false, down: false },
   });
-  return [
+  const all = [
     ...beforeSteps(list, values.gradient).map((s) =>
       row("before", s, s.op === "gradient"),
     ),
@@ -363,4 +377,299 @@ export function rows(list: StepList, values: EditorValues): StepRow[] {
     ),
     ...list.after.map((s) => row("after", s, false)),
   ];
+  const firstAfter = all.findIndex((r) => r.group === "after");
+  return all.map((r, i) => ({
+    ...r,
+    can:
+      r.group === "after"
+        ? {
+            toggle: true,
+            remove: true,
+            up: i > firstAfter,
+            down: i < all.length - 1,
+          }
+        : {
+            // Star white balance is for raw frames and has to stay first:
+            // shown, not touched. The stretch is the one step a recipe
+            // cannot be without
+            toggle: r.group === "before" && r.op !== "whiteBalanceStars",
+            remove: false,
+            up: false,
+            down: false,
+          },
+  }));
+}
+
+// ── editing the list ────────────────────────────────────────────────────
+
+/** The steps that can be added after the stretch. */
+export const ADDABLE = [
+  "denoise",
+  "starReduction",
+  "curve",
+  "contrast",
+  "saturation",
+  "greenRemoval",
+] as const;
+export type AddableOp = (typeof ADDABLE)[number];
+
+/** The label a step goes by in the list. */
+export const stepLabel = (op: StepOp): string => LABELS[op];
+
+/**
+ * A step as it is added: processinator's defaults where the format has
+ * them, and for the three that are one required number, a value that does
+ * something visible.
+ */
+function fresh(op: AddableOp): RecipeStep {
+  switch (op) {
+    case "denoise":
+      return stepSchema.parse({ op });
+    case "starReduction":
+      return stepSchema.parse({ op });
+    case "curve":
+      return {
+        op,
+        points: [
+          [0, 0],
+          [1, 1],
+        ],
+        enabled: true,
+      };
+    case "contrast":
+      return { op, amount: 1.2, enabled: true };
+    case "saturation":
+      return { op, amount: 1.25, enabled: true };
+    case "greenRemoval":
+      return { op, amount: 0.5, enabled: true };
+  }
+}
+
+/**
+ * The list after an edit, and what the editor's own controls now hold: an
+ * edit can hand a step to a slider or take it from one. Switching the
+ * contrast row off, for one, leaves a switched-off `contrast` step in the
+ * carried steps and the slider at 1.
+ */
+export interface ListEdit {
+  list: StepList;
+  gradient: boolean;
+  greenRemoval: number;
+  saturation: number;
+  contrast: number;
+}
+
+/** Where row `index` sits. */
+type Place =
+  | { group: "before"; at: number }
+  | { group: "stretch" }
+  | { group: "after"; at: number };
+
+function place(list: StepList, values: EditorValues, index: number): Place {
+  const before = beforeSteps(list, values.gradient).length;
+  if (index < before) return { group: "before", at: index };
+  if (index === before) return { group: "stretch" };
+  return { group: "after", at: index - before - 1 };
+}
+
+/** Everything after the stretch, in order: the sliders' steps, then the
+ *  carried ones. */
+const afterSteps = (list: StepList, values: EditorValues): RecipeStep[] => [
+  ...editorSteps(list, values).slice(1),
+  ...list.after,
+];
+
+/**
+ * Splits the steps after the stretch again into the sliders' and the
+ * carried, by the rule `listFromRecipe` reads a stored recipe with: the
+ * steps right after the stretch, in the order the canvas draws them, each
+ * at most once and switched on, are the sliders; a slider without a step
+ * goes to the value that does nothing.
+ */
+function resplit(
+  list: StepList,
+  values: EditorValues,
+  steps: RecipeStep[],
+): ListEdit {
+  let after = steps;
+  const fold = (op: "greenRemoval" | "saturation" | "contrast") => {
+    const next = after[0];
+    if (!next || next.op !== op || !next.enabled) return null;
+    after = after.slice(1);
+    return next.amount;
+  };
+  // Inside a view, green removal and saturation are the view's own numbers
+  // and no step of theirs is the slider's
+  const inView = list.storedAsView || !isPlain(values.view);
+  const greenRemoval = inView
+    ? values.view.greenRemoval
+    : (fold("greenRemoval") ?? 0);
+  const saturation = inView
+    ? values.view.saturation
+    : (fold("saturation") ?? 1);
+  const contrast = fold("contrast") ?? 1;
+  return {
+    list: { ...list, after },
+    gradient: values.gradient,
+    greenRemoval,
+    saturation,
+    contrast,
+  };
+}
+
+/** How many steps the recipe would have with these after the stretch. */
+const countWith = (
+  list: StepList,
+  values: EditorValues,
+  after: RecipeStep[],
+): number => beforeSteps(list, values.gradient).length + 1 + after.length;
+
+/** `list.before`'s index of the row at `at`, or "switch" for the gradient
+ *  step, which the editor's switch owns. */
+function storedBefore(
+  list: StepList,
+  gradient: boolean,
+  at: number,
+): number | "switch" {
+  const shown = beforeSteps(list, gradient);
+  if (shown[at].op === "gradient") return "switch";
+  // A gradient step the switch added is in the rows and not in the list
+  const added = shown.length - list.before.length;
+  const head = list.before[0]?.op === "whiteBalanceStars" ? 1 : 0;
+  return added && at > head ? at - 1 : at;
+}
+
+/**
+ * Switches row `index` on or off. Null when that row cannot be switched:
+ * the stretch, and star white balance.
+ */
+export function toggleStep(
+  list: StepList,
+  values: EditorValues,
+  index: number,
+): ListEdit | null {
+  const at = place(list, values, index);
+  const same = {
+    gradient: values.gradient,
+    greenRemoval: values.view.greenRemoval,
+    saturation: values.view.saturation,
+    contrast: values.contrast,
+  };
+  if (at.group === "stretch") return null;
+  if (at.group === "before") {
+    const stored = storedBefore(list, values.gradient, at.at);
+    if (stored === "switch")
+      return { ...same, list, gradient: !values.gradient };
+    const step = list.before[stored];
+    if (!step || step.op === "whiteBalanceStars") return null;
+    const before = list.before.map((s, i) =>
+      i === stored ? { ...s, enabled: !s.enabled } : s,
+    );
+    return { ...same, list: { ...list, before } };
+  }
+  const steps = afterSteps(list, values);
+  if (!steps[at.at]) return null;
+  return resplit(
+    list,
+    values,
+    steps.map((s, i) => (i === at.at ? { ...s, enabled: !s.enabled } : s)),
+  );
+}
+
+/** Takes row `index` out. Null unless it is a step after the stretch. */
+export function removeStep(
+  list: StepList,
+  values: EditorValues,
+  index: number,
+): ListEdit | null {
+  const at = place(list, values, index);
+  if (at.group !== "after") return null;
+  const steps = afterSteps(list, values);
+  if (!steps[at.at]) return null;
+  return resplit(
+    list,
+    values,
+    steps.filter((_, i) => i !== at.at),
+  );
+}
+
+/**
+ * Adds a step at the end. Null when the recipe is full
+ * (`MAX_RECIPE_STEPS`, switched-off steps counted).
+ */
+export function addStep(
+  list: StepList,
+  values: EditorValues,
+  op: AddableOp,
+): ListEdit | null {
+  const steps = [...afterSteps(list, values), fresh(op)];
+  if (countWith(list, values, steps) > MAX_RECIPE_STEPS) return null;
+  return resplit(list, values, steps);
+}
+
+/**
+ * Moves row `index` one place up (-1) or down (+1). Null when that would
+ * take it out of the steps after the stretch, or the row is not one of
+ * them: an order the format refuses cannot be made here.
+ */
+export function moveStep(
+  list: StepList,
+  values: EditorValues,
+  index: number,
+  by: -1 | 1,
+): ListEdit | null {
+  const at = place(list, values, index);
+  if (at.group !== "after") return null;
+  const steps = afterSteps(list, values);
+  const to = at.at + by;
+  if (!steps[at.at] || to < 0 || to >= steps.length) return null;
+  const moved = [...steps];
+  [moved[at.at], moved[to]] = [moved[to], moved[at.at]];
+  return resplit(list, values, moved);
+}
+
+/**
+ * Sets numbers of row `index`, a step after the stretch. Null when the
+ * step would no longer be one the format accepts (a number out of range, a
+ * curve with two points at one x): the control keeps what it had.
+ */
+export function setStepParams(
+  list: StepList,
+  values: EditorValues,
+  index: number,
+  patch: Record<string, unknown>,
+): ListEdit | null {
+  const at = place(list, values, index);
+  if (at.group !== "after") return null;
+  const steps = afterSteps(list, values);
+  const step = steps[at.at];
+  if (!step || "op" in patch || "enabled" in patch) return null;
+  const parsed = stepSchema.safeParse({ ...step, ...patch });
+  if (!parsed.success) return null;
+  return resplit(
+    list,
+    values,
+    steps.map((s, i) => (i === at.at ? parsed.data : s)),
+  );
+}
+
+/**
+ * Why the editor's recipe cannot be sent, in words, or null when it can.
+ * The edits above keep the list valid; what is left is the count, which a
+ * slider can push past the limit by making one more step.
+ */
+export function recipeProblem(
+  list: StepList,
+  values: EditorValues,
+): string | null {
+  const count = countWith(list, values, afterSteps(list, values));
+  if (count > MAX_RECIPE_STEPS) {
+    return `A recipe holds at most ${MAX_RECIPE_STEPS} steps; this one has ${count}. Remove a step.`;
+  }
+  try {
+    recipeFromList(list, values);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
 }

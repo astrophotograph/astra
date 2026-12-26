@@ -176,9 +176,50 @@ changes.
   `UPDATE_FIXTURES=1`) and the TypeScript tests require the same recipes.
   An earlier revision of this list said no editor shows a recipe's steps
   and that opening on such a recipe and applying replaced them; on the web
-  neither is true now. The list is read-only: switching carried steps off,
-  adding, removing and moving them is the next slice, so a `curve` step or
-  `denoise` still cannot be made in the UI. The desktop editor is unchanged.
+  neither is true now. The desktop editor is unchanged.
+- The steps after the stretch can be edited in that list (since
+  2026-12-25, slice 2; `src/components/StepListPanel.tsx`, transitions in
+  `step-list.ts`): switched off and on, removed, moved up and down, and
+  added (`denoise`, `starReduction`, `curve`, and further `contrast`,
+  `saturation`, `greenRemoval` steps). A step the editor has no slider for
+  has fields for its numbers (a `curve` step, a curve to drag); a number
+  the format refuses is marked in its field and not stored. Before the
+  stretch, steps can be switched off and on only (the `gradient` row is the
+  gradient switch; `whiteBalanceStars` is shown and not touched), and the
+  stretch itself cannot be switched, moved or removed, so the list cannot
+  make an order `Recipe::validate` refuses. An earlier revision of this
+  list said the list was read-only and that a `curve` or `denoise` step
+  could not be made in the UI.
+  - **Sliders and steps are one thing.** After every edit the steps after
+    the stretch are split again by the rule a stored recipe is read with:
+    green removal, saturation and contrast right after the stretch, in that
+    order, each once and switched on, are the sliders'; a slider with no
+    such step goes to the value that does nothing. So moving `denoise`
+    above the contrast row sets the contrast slider to 1 and leaves a
+    `contrast` step of its own after `denoise` (with a field, marked "not
+    in the preview"); moving it back gives it to the slider again. A
+    contrast step added where the slider would put one *is* the slider.
+    Inside a `view` step, green removal and saturation are the view's own
+    numbers and only contrast is split this way.
+  - **What "not in the preview" means after an edit.** The canvas draws
+    the stretch, then the sliders' green removal, saturation and contrast.
+    A step is marked when it is switched on and is not one of those: with
+    contrast moved above saturation, contrast is still the slider's and is
+    drawn, and the saturation step after it is marked (the feature's spec
+    had both marked; the canvas does draw that contrast).
+  - **Refusals.** The list refuses an edit that would make an invalid
+    recipe (a 33rd step: "The recipe is full"). A slider can still make a
+    33rd step; Apply is then disabled and the list says why. If the route
+    answers `422 invalid_recipe`, nothing is applied, the editor stays
+    open and the step named by `step` is marked with the route's message
+    until the recipe changes. (`HttpError.body` carries a refusal's JSON
+    for this.)
+  - Since the same change, a live-stretch Apply that fails for any reason
+    leaves the editor open on what was asked for; it used to close.
+  - Still to do: colour calibration as a second switch with its own
+    payload (`stretch-data?calibrate=1`), so that it is drawn. Today a
+    `colorCalibrate` step can be switched off and on in the list and is
+    marked "not in the preview"; it cannot be added there.
 - The live stretch has one switch over the steps before the stretch:
   "Remove gradient" (since 2026-12-19). Off, the `gradient` step stays in
   the recipe with `"enabled": false`, and the editor opens that way again.

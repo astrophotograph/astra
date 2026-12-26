@@ -30,12 +30,19 @@ import { Button } from "@/components/ui/button";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { imageApi } from "@/lib/tauri/commands";
+import { StepListPanel, type StepFault } from "@/components/StepListPanel";
 import {
+  addStep,
   defaultList,
+  moveStep,
   recipeFromList,
+  recipeProblem,
+  removeStep,
   rows,
+  setStepParams,
+  toggleStep,
+  type ListEdit,
   type StepList,
-  type StepRow,
 } from "@/lib/recipe/step-list";
 import {
   applyRequest,
@@ -80,6 +87,9 @@ interface StretchPreviewProps {
    *  editor lists the run's steps and Apply sends the run as a recipe;
    *  without it (desktop) the editor is its sliders alone. */
   steps?: StepList;
+  /** What the route said when it refused the recipe Apply last sent
+   *  (`invalid_recipe`): the list marks that step until the recipe changes. */
+  fault?: StepFault | null;
   /** What "Use defaults" goes back to when the editor opened on `lastUsed`. */
   defaults?: { bgPercent: number; sigma: number };
   /** Apply is running (disables controls, shows spinner). */
@@ -107,6 +117,7 @@ export function StretchPreview({
   initialSigma,
   lastUsed,
   steps,
+  fault,
   defaults,
   isApplying,
   onApply,
@@ -236,6 +247,40 @@ export function StretchPreview({
     // The defaults are the editor's own recipe: nothing carried
     setList((current) => (current ? defaultList() : null));
   };
+
+  // The list and the controls together are the recipe. An edit of the list
+  // can hand a step to a slider or take one from it, so it sets both
+  const values = state ? { ...state, gradient, contrast } : null;
+  const listRows = list && values ? rows(list, values) : null;
+  const problem = list && values ? recipeProblem(list, values) : null;
+  const edit = (change: ListEdit | null): boolean => {
+    if (!change || !state) return false;
+    setList(change.list);
+    setGradient(change.gradient);
+    setContrast(change.contrast);
+    if (
+      change.greenRemoval !== state.view.greenRemoval ||
+      change.saturation !== state.view.saturation
+    ) {
+      update((s) =>
+        setColour(s, {
+          greenRemoval: change.greenRemoval,
+          saturation: change.saturation,
+        }),
+      );
+    }
+    return true;
+  };
+  // A refusal is about the recipe that was sent: once the recipe is another
+  // one, the mark would point at the wrong thing
+  const recipeKey = listRows ? JSON.stringify(listRows.map((r) => r.step)) : "";
+  const recipeKeyRef = useRef(recipeKey);
+  recipeKeyRef.current = recipeKey;
+  const [faultKey, setFaultKey] = useState<string | null>(null);
+  useEffect(() => {
+    setFaultKey(fault ? recipeKeyRef.current : null);
+  }, [fault]);
+  const shownFault = fault && faultKey === recipeKey ? fault : null;
 
   const view = state?.view;
   const linked = view?.linked ?? true;
@@ -572,7 +617,7 @@ export function StretchPreview({
                     : request,
                 );
               }}
-              disabled={disabled}
+              disabled={disabled || !!problem}
             >
               {isApplying ? (
                 <Loader2 className="w-4 h-4 mr-1 animate-spin" />
@@ -585,89 +630,23 @@ export function StretchPreview({
         </div>
       </div>
 
-      {list && state && (
-        <StepRows
-          rows={rows(list, { ...state, gradient, contrast })}
+      {list && values && listRows && (
+        <StepListPanel
+          rows={listRows}
           isColor={isColor}
+          disabled={disabled}
+          fault={shownFault}
+          problem={problem}
+          onToggle={(index) => edit(toggleStep(list, values, index))}
+          onRemove={(index) => edit(removeStep(list, values, index))}
+          onMove={(index, by) => edit(moveStep(list, values, index, by))}
+          onAdd={(op) => edit(addStep(list, values, op))}
+          onParams={(index, patch) =>
+            edit(setStepParams(list, values, index, patch))
+          }
         />
       )}
     </div>
-  );
-}
-
-const GROUPS: { id: StepRow["group"]; title: string }[] = [
-  { id: "before", title: "Before the stretch" },
-  { id: "stretch", title: "Stretch" },
-  { id: "after", title: "After the stretch" },
-];
-
-/** The run Apply will make, step by step. Read-only: the editor's own
- *  steps follow its controls, the rest are carried as they were stored. */
-function StepRows({ rows, isColor }: { rows: StepRow[]; isColor: boolean }) {
-  const unseen = rows.some((r) => !r.previewed);
-  return (
-    <section
-      aria-label="Steps"
-      className="rounded-lg border border-border bg-card px-4 py-3 text-xs"
-    >
-      <div className="flex items-baseline gap-2 mb-2">
-        <h3 className="font-medium text-foreground">Steps</h3>
-        <span className="text-muted-foreground">
-          What Apply runs, in order.
-          {unseen &&
-            " Steps marked \u201cnot in the preview\u201d are applied but not drawn above."}
-        </span>
-      </div>
-      <div className="grid gap-x-6 gap-y-2 sm:grid-cols-3">
-        {GROUPS.map((group) => {
-          const mine = rows.filter((r) => r.group === group.id);
-          return (
-            <div key={group.id}>
-              <div className="text-muted-foreground mb-1">{group.title}</div>
-              {mine.length === 0 ? (
-                <div className="text-muted-foreground/60">Nothing</div>
-              ) : (
-                <ol className="space-y-1">
-                  {mine.map((r, i) => (
-                    <li
-                      key={`${r.op}-${i}`}
-                      data-step={r.op}
-                      className={
-                        r.enabled ? undefined : "text-muted-foreground/60"
-                      }
-                    >
-                      <span className={r.enabled ? "text-foreground" : ""}>
-                        {r.label}
-                      </span>
-                      {r.detail && (
-                        <span className="text-muted-foreground">
-                          {" "}
-                          {r.detail}
-                        </span>
-                      )}
-                      {!r.enabled && <span> (off)</span>}
-                      {!r.previewed && (
-                        <span className="ml-1 whitespace-nowrap rounded bg-amber-500/15 px-1 text-amber-500">
-                          not in the preview
-                        </span>
-                      )}
-                      {!isColor &&
-                        (r.op === "greenRemoval" || r.op === "saturation") &&
-                        r.enabled && (
-                          <span className="text-muted-foreground">
-                            {" "}
-                            (does nothing to a mono image)
-                          </span>
-                        )}
-                    </li>
-                  ))}
-                </ol>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </section>
   );
 }
 

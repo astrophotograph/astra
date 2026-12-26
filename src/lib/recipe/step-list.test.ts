@@ -3,12 +3,20 @@ import type { View } from "stretchinator";
 import live from "./live-recipes.json";
 import { recipeSchema, type Recipe } from "./recipe";
 import {
+  addStep,
   defaultList,
   listFromRecipe,
   listStart,
+  moveStep,
   recipeFromList,
+  recipeProblem,
+  removeStep,
   rows,
+  setStepParams,
+  toggleStep,
   type EditorValues,
+  type ListEdit,
+  type StepList,
 } from "./step-list";
 
 const ID: [number, number][] = [
@@ -366,5 +374,526 @@ describe("rows", () => {
     expect(byOp.gradient).toBe("order 2, 2.5σ");
     expect(byOp.stretch).toBe("linked, background 20%, shadows 2.5σ");
     expect(byOp.denoise).toBe("4 scales, threshold 3, hard");
+  });
+});
+
+// ── editing ─────────────────────────────────────────────────────────────
+
+interface Held {
+  list: StepList;
+  values: EditorValues;
+}
+
+/** What the editor holds after an edit: the list, and its controls set to
+ *  what the edit handed them. */
+function after(held: Held, edit: ListEdit | null): Held {
+  if (!edit) throw new Error("the edit was refused");
+  return {
+    list: edit.list,
+    values: {
+      ...held.values,
+      gradient: edit.gradient,
+      contrast: edit.contrast,
+      view: {
+        ...held.values.view,
+        greenRemoval: edit.greenRemoval,
+        saturation: edit.saturation,
+      },
+    },
+  };
+}
+
+const ops = (held: Held) =>
+  recipeFromList(held.list, held.values).steps.map((s) =>
+    s.enabled ? s.op : `${s.op} (off)`,
+  );
+/** The ops of the rows the canvas does not draw. */
+const unseen = (held: Held) =>
+  rows(held.list, held.values)
+    .filter((r) => !r.previewed)
+    .map((r) => r.op);
+const index = (held: Held, op: string, nth = 0) =>
+  rows(held.list, held.values)
+    .map((r, i) => (r.op === op ? i : -1))
+    .filter((i) => i >= 0)[nth];
+
+describe("adding a step", () => {
+  const start = () =>
+    untouched(
+      recipe([
+        { op: "gradient" },
+        stretch(),
+        { op: "saturation", amount: 1.4 },
+      ]),
+    );
+
+  it("puts it last, with the format's defaults, and marks it", () => {
+    const held = after(
+      start(),
+      addStep(start().list, start().values, "denoise"),
+    );
+    const sent = recipeFromList(held.list, held.values);
+    expect(sent.steps.map((s) => s.op)).toEqual([
+      "gradient",
+      "stretch",
+      "saturation",
+      "denoise",
+    ]);
+    expect(sent.steps[3]).toEqual({
+      op: "denoise",
+      scales: 4,
+      threshold: 3,
+      mode: "hard",
+      enabled: true,
+    });
+    expect(unseen(held)).toEqual(["denoise"]);
+    // The slider it did not touch is where it was
+    expect(held.values.view.saturation).toBe(1.4);
+  });
+
+  it("a contrast step added where the slider would put one is the slider", () => {
+    const first = start();
+    const held = after(first, addStep(first.list, first.values, "contrast"));
+    expect(held.values.contrast).toBe(1.2);
+    expect(held.list.after).toEqual([]);
+    expect(unseen(held)).toEqual([]);
+  });
+
+  it("a second one is a step of its own", () => {
+    let held = start();
+    held = after(held, addStep(held.list, held.values, "contrast"));
+    held = after(held, addStep(held.list, held.values, "denoise"));
+    held = after(held, addStep(held.list, held.values, "contrast"));
+    expect(ops(held)).toEqual([
+      "gradient",
+      "stretch",
+      "saturation",
+      "contrast",
+      "denoise",
+      "contrast",
+    ]);
+    expect(held.values.contrast).toBe(1.2);
+    expect(unseen(held)).toEqual(["denoise", "contrast"]);
+  });
+
+  it("is refused when the recipe is full", () => {
+    let held = start();
+    // gradient, stretch and saturation are three of the 32
+    for (let i = 0; i < 29; i++) {
+      held = after(held, addStep(held.list, held.values, "denoise"));
+    }
+    expect(recipeFromList(held.list, held.values).steps).toHaveLength(32);
+    expect(addStep(held.list, held.values, "denoise")).toBeNull();
+    expect(recipeProblem(held.list, held.values)).toBeNull();
+    // A slider can still make a 33rd step: Apply says so instead of sending
+    const over = { ...held.values, contrast: 1.5 };
+    expect(recipeProblem(held.list, over)).toMatch(/at most 32 steps/);
+  });
+
+  it("every step that can be added makes a recipe the route accepts", () => {
+    for (const op of [
+      "denoise",
+      "starReduction",
+      "curve",
+      "contrast",
+      "saturation",
+      "greenRemoval",
+    ] as const) {
+      let held = start();
+      held = after(held, addStep(held.list, held.values, "denoise"));
+      held = after(held, addStep(held.list, held.values, op));
+      expect(ops(held).at(-1)).toBe(op);
+    }
+  });
+});
+
+describe("switching a step off and on", () => {
+  const stored = recipe([
+    { op: "gradient" },
+    { op: "colorCalibrate" },
+    stretch(),
+    { op: "saturation", amount: 1.4 },
+    { op: "contrast", amount: 1.5 },
+    { op: "denoise" },
+  ]);
+
+  it("a carried step keeps its place and its numbers", () => {
+    const held = untouched(stored);
+    const off = after(held, toggleStep(held.list, held.values, 5));
+    expect(ops(off)).toEqual([
+      "gradient",
+      "colorCalibrate",
+      "stretch",
+      "saturation",
+      "contrast",
+      "denoise (off)",
+    ]);
+    expect(unseen(off)).toEqual(["colorCalibrate"]);
+    const on = after(off, toggleStep(off.list, off.values, 5));
+    expect(recipeFromList(on.list, on.values)).toEqual(stored);
+  });
+
+  it("a slider's step is kept, switched off, and the slider lets go", () => {
+    const held = untouched(stored);
+    const off = after(held, toggleStep(held.list, held.values, 3));
+    // Saturation is off where it was; the canvas draws none, as the run will
+    expect(ops(off)).toEqual([
+      "gradient",
+      "colorCalibrate",
+      "stretch",
+      "saturation (off)",
+      "contrast",
+      "denoise",
+    ]);
+    expect(off.values.view.saturation).toBe(1);
+    // Contrast now sits after a step the slider cannot be before
+    expect(off.values.contrast).toBe(1);
+    expect(unseen(off)).toEqual(["colorCalibrate", "contrast", "denoise"]);
+    // Back on: the same recipe, and the sliders have their steps again
+    const on = after(off, toggleStep(off.list, off.values, 3));
+    expect(recipeFromList(on.list, on.values)).toEqual(stored);
+    expect(on.values.view.saturation).toBe(1.4);
+    expect(on.values.contrast).toBe(1.5);
+  });
+
+  it("the gradient row is the gradient switch", () => {
+    const held = untouched(stored);
+    const off = after(held, toggleStep(held.list, held.values, 0));
+    expect(off.values.gradient).toBe(false);
+    expect(ops(off)[0]).toBe("gradient (off)");
+  });
+
+  it("colour calibration can be switched off", () => {
+    const held = untouched(stored);
+    const off = after(held, toggleStep(held.list, held.values, 1));
+    expect(ops(off).slice(0, 3)).toEqual([
+      "gradient",
+      "colorCalibrate (off)",
+      "stretch",
+    ]);
+    expect(unseen(off)).toEqual(["denoise"]);
+  });
+
+  it("also behind a gradient step that the switch added", () => {
+    const held = untouched(recipe([{ op: "colorCalibrate" }, stretch()]));
+    const withGradient = {
+      ...held,
+      values: { ...held.values, gradient: true },
+    };
+    expect(ops(withGradient)).toEqual([
+      "gradient",
+      "colorCalibrate",
+      "stretch",
+    ]);
+    const off = after(
+      withGradient,
+      toggleStep(withGradient.list, withGradient.values, 1),
+    );
+    expect(ops(off)).toEqual(["gradient", "colorCalibrate (off)", "stretch"]);
+  });
+
+  it("the stretch and star white balance cannot be switched", () => {
+    const held = untouched(
+      recipe([{ op: "whiteBalanceStars" }, { op: "gradient" }, stretch()]),
+    );
+    expect(toggleStep(held.list, held.values, 0)).toBeNull();
+    expect(toggleStep(held.list, held.values, 2)).toBeNull();
+    expect(toggleStep(held.list, held.values, 9)).toBeNull();
+    const can = rows(held.list, held.values).map((r) => r.can.toggle);
+    expect(can).toEqual([false, true, false]);
+  });
+});
+
+describe("removing a step", () => {
+  const stored = recipe([
+    { op: "gradient" },
+    stretch(),
+    { op: "contrast", amount: 1.5 },
+    { op: "denoise" },
+    { op: "starReduction" },
+  ]);
+
+  it("takes a carried step out", () => {
+    const held = untouched(stored);
+    const gone = after(held, removeStep(held.list, held.values, 3));
+    expect(ops(gone)).toEqual([
+      "gradient",
+      "stretch",
+      "contrast",
+      "starReduction",
+    ]);
+  });
+
+  it("of a slider's step, puts the slider where it does nothing", () => {
+    const held = untouched(stored);
+    const gone = after(held, removeStep(held.list, held.values, 2));
+    expect(ops(gone)).toEqual([
+      "gradient",
+      "stretch",
+      "denoise",
+      "starReduction",
+    ]);
+    expect(gone.values.contrast).toBe(1);
+  });
+
+  it("is refused for the stretch and for steps before it", () => {
+    const held = untouched(stored);
+    expect(removeStep(held.list, held.values, 0)).toBeNull();
+    expect(removeStep(held.list, held.values, 1)).toBeNull();
+    expect(removeStep(held.list, held.values, 5)).toBeNull();
+    const can = rows(held.list, held.values).map((r) => r.can.remove);
+    expect(can).toEqual([false, false, true, true, true]);
+  });
+});
+
+describe("moving a step", () => {
+  const stored = recipe([
+    { op: "gradient" },
+    stretch(),
+    { op: "saturation", amount: 1.4 },
+    { op: "contrast", amount: 1.5 },
+    { op: "denoise" },
+    { op: "starReduction" },
+  ]);
+
+  it("swaps two carried steps", () => {
+    const held = untouched(stored);
+    const moved = after(held, moveStep(held.list, held.values, 5, -1));
+    expect(ops(moved)).toEqual([
+      "gradient",
+      "stretch",
+      "saturation",
+      "contrast",
+      "starReduction",
+      "denoise",
+    ]);
+    const back = after(moved, moveStep(moved.list, moved.values, 4, 1));
+    expect(recipeFromList(back.list, back.values)).toEqual(stored);
+  });
+
+  it("contrast above saturation: the canvas still draws contrast, not the saturation after it", () => {
+    const held = untouched(stored);
+    const moved = after(held, moveStep(held.list, held.values, 3, -1));
+    expect(ops(moved)).toEqual([
+      "gradient",
+      "stretch",
+      "contrast",
+      "saturation",
+      "denoise",
+      "starReduction",
+    ]);
+    // Contrast right after the stretch is the slider's; the saturation
+    // after it is a step the canvas has no place for
+    expect(moved.values.contrast).toBe(1.5);
+    expect(moved.values.view.saturation).toBe(1);
+    expect(unseen(moved)).toEqual(["saturation", "denoise", "starReduction"]);
+    const sent = recipeFromList(moved.list, moved.values);
+    expect(sent.steps[3]).toEqual({
+      op: "saturation",
+      amount: 1.4,
+      enabled: true,
+    });
+    // And back: the sliders own both again
+    const back = after(moved, moveStep(moved.list, moved.values, 3, -1));
+    expect(recipeFromList(back.list, back.values)).toEqual(stored);
+    expect(unseen(back)).toEqual(["denoise", "starReduction"]);
+  });
+
+  it("denoise above contrast: contrast becomes a step of its own", () => {
+    const held = untouched(stored);
+    const moved = after(held, moveStep(held.list, held.values, 4, -1));
+    expect(ops(moved)).toEqual([
+      "gradient",
+      "stretch",
+      "saturation",
+      "denoise",
+      "contrast",
+      "starReduction",
+    ]);
+    expect(moved.values.contrast).toBe(1);
+    expect(moved.values.view.saturation).toBe(1.4);
+    expect(unseen(moved)).toEqual(["denoise", "contrast", "starReduction"]);
+  });
+
+  it("is refused across the stretch, off the end, and for rows that do not move", () => {
+    const held = untouched(stored);
+    // The first step after the stretch cannot go above it
+    expect(moveStep(held.list, held.values, 2, -1)).toBeNull();
+    // The last cannot go further
+    expect(moveStep(held.list, held.values, 5, 1)).toBeNull();
+    // The stretch and the steps before it stay
+    expect(moveStep(held.list, held.values, 1, 1)).toBeNull();
+    expect(moveStep(held.list, held.values, 0, 1)).toBeNull();
+    const can = rows(held.list, held.values).map((r) => [r.can.up, r.can.down]);
+    expect(can).toEqual([
+      [false, false],
+      [false, false],
+      [false, true],
+      [true, true],
+      [true, true],
+      [true, false],
+    ]);
+  });
+});
+
+describe("setting a step's numbers", () => {
+  const stored = recipe([
+    { op: "gradient" },
+    stretch(),
+    { op: "denoise" },
+    { op: "contrast", amount: 1.5 },
+    {
+      op: "curve",
+      points: [
+        [0, 0],
+        [1, 1],
+      ],
+    },
+  ]);
+
+  it("changes that step and nothing else", () => {
+    const held = untouched(stored);
+    const set = after(
+      held,
+      setStepParams(held.list, held.values, 2, { scales: 6, mode: "soft" }),
+    );
+    const sent = recipeFromList(set.list, set.values);
+    expect(sent.steps[2]).toEqual({
+      op: "denoise",
+      scales: 6,
+      threshold: 3,
+      mode: "soft",
+      enabled: true,
+    });
+    expect(sent.steps.filter((_, i) => i !== 2)).toEqual(
+      stored.steps.filter((_, i) => i !== 2),
+    );
+  });
+
+  it("sets a curve's points", () => {
+    const held = untouched(stored);
+    const points = [
+      [0, 0],
+      [0.5, 0.7],
+      [1, 1],
+    ];
+    const set = after(
+      held,
+      setStepParams(held.list, held.values, 4, { points }),
+    );
+    expect(recipeFromList(set.list, set.values).steps[4]).toEqual({
+      op: "curve",
+      points,
+      enabled: true,
+    });
+  });
+
+  it("refuses a number the format refuses, and keeps what was there", () => {
+    const held = untouched(stored);
+    for (const [at, patch] of [
+      [2, { scales: 9 }],
+      [2, { scales: 2.5 }],
+      [2, { threshold: 0 }],
+      [2, { mode: "medium" }],
+      [3, { amount: 0.5 }],
+      [3, { amount: 6 }],
+      [3, { amount: Number.NaN }],
+      [
+        4,
+        {
+          points: [
+            [0.5, 0],
+            [0.5, 1],
+          ],
+        },
+      ],
+      [
+        4,
+        {
+          points: [
+            [0, 0],
+            [1, 1.5],
+          ],
+        },
+      ],
+      // Not a number of the step
+      [2, { amount: 2 }],
+      // Not through here: the switch and the kind have their own edits
+      [2, { enabled: false }],
+      [2, { op: "contrast" }],
+    ] as [number, Record<string, unknown>][]) {
+      expect(setStepParams(held.list, held.values, at, patch)).toBeNull();
+    }
+    // The stretch and the steps before it have the editor's controls
+    expect(setStepParams(held.list, held.values, 1, { sigma: 1 })).toBeNull();
+    expect(setStepParams(held.list, held.values, 0, { order: 3 })).toBeNull();
+  });
+});
+
+describe("edits inside a view", () => {
+  // A stored view owns green removal and saturation; only contrast is a
+  // slider's step after it
+  const view = { ...plainView(0.3, 1.2), linked: false };
+  const stored = recipe([
+    { op: "gradient" },
+    { op: "view", view, sigma: 2.5 },
+    { op: "contrast", amount: 1.5 },
+    { op: "denoise" },
+  ]);
+
+  it("a saturation step added after a view is carried, and the view keeps its own", () => {
+    let held = untouched(stored);
+    held = after(held, removeStep(held.list, held.values, 3));
+    held = after(held, addStep(held.list, held.values, "saturation"));
+    expect(ops(held)).toEqual(["gradient", "view", "contrast", "saturation"]);
+    expect(held.values.view.saturation).toBe(1.2);
+    expect(held.values.view.greenRemoval).toBe(0.3);
+    expect(held.values.contrast).toBe(1.5);
+    expect(unseen(held)).toEqual(["saturation"]);
+  });
+
+  it("moving denoise above contrast takes contrast from the slider", () => {
+    const held = untouched(stored);
+    const moved = after(held, moveStep(held.list, held.values, 3, -1));
+    expect(ops(moved)).toEqual(["gradient", "view", "denoise", "contrast"]);
+    expect(moved.values.contrast).toBe(1);
+    expect(moved.values.view.saturation).toBe(1.2);
+    expect(index(moved, "contrast")).toBe(3);
+  });
+});
+
+describe("every edit leaves a recipe the route accepts", () => {
+  it("over a sequence of edits on a stored recipe", () => {
+    let held = untouched(
+      recipe([
+        { op: "gradient" },
+        { op: "colorCalibrate" },
+        stretch(),
+        { op: "greenRemoval", amount: 0.3 },
+        { op: "saturation", amount: 1.4 },
+        { op: "contrast", amount: 1.5 },
+        { op: "denoise" },
+      ]),
+    );
+    const edits: ((h: Held) => ListEdit | null)[] = [
+      (h) => addStep(h.list, h.values, "curve"),
+      (h) => moveStep(h.list, h.values, 7, -1),
+      (h) => toggleStep(h.list, h.values, 4),
+      (h) => moveStep(h.list, h.values, 3, 1),
+      (h) => removeStep(h.list, h.values, 5),
+      (h) => addStep(h.list, h.values, "greenRemoval"),
+      (h) => toggleStep(h.list, h.values, 0),
+      (h) => moveStep(h.list, h.values, 4, -1),
+      (h) => toggleStep(h.list, h.values, 1),
+    ];
+    for (const edit of edits) {
+      held = after(held, edit(held));
+      const sent = recipeFromList(held.list, held.values);
+      expect(recipeSchema.safeParse(sent).success).toBe(true);
+      // The rows are the recipe's steps, one for one
+      expect(rows(held.list, held.values).map((r) => r.step)).toEqual(
+        sent.steps,
+      );
+    }
   });
 });
