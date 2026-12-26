@@ -28,7 +28,7 @@ import {
 } from "@/lib/tauri/commands";
 import { dialogStart, stretchStart } from "@/lib/recipe/recipe";
 import { defaultList, listStart } from "@/lib/recipe/step-list";
-import { isSolveWcs, queryObjectsInFovClient } from "@/lib/solve-annotations";
+import { isSolveWcs, objectsOfStoredSolve, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
 import { ProcessingDialog } from "@/components/ProcessingDialog";
 import { StretchPreview } from "@/components/StretchPreview";
@@ -260,9 +260,19 @@ export default function ImageViewerPage() {
         setCatalogObjects([]);
       }
     } else {
-      setCatalogObjects([]);
+      // Web: a plate solution with no objects placed by it yet — a
+      // composite that took its solution from a stack (or whose frame
+      // moved since), a stack solved from its composite's page. Place
+      // them now, from the bundled catalogs, and keep them.
+      const placed = !isTauri() && image ? objectsOfStoredSolve(image.metadata) : null;
+      setCatalogObjects(placed ?? []);
+      if (image && placed && placed.length > 0) {
+        imageApi
+          .update({ id: image.id, annotations: JSON.stringify(placed) })
+          .catch((e) => console.error("Failed to persist annotations:", e));
+      }
     }
-  }, [image?.annotations]);
+  }, [image?.id, image?.annotations, image?.metadata]);
 
   // Parse plate solve metadata. The stored solution is of the whole
   // frame; the picture of a cropped image shows only the crop, so what is
@@ -553,6 +563,9 @@ export default function ImageViewerPage() {
             result.widthDeg,
             result.heightDeg,
             isSolveWcs(result.wcs) ? result.wcs : null,
+            // The frame the solution is of: a composite's is cut to its
+            // crop, so its reference pixel is not the frame's centre
+            { width: result.imageWidth, height: result.imageHeight },
           );
           if (objects.length > 0) {
             try {

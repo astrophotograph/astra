@@ -6,6 +6,7 @@ import {
   wcsPixelScaleArcsec,
   worldToPixel,
   type SolveWcs,
+  objectsOfStoredSolve,
 } from "./solve-annotations";
 import { MESSIER_CATALOG } from "./catalogs";
 
@@ -348,5 +349,116 @@ describe("queryObjectsInFovClient", () => {
     expect(m31Hit!.pixelX).toBeLessThan(wcs.crpix[0] * 2 + m31Hit!.radiusPx!);
     expect(m31Hit!.pixelY).toBeGreaterThan(400);
     expect(m31Hit!.pixelY).toBeLessThan(wcs.crpix[1] * 2 + m31Hit!.radiusPx!);
+  });
+
+  it("takes the frame's size when the reference pixel is not its centre", () => {
+    // A solution cut to a crop: the 1000x800 frame lost columns on the
+    // left, so the reference pixel (the old centre) is no longer in the
+    // middle. The cut is made just right of the leftmost object, which is
+    // therefore lost, and the others move left with the frame.
+    const s = 0.005;
+    const whole = diagWcs(s, [m31.ra, m31.dec]);
+    const before = queryObjectsInFovClient(m31.ra, m31.dec, 5, 4, whole);
+    const rightEdge = (o: { pixelX?: number; radiusPx?: number }) =>
+      o.pixelX! + (o.radiusPx ?? 0);
+    const cutAt = Math.ceil(Math.min(...before.map(rightEdge))) + 1;
+    expect(cutAt).toBeLessThan(900);
+    const cut: SolveWcs = { ...whole, crpix: [whole.crpix[0] - cutAt, whole.crpix[1]] };
+    const frame = { width: 1000 - cutAt, height: 800 };
+
+    const objects = queryObjectsInFovClient(m31.ra, m31.dec, 5, 4, cut, frame);
+    const kept = before.filter((o) => rightEdge(o) - cutAt >= 0);
+    expect(kept.length).toBe(before.length - 1);
+    expect(objects.map((o) => o.name).sort()).toEqual(kept.map((o) => o.name).sort());
+    for (const o of objects) {
+      const was = before.find((b) => b.name === o.name)!;
+      expect(o.pixelX!).toBeCloseTo(was.pixelX! - cutAt, 6);
+      expect(o.pixelY!).toBeCloseTo(was.pixelY!, 6);
+      expect(o.radiusPx).toBe(was.radiusPx);
+    }
+
+    // Without the size the frame is taken to be twice the reference pixel
+    // (which is right only while that pixel is the centre)
+    const assumedWidth = cut.crpix[0] * 2;
+    const assumed = queryObjectsInFovClient(m31.ra, m31.dec, 5, 4, cut);
+    const inAssumed = before.filter((o) => {
+      const pad = o.radiusPx ?? 0;
+      const x = o.pixelX! - cutAt;
+      return x >= -pad && x <= assumedWidth + pad;
+    });
+    expect(assumed.map((o) => o.name).sort()).toEqual(inAssumed.map((o) => o.name).sort());
+    // A frame size that is not one is ignored
+    expect(
+      queryObjectsInFovClient(m31.ra, m31.dec, 5, 4, whole, { width: 0, height: 0 }),
+    ).toEqual(before);
+  });
+});
+
+describe("objectsOfStoredSolve", () => {
+  const s = 0.005;
+  const wcs = diagWcs(s, [m31.ra, m31.dec]);
+  const stored = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      NAXIS1: 1000,
+      NAXIS2: "Some(IntegerNumber(800))",
+      plate_solve: {
+        center_ra: m31.ra,
+        center_dec: m31.dec,
+        width_deg: 5,
+        height_deg: 4,
+        wcs,
+      },
+      ...extra,
+    });
+
+  it("places the objects of a stored solution in the image's frame", () => {
+    const objects = objectsOfStoredSolve(stored())!;
+    expect(objects).toEqual(queryObjectsInFovClient(m31.ra, m31.dec, 5, 4, wcs));
+    const hit = objects.find((o) => o.name === "M31")!;
+    expect(hit.pixelX).toBeCloseTo(500, 1);
+    expect(hit.pixelY).toBeCloseTo(400, 1);
+  });
+
+  it("uses the frame the metadata names, not twice the reference pixel", () => {
+    const cut = { ...wcs, crpix: [wcs.crpix[0] - 300, wcs.crpix[1]] };
+    const objects = objectsOfStoredSolve(
+      JSON.stringify({
+        NAXIS1: 700,
+        NAXIS2: 800,
+        plate_solve: {
+          center_ra: m31.ra,
+          center_dec: m31.dec,
+          width_deg: 3.5,
+          height_deg: 4,
+          wcs: cut,
+        },
+      }),
+    )!;
+    expect(objects).toEqual(
+      queryObjectsInFovClient(m31.ra, m31.dec, 3.5, 4, cut as SolveWcs, {
+        width: 700,
+        height: 800,
+      }),
+    );
+  });
+
+  it("works from the centre and field alone when there is no WCS", () => {
+    const objects = objectsOfStoredSolve(
+      JSON.stringify({
+        plate_solve: { center_ra: m31.ra, center_dec: m31.dec, width_deg: 2, height_deg: 2 },
+      }),
+    )!;
+    expect(objects.find((o) => o.name === "M31")).toBeDefined();
+    expect(objects[0].pixelX).toBeUndefined();
+  });
+
+  it("is null without a solution to place them with", () => {
+    expect(objectsOfStoredSolve(null)).toBeNull();
+    expect(objectsOfStoredSolve("not json")).toBeNull();
+    expect(objectsOfStoredSolve(JSON.stringify({ NAXIS1: 10 }))).toBeNull();
+    expect(objectsOfStoredSolve(JSON.stringify({ plate_solve: null }))).toBeNull();
+    expect(
+      objectsOfStoredSolve(JSON.stringify({ plate_solve: { center_ra: 10 } })),
+    ).toBeNull();
   });
 });

@@ -199,8 +199,13 @@ pub(crate) struct ImageOut {
     /// asset exists in the caller's volume). Gates the web Process action.
     processable: bool,
     /// Whether `/api/images/{id}/plate-solve` can run: processable AND this
-    /// server has a tetra3 database. Gates the web Plate Solve action.
+    /// server has a tetra3 database. Gates the web Plate Solve action. A
+    /// composite is solved through its reference stack, so it is solvable
+    /// when it has components ([`ImageOut::linked`] says so).
     solvable: bool,
+    /// Whether this server has a solver database: kept for `linked`.
+    #[serde(skip)]
+    solver_available: bool,
     /// Composites this image is a component of. Not empty means "tucked":
     /// the library shows the composite in its place.
     component_of: Vec<String>,
@@ -221,6 +226,9 @@ impl ImageOut {
             .get(&self.image.id)
             .cloned()
             .unwrap_or_default();
+        if crate::composite::is_composite(&self.image) {
+            self.solvable = self.solver_available && !self.components.is_empty();
+        }
         self
     }
 }
@@ -235,6 +243,7 @@ pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
     let processable = super::process::processable(&image);
     ImageOut {
         solvable: solver_available && processable,
+        solver_available,
         image: strip_thumbnail(image),
         processable,
         component_of: Vec::new(),

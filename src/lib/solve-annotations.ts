@@ -16,6 +16,7 @@ import {
   getAllNGCEntries,
   type CatalogEntry,
 } from "./catalogs";
+import { frameSize } from "./crop";
 import type { CatalogObject } from "./tauri/commands";
 
 /** Linear TAN WCS as the daemon's tetra3 solve reports it (`PlateSolveResult.wcs`):
@@ -140,6 +141,11 @@ function toCatalogObject(entry: CatalogEntry, catalog: string): CatalogObject {
  * position and radius in the frame, and membership is decided in pixels —
  * exact for rotated or mirrored frames, where the rectangular RA/Dec test
  * is only approximate.
+ *
+ * `frame` is the size of the frame the WCS is of. Without it the frame is
+ * taken to be twice the reference pixel, which holds for a solve as it
+ * comes back (the reference pixel is the frame's centre) and not for a
+ * solution cut to a crop, as a composite's is: say the size for those.
  */
 export function queryObjectsInFovClient(
   centerRa: number,
@@ -147,10 +153,12 @@ export function queryObjectsInFovClient(
   widthDeg: number,
   heightDeg: number,
   wcs?: SolveWcs | null,
+  frame?: { width: number; height: number } | null,
 ): CatalogObject[] {
   const picked: CatalogObject[] = [];
-  const frameW = wcs ? wcs.crpix[0] * 2 : 0;
-  const frameH = wcs ? wcs.crpix[1] * 2 : 0;
+  const sized = frame && frame.width > 0 && frame.height > 0 ? frame : null;
+  const frameW = wcs ? (sized?.width ?? wcs.crpix[0] * 2) : 0;
+  const frameH = wcs ? (sized?.height ?? wcs.crpix[1] * 2) : 0;
   const arcsecPerPx = wcs ? wcsPixelScaleArcsec(wcs) : 0;
 
   const place = (entry: CatalogEntry): Partial<CatalogObject> | null => {
@@ -187,4 +195,46 @@ export function queryObjectsInFovClient(
     (a, b) => (a.magnitude ?? Infinity) - (b.magnitude ?? Infinity),
   );
   return picked.slice(0, MAX_OBJECTS);
+}
+
+/**
+ * The objects in the field of an image's stored plate solution
+ * (`metadata.plate_solve`, in the image's own frame: `NAXIS1` by `NAXIS2`
+ * of the same metadata). Null when the image has no solution to place
+ * them with.
+ *
+ * For an image that has a solution and no objects: a composite takes its
+ * solution from a stack (and loses its objects when its frame moves), and
+ * a stack can be solved from its composite's page, where the objects
+ * placed are the composite's.
+ */
+export function objectsOfStoredSolve(
+  metadata: string | null | undefined,
+): CatalogObject[] | null {
+  if (!metadata) return null;
+  let solve: unknown;
+  try {
+    solve = (JSON.parse(metadata) as Record<string, unknown>).plate_solve;
+  } catch {
+    return null;
+  }
+  if (!solve || typeof solve !== "object") return null;
+  const s = solve as Record<string, unknown>;
+  const number = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) ? value : null;
+  const ra = number(s.center_ra);
+  const dec = number(s.center_dec);
+  const width = number(s.width_deg);
+  const height = number(s.height_deg);
+  if (ra === null || dec === null || width === null || height === null) {
+    return null;
+  }
+  return queryObjectsInFovClient(
+    ra,
+    dec,
+    width,
+    height,
+    isSolveWcs(s.wcs) ? s.wcs : null,
+    frameSize(metadata),
+  );
 }

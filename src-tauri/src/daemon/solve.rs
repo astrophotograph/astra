@@ -308,6 +308,38 @@ pub async fn plate_solve_image(
         Err(e) => return internal("solve lookup task", e.to_string()),
     };
 
+    // A composite has no pixels of its own to solve: its reference stack
+    // is solved in its place, exactly as solving that stack would be, and
+    // the composite takes the solution afterwards
+    let composite_id = crate::composite::is_composite(&image).then(|| image.id.clone());
+    let image = match &composite_id {
+        None => image,
+        Some(composite_id) => {
+            let db = state.db.clone();
+            let composite_id = composite_id.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                let mut conn = db.get().map_err(|e| e.to_string())?;
+                crate::composite::store::reference_component(&mut conn, &composite_id)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+            match found {
+                Ok(Ok(Some(component))) if component.user_id == user.user_id => component,
+                Ok(Ok(_)) => {
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(serde_json::json!({ "error": "composite has no stack to solve" })),
+                    )
+                        .into_response()
+                }
+                Ok(Err(e)) => return internal("solve component lookup", e),
+                Err(e) => return internal("solve component lookup task", e.to_string()),
+            }
+        }
+    };
+    // From here on `id` is the image that is solved
+    let id = image.id.clone();
+
     if !processable(&image) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -391,6 +423,7 @@ pub async fn plate_solve_image(
     let record_id = id.clone();
     let existing_metadata = image.metadata.clone();
     let solve_for_row = solve.clone();
+    let asked_composite = composite_id.clone();
     let updated = tokio::task::spawn_blocking(move || {
         let image = persist_solve_outcome(
             &db,
@@ -408,7 +441,30 @@ pub async fn plate_solve_image(
             }
             Err(e) => log::warn!("plate solve {record_id}: not shared with composites: {e}"),
         }
-        Ok(image)
+        // The composite that was asked for takes the solution whether or
+        // not it had one, and is the row that goes back
+        let Some(composite_id) = asked_composite else {
+            return Ok(image);
+        };
+        let mut conn = db.get().map_err(|e| e.to_string())?;
+        let taken = if solve_for_row.success {
+            crate::composite::store::take_plate_solve(&mut conn, &composite_id, &image)
+                .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        match taken {
+            Some(composite) => Ok(composite),
+            // A failed solve leaves the composite as it was
+            None => {
+                use crate::db::schema::images;
+                use diesel::prelude::*;
+                images::table
+                    .find(&composite_id)
+                    .first::<Image>(&mut conn)
+                    .map_err(|e| e.to_string())
+            }
+        }
     })
     .await;
     let image = match updated {
@@ -433,10 +489,45 @@ pub async fn plate_solve_image(
     // objects), plus the fresh image row. Catalog objects are computed
     // client-side on the web — always empty here.
     let mut out = serde_json::to_value(&solve).unwrap_or_else(|_| serde_json::json!({}));
+    if composite_id.is_some() && solve.success {
+        as_composites(&mut out, &image);
+    }
     out["objects"] = serde_json::json!([]);
     out["image"] = serde_json::to_value(super::api::image_out_linked(&state, image).await)
         .unwrap_or_else(|_| serde_json::json!({}));
     Json(out).into_response()
+}
+
+/// Make a solve's response the composite's: the centre, field, frame and
+/// WCS of the composite's own frame (its reference stack's, cut to the
+/// composite's crop), as its row now stores them. The browser places the
+/// catalogue's objects with these, so they must be the frame it draws.
+fn as_composites(out: &mut serde_json::Value, composite: &Image) {
+    let metadata: serde_json::Value = composite
+        .metadata
+        .as_deref()
+        .and_then(|m| serde_json::from_str(m).ok())
+        .unwrap_or_default();
+    let Some(solve) = metadata.get("plate_solve").filter(|v| v.is_object()) else {
+        return;
+    };
+    for (stored, sent) in [
+        ("center_ra", "centerRa"),
+        ("center_dec", "centerDec"),
+        ("width_deg", "widthDeg"),
+        ("height_deg", "heightDeg"),
+        ("wcs", "wcs"),
+    ] {
+        if let Some(value) = solve.get(stored) {
+            out[sent] = value.clone();
+        }
+    }
+    // The frame's size is the composite's, which a crop made smaller
+    for (stored, sent) in [("NAXIS1", "imageWidth"), ("NAXIS2", "imageHeight")] {
+        if let Some(size) = crate::composite::grouping::header_number(&metadata, &[stored]) {
+            out[sent] = serde_json::json!(size as u32);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +552,70 @@ mod tests {
             error_message: (!success).then(|| "No match found".to_string()),
             wcs: None,
         }
+    }
+
+    #[test]
+    fn a_composites_response_is_of_its_own_frame() {
+        // What the route answers for the stack that was solved ...
+        let mut out = serde_json::to_value(fabricated_result(true)).unwrap();
+        assert_eq!(out["centerRa"], 83.822);
+        // ... and the composite's row, whose solution is that one cut to
+        // its crop
+        let pool = test_pool();
+        insert_user(&pool, "u1");
+        let row = |metadata: Option<String>| {
+            create_image_core(
+                &pool,
+                "u1",
+                CreateImageInput {
+                    collection_id: None,
+                    filename: "IC 1848 SHO.composite.json".to_string(),
+                    url: None,
+                    summary: None,
+                    description: None,
+                    content_type: None,
+                    tags: None,
+                    visibility: None,
+                    location: None,
+                    annotations: None,
+                    metadata,
+                    thumbnail: None,
+                },
+            )
+            .unwrap()
+        };
+        let composite = row(Some(
+            serde_json::json!({
+                "NAXIS1": 1862,
+                "NAXIS2": "Some(IntegerNumber(1070))",
+                "plate_solve": {
+                    "center_ra": 83.8, "center_dec": -5.4,
+                    "width_deg": 1.24, "height_deg": 0.71,
+                    "pixel_scale": 2.4, "rotation": 12.5,
+                    "wcs": { "crpix": [902.0, 540.0], "crval": [83.822, -5.391],
+                             "cd": [[-0.00066, 0.0], [0.0, -0.00066]] },
+                },
+            })
+            .to_string(),
+        ));
+        as_composites(&mut out, &composite);
+        assert_eq!(out["centerRa"], 83.8);
+        assert_eq!(out["centerDec"], -5.4);
+        assert_eq!(out["widthDeg"], 1.24);
+        assert_eq!(out["heightDeg"], 0.71);
+        assert_eq!(out["wcs"]["crpix"][0], 902.0);
+        assert_eq!(out["imageWidth"], 1862);
+        assert_eq!(out["imageHeight"], 1070);
+        // What is the solve's own stays
+        assert_eq!(out["pixelScale"], 2.4);
+        assert_eq!(out["success"], true);
+        assert_eq!(out["solveTime"], 1.5);
+
+        // A composite without a solution leaves the response alone
+        let mut out = serde_json::to_value(fabricated_result(true)).unwrap();
+        as_composites(&mut out, &row(None));
+        assert_eq!(out["centerRa"], 83.822);
+        assert_eq!(out["imageWidth"], 1920);
     }
 
     #[test]

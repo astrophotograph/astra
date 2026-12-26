@@ -726,6 +726,73 @@ pub fn share_plate_solve(conn: &mut SqliteConnection, component: &Image) -> Quer
     Ok(shared)
 }
 
+/// The stack a composite is plate solved through: its reference component
+/// (the H channel's, else the first), the one [`reference`] picks among
+/// loaded sources. A composite has no pixels of its own to solve.
+pub fn reference_component(
+    conn: &mut SqliteConnection,
+    composite_id: &str,
+) -> QueryResult<Option<Image>> {
+    let components = repository::components_of(conn, composite_id)?;
+    let Some(link) = components
+        .iter()
+        .find(|c| c.channel == "H")
+        .or(components.first())
+    else {
+        return Ok(None);
+    };
+    images::table
+        .find(&link.component_id)
+        .first::<Image>(conn)
+        .optional()
+}
+
+/// A composite was plate solved through `component`: the component's
+/// solution becomes the composite's, fitted to its crop, in place of any
+/// it had ([`share_plate_solve`] only fills an empty one). The composite's
+/// object annotations go: they were placed by the old solution, and the
+/// web app places them again from the new one. Returns the composite's
+/// row, or None when the component has no solution or the composite is
+/// gone.
+pub fn take_plate_solve(
+    conn: &mut SqliteConnection,
+    composite_id: &str,
+    component: &Image,
+) -> QueryResult<Option<Image>> {
+    let Some(solve) = metadata_of(component)
+        .get(PLATE_SOLVE_KEY)
+        .filter(|v| !v.is_null())
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let Some(composite) = images::table
+        .find(composite_id)
+        .first::<Image>(conn)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut metadata = metadata_of(&composite);
+    let Some(obj) = metadata.as_object_mut() else {
+        return Ok(None);
+    };
+    let crop = settings_of(&composite).and_then(|s| s.crop);
+    obj.insert(PLATE_SOLVE_KEY.to_string(), solve_for(solve, crop));
+    diesel::update(images::table.find(composite_id))
+        .set((
+            images::metadata.eq(Some(metadata.to_string())),
+            images::location.eq(component.location.clone()),
+            images::annotations.eq(None::<String>),
+            images::updated_at.eq(chrono::Utc::now().naive_utc()),
+        ))
+        .execute(conn)?;
+    images::table
+        .find(composite_id)
+        .first::<Image>(conn)
+        .optional()
+}
+
 fn manifest_for(composite_id: &str, sources: &[Source], crop: Option<Crop>) -> Manifest {
     Manifest::new(
         composite_id,
@@ -1358,6 +1425,7 @@ pub fn set_components(
     };
     let cropped_before = stored.as_ref().and_then(|s| s.crop);
     let mut metadata = metadata_of(&image);
+    let mut moved = false;
     if let Some(obj) = metadata.as_object_mut() {
         obj.insert(
             SETTINGS_KEY.to_string(),
@@ -1374,6 +1442,9 @@ pub fn set_components(
                 obj.insert(PLATE_SOLVE_KEY.to_string(), solve_for(solve, crop));
             }
         }
+        // The frame moved, so the pixel places of its objects are another
+        // frame's: drop them, and the web app places them again
+        moved = crop != cropped_before;
         match integration_seconds(&sources) {
             Some(seconds) => obj.insert(INTEGRATION_KEY.to_string(), serde_json::json!(seconds)),
             None => obj.remove(INTEGRATION_KEY),
@@ -1399,6 +1470,11 @@ pub fn set_components(
                     images::updated_at.eq(chrono::Utc::now().naive_utc()),
                 ))
                 .execute(conn)?;
+            if moved {
+                diesel::update(images::table.find(composite_id))
+                    .set(images::annotations.eq(None::<String>))
+                    .execute(conn)?;
+            }
             images::table.find(composite_id).first::<Image>(conn)
         })
         .map_err(internal)?

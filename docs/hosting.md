@@ -460,6 +460,23 @@ deserializes it once — in the background at startup, or on the first solve
 (`ASTRA_TETRA3_PRELOAD=0` skips the startup load) — and keeps it resident
 (several GB), so solves take the solver's own time, not the load time.
 
+A composite has no pixels of its own to solve, so `POST
+/api/images/{id}/plate-solve` on a composite solves its reference stack (the
+H channel's, else its first component) exactly as solving that stack would:
+the solution is stored on the stack, and the composite takes it in place of
+any it had, fitted to its automatic crop. The response is then the
+composite's (centre, field, `imageWidth` by `imageHeight` and WCS of its own
+frame, and its row), `solvable` is true for a composite that has components,
+and a failed solve leaves the composite as it was. (A stack solved on its
+own page only fills composites that have no solution yet.)
+
+Object annotations (`images.annotations`) are placed by the web app from the
+bundled catalogs, not by the daemon, so they follow from a solution: the
+daemon drops a composite's whenever its solution is replaced or fitted to a
+frame that moved (a solve, a re-align or a change of components that moves
+the automatic crop), and the image page places and saves them for any image
+that has a solution and none.
+
 ## Deploying
 
 `just deploy` builds the release daemon + web bundle and pushes

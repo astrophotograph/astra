@@ -1651,6 +1651,170 @@ pub(crate) mod tests {
         assert_eq!(images[0]["components"].as_array().unwrap().len(), 2);
     }
 
+    /// A composite has no pixels to solve: its page's Plate Solve solves
+    /// the reference stack, and the composite takes that solution in place
+    /// of whatever it had, with its old object annotations dropped.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_composite_is_solved_through_its_reference_stack() {
+        let (state, tmp, alice, _bob) = seeded().await;
+        let router = crate::daemon::router(state.clone());
+        // O first, so "the H stack" and "the first stack" are two answers
+        let o = upload_filter(&router, &alice, "IC 1848", "O", 32).await;
+        let h = upload_filter(&router, &alice, "IC 1848", "H", 32).await;
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&o, "O"), (&h, "H")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let id = made["id"].as_str().unwrap().to_string();
+
+        let reference =
+            crate::composite::store::reference_component(&mut state.db.get().unwrap(), &id)
+                .unwrap()
+                .unwrap();
+        assert_eq!(reference.id, h, "the H stack, not the first one");
+        // Without H, the first component
+        let s = upload_filter(&router, &alice, "IC 1848", "S", 32).await;
+        let (status, made) = create(
+            &router,
+            &alice,
+            serde_json::json!({ "components": components(&[(&o, "O"), (&s, "S")]) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let no_h = made["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            crate::composite::store::reference_component(&mut state.db.get().unwrap(), &no_h)
+                .unwrap()
+                .unwrap()
+                .id,
+            o
+        );
+        assert!(crate::composite::store::reference_component(
+            &mut state.db.get().unwrap(),
+            "nothing"
+        )
+        .unwrap()
+        .is_none());
+
+        // The flag behind the web's Plate Solve button: a composite with
+        // components, on a server that has a solver database
+        let (_, row) = send(
+            &router,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(row["solvable"], false, "no solver database on this server");
+        let db_file = tmp.path().join("tetra3.bin");
+        std::fs::write(&db_file, b"stub").unwrap();
+        let with_db = Arc::new(DaemonState {
+            db: state.db.clone(),
+            hoardfs: state.hoardfs.clone(),
+            oidc: None,
+            limits: Default::default(),
+            session_key: [7u8; 32],
+            processing: Default::default(),
+            tetra3_db: Some(db_file),
+            tetra3_cache: Default::default(),
+            uploads_dir: state.uploads_dir.clone(),
+            handles: Default::default(),
+            signer: None,
+            mailer: Arc::new(crate::mail::LogMailer::default()),
+            magic: Default::default(),
+        });
+        let solving = crate::daemon::router(with_db);
+        let (_, row) = send(
+            &solving,
+            "GET",
+            &format!("/api/images/{id}"),
+            &alice,
+            vec![],
+            &[],
+        )
+        .await;
+        assert_eq!(row["solvable"], true);
+        assert_eq!(row["processable"], false, "it still has no FITS of its own");
+        let (_, listed) = send(&solving, "GET", "/api/images", &alice, vec![], &[]).await;
+        let in_list = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.as_str())
+            .unwrap();
+        assert_eq!(in_list["solvable"], true);
+
+        // The route gets past "no FITS asset" for a composite: without a
+        // database it stops at the solver, as it does for a stack
+        let (status, body) = send(
+            &router,
+            "POST",
+            &format!("/api/images/{id}/plate-solve"),
+            &alice,
+            b"{}".to_vec(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+        // The composite has an older solution and objects placed by it
+        let stored = |id: &str| -> serde_json::Value {
+            serde_json::from_str(image_row(&state, id).unwrap().metadata.as_deref().unwrap())
+                .unwrap()
+        };
+        let mut metadata = stored(&id);
+        metadata["plate_solve"] = serde_json::json!({ "center_ra": 1.0, "center_dec": 2.0 });
+        diesel::update(images::table.find(&id))
+            .set((
+                images::metadata.eq(Some(metadata.to_string())),
+                images::annotations.eq(Some("[{\"name\":\"M 1\"}]")),
+            ))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+
+        // The stack is solved (the solver itself needs a star database;
+        // what it stores is this)
+        let mut metadata = stored(&h);
+        metadata["plate_solve"] = serde_json::json!({
+            "center_ra": 43.0, "center_dec": 60.0, "width_deg": 1.0, "height_deg": 1.0,
+        });
+        diesel::update(images::table.find(&h))
+            .set((
+                images::metadata.eq(Some(metadata.to_string())),
+                images::location.eq(Some("RA: 43".to_string())),
+            ))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+        let h_row = image_row(&state, &h).unwrap();
+
+        let taken =
+            crate::composite::store::take_plate_solve(&mut state.db.get().unwrap(), &id, &h_row)
+                .unwrap()
+                .unwrap();
+        assert_eq!(taken.id, id);
+        assert_eq!(stored(&id)["plate_solve"]["center_ra"], 43.0, "replaced");
+        assert_eq!(taken.location.as_deref(), Some("RA: 43"));
+        assert_eq!(taken.annotations, None, "placed by the old solution");
+        // What else the composite's metadata held is still there
+        assert!(stored(&id).get("composite").is_some());
+
+        // A stack without a solution gives nothing and changes nothing
+        let o_row = image_row(&state, &o).unwrap();
+        assert!(crate::composite::store::take_plate_solve(
+            &mut state.db.get().unwrap(),
+            &id,
+            &o_row
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(stored(&id)["plate_solve"]["center_ra"], 43.0);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_composite_takes_the_plate_solution_of_its_components() {
         let (state, _tmp, alice, _bob) = seeded().await;
@@ -2432,7 +2596,12 @@ pub(crate) mod tests {
         }
         assert!(state.processing.try_acquire("alice").is_some());
 
-        // A render that changes only the look keeps the crop.
+        // A render that changes only the look keeps the crop, and the
+        // objects placed on that frame.
+        diesel::update(images::table.find(&id))
+            .set(images::annotations.eq(Some("[{\"name\":\"NGC 1499\"}]")))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
         let render = format!("/api/composites/{id}/render");
         let (status, _) = send(
             &router,
@@ -2451,6 +2620,10 @@ pub(crate) mod tests {
         );
         assert_eq!(editor_payload(&router, &alice, &id, "").await.1, size);
         assert_eq!(solution_of(&id), fitted, "and its plate solution");
+        assert_eq!(
+            image_row(&state, &id).unwrap().annotations.as_deref(),
+            Some("[{\"name\":\"NGC 1499\"}]")
+        );
 
         // A solution that arrives after the composite was made is fitted
         // the same way.
@@ -2469,6 +2642,25 @@ pub(crate) mod tests {
                 .unwrap();
         assert_eq!(shared, 1);
         assert_eq!(solution_of(&id), fitted);
+
+        // And one the composite takes over a solution it has (solved from
+        // its own page): fitted too, the objects of the old one gone.
+        {
+            let row = image_row(&state, &id).unwrap();
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
+            metadata["plate_solve"] = serde_json::json!({ "center_ra": 1.0 });
+            diesel::update(images::table.find(&id))
+                .set(images::metadata.eq(Some(metadata.to_string())))
+                .execute(&mut state.db.get().unwrap())
+                .unwrap();
+        }
+        let taken =
+            crate::composite::store::take_plate_solve(&mut state.db.get().unwrap(), &id, &h_row)
+                .unwrap()
+                .unwrap();
+        assert_eq!(solution_of(&id), fitted);
+        assert_eq!(taken.annotations, None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2521,6 +2713,12 @@ pub(crate) mod tests {
             "two channels",
         );
 
+        // Objects were placed on this frame
+        diesel::update(images::table.find(&id))
+            .set(images::annotations.eq(Some("[{\"name\":\"M 1\",\"pixelX\":40}]")))
+            .execute(&mut state.db.get().unwrap())
+            .unwrap();
+
         // Hydrogen arrives: it becomes the reference, and both are
         // measured against it.
         let h = up("H", (0.0, 0.0), 1).await;
@@ -2538,6 +2736,9 @@ pub(crate) mod tests {
         assert_eq!(manifest.crop, None);
         let row = image_row(&state, &id).unwrap();
         assert_eq!(settings_of(&row).unwrap().crop, None);
+        // The objects were placed on a frame five columns narrower: they
+        // go, for the web app to place again
+        assert_eq!(row.annotations, None);
         let metadata: serde_json::Value =
             serde_json::from_str(row.metadata.as_deref().unwrap()).unwrap();
         assert_eq!(metadata["NAXIS1"], STARS);
