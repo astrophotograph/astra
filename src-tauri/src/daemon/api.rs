@@ -702,6 +702,65 @@ pub async fn image_preview(
     serve_variant(state, user, id, Quality::Preview, headers).await
 }
 
+/// Long edge, in pixels, of the picture a card shows ([`image_card`]): a
+/// card a third of a wide page across, on a screen of two device pixels
+/// to one.
+pub(crate) const CARD_EDGE: u32 = 960;
+const CARD_QUALITY: u8 = 80;
+
+/// `GET /api/images/{id}/card`: the image's preview scaled down for a
+/// card (long edge [`CARD_EDGE`]). The thumbnail is 256 pixels, made for
+/// small tiles, and shows its pixels on anything larger; the preview is
+/// the better part of a megabyte. Scaled per request, from the preview
+/// the store already holds, and cached by the browser like the other two
+/// (the same ETag, checked before any work is done).
+pub async fn image_card(
+    State(state): State<Arc<DaemonState>>,
+    user: AuthedUser,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let preview = serve_variant(state, user, id, Quality::Preview, headers).await;
+    card_of(preview).await
+}
+
+/// A served picture, scaled down to a card's size. Whatever is not a
+/// picture this can read, or is already small enough, goes out as it is.
+async fn card_of(response: Response) -> Response {
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => return internal("card body", e.to_string()),
+    };
+    let picture = bytes.clone();
+    let scaled = tokio::task::spawn_blocking(move || {
+        let rgb = image::load_from_memory(&picture).ok()?.to_rgb8();
+        if rgb.width().max(rgb.height()) <= CARD_EDGE {
+            return None;
+        }
+        crate::processing::encode_jpeg(&rgb, CARD_EDGE, CARD_QUALITY)
+            .ok()
+            .map(|(jpeg, _)| jpeg)
+    })
+    .await
+    .ok()
+    .flatten();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    match scaled {
+        Some(jpeg) => {
+            parts.headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("image/jpeg"),
+            );
+            Response::from_parts(parts, axum::body::Body::from(jpeg))
+        }
+        None => Response::from_parts(parts, axum::body::Body::from(bytes)),
+    }
+}
+
 /// Content-addressed blob id plus the row's update stamp: changes when the
 /// bytes change *or* when processing replaces the served variants.
 fn etag_for(image: &crate::db::models::Image) -> String {
@@ -1328,6 +1387,120 @@ mod tests {
 
         // Cross-user: bytes are invisible, like the row itself.
         let (status, _, _) = get(&router, &bob, &uri, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A card gets the preview scaled to a card's size: sharper than the
+    /// 256 px thumbnail, a fraction of the preview's bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_card_is_the_preview_at_a_cards_size() {
+        let (state, _tmp, alice, bob, small) = seeded().await;
+
+        // A picture larger than a card: 2400 x 1200, with detail in it
+        let wide = {
+            let picture = image::RgbImage::from_fn(2400, 1200, |x, y| {
+                image::Rgb([
+                    (x % 251) as u8,
+                    (y % 241) as u8,
+                    ((x * 7 + y * 13) % 239) as u8,
+                ])
+            });
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(picture)
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            let blob_id = {
+                #[allow(clippy::await_holding_lock)]
+                let hfs = state.hoardfs.lock().unwrap();
+                hfs.put_file("user-alice", "/gallery/wide.png", &png.into_inner())
+                    .await
+                    .unwrap();
+                hfs.get_file_info("user-alice", "/gallery/wide.png")
+                    .unwrap()
+                    .current_version
+                    .blob_id
+            };
+            let image = seed_image(&state.db, "alice", "wide.png");
+            let metadata = serde_json::json!({ "hoardfs": { "hfs_path": "/gallery/wide.png" } });
+            use crate::db::schema::images;
+            diesel::update(images::table.find(&image.id))
+                .set((
+                    images::blob_id.eq(Some(blob_id)),
+                    images::metadata.eq(Some(metadata.to_string())),
+                ))
+                .execute(&mut state.db.get().unwrap())
+                .unwrap();
+            image
+        };
+        let router = crate::daemon::router(state.clone());
+        let size = |bytes: &[u8]| {
+            let picture = image::load_from_memory(bytes).unwrap();
+            (picture.width(), picture.height())
+        };
+
+        let uri = format!("/api/images/{}/card", wide.id);
+        let (status, headers, card) = get(&router, &alice, &uri, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "private, max-age=3600"
+        );
+        assert_eq!(
+            size(&card),
+            (CARD_EDGE, CARD_EDGE / 2),
+            "the long edge, in proportion"
+        );
+
+        // Between the two stored sizes
+        let (_, preview_headers, preview) = get(
+            &router,
+            &alice,
+            &format!("/api/images/{}/preview", wide.id),
+            &[],
+        )
+        .await;
+        let (_, _, thumbnail) = get(
+            &router,
+            &alice,
+            &format!("/api/images/{}/thumbnail", wide.id),
+            &[],
+        )
+        .await;
+        assert!(size(&preview).0 > CARD_EDGE, "{:?}", size(&preview));
+        assert!(size(&thumbnail).0 < CARD_EDGE, "{:?}", size(&thumbnail));
+        assert!(card.len() < preview.len());
+
+        // Cached as the preview is: the same ETag, and a 304 for it
+        let etag = headers
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            preview_headers.get(header::ETAG).unwrap().to_str().unwrap(),
+            etag
+        );
+        let (status, _, body) = get(&router, &alice, &uri, &[(header::IF_NONE_MATCH, &etag)]).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+
+        // A picture smaller than a card is not enlarged
+        let (status, _, card) = get(
+            &router,
+            &alice,
+            &format!("/api/images/{}/card", small.id),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(size(&card), (64, 64));
+
+        // Only the owner's, and only images there are
+        let (status, _, _) = get(&router, &bob, &uri, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, _) = get(&router, &alice, "/api/images/nope/card", &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

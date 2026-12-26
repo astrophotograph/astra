@@ -42,6 +42,7 @@ import SkyMapSheet from "@/components/SkyMapSheet";
 import { useSkyMapImages } from "@/hooks/use-sky-map-images";
 import type { Collection, BulkScanPreview, Image } from "@/lib/tauri/commands";
 import { isTauri, parseTags, scanApi } from "@/lib/tauri/commands";
+import { cardImageSrc } from "@/lib/card-image";
 
 /**
  * Format seconds as human-readable duration
@@ -1095,10 +1096,14 @@ function CollectionCard({
           {/* Image area */}
           <div className="relative aspect-[4/3] bg-slate-700">
             {/* Preview thumbnail */}
+            {/* A card this size shows the pixels of the 256 px
+                thumbnail: the daemon's card-sized picture instead */}
             {previewImage?.thumbnail && (
               <img
-                src={previewImage.thumbnail}
+                src={cardImageSrc(previewImage)}
                 alt={collection.name}
+                loading="lazy"
+                decoding="async"
                 className="absolute inset-0 w-full h-full object-cover"
               />
             )}

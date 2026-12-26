@@ -303,6 +303,7 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         )
         .route("/images/{id}/thumbnail", get(api::image_thumbnail))
         .route("/images/{id}/preview", get(api::image_preview))
+        .route("/images/{id}/card", get(api::image_card))
         .route(
             "/images/{id}/process",
             axum::routing::post(process::process_image),

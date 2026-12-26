@@ -61,6 +61,13 @@ dedicated VM with egress filtering so a compromise can't move laterally.
   plus `ASTRA_MAIL_FROM`) enables magic-link sign-in emails; without it
   the daemon logs the message it would have sent (see "Magic-link
   sign-in" below).
+- Pictures of an image come in three sizes from the owner's API:
+  `/api/images/{id}/thumbnail` (256 px, for small tiles), `/preview`
+  (1920 px) and `/card` (long edge 960 px, for large cards such as a
+  session on the observations page). The first two are stored renditions;
+  a card is the preview scaled down per request (about a tenth of a
+  second of CPU, and a fifth of the preview's bytes), cached by the
+  browser under the preview's ETag; nothing is kept on the server.
 - Pipeline runs are limited: one at a time per user, and
   `ASTRA_PROCESSING_SLOTS` (default 2) at a time on the whole server, all
   users together. A run peaks above a gigabyte on a 26 MP frame and pins
