@@ -1722,6 +1722,7 @@ pub(crate) mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         let solving = crate::daemon::router(with_db);
         let (_, row) = send(

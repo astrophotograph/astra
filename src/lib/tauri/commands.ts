@@ -144,6 +144,10 @@ export interface Image {
   /** Server-truth flag from the daemon API: a processable FITS asset
    *  exists server-side. Absent on desktop (use local fits_url checks). */
   processable?: boolean;
+  /** Server-truth flag from the daemon API: the refined pass is on for
+   *  this image's owner and takes this image (`@/lib/refine`). Absent on
+   *  desktop. */
+  refinable?: boolean;
   /** Owner's "keep out of my library listing" flag. Listing only: the
    *  image stays in its collections and publishes normally. */
   hidden: boolean;
@@ -424,6 +428,16 @@ export const imageApi = {
    *  picture again and answers the image. */
   setCrop: (id: string, rect: { x: number; y: number; w: number; h: number } | null) =>
     invoke<Image>("set_image_crop", { id, rect }),
+
+  /** Web: run the refined pass over an image now (`@/lib/refine`). The
+   *  daemon answers at once with the image, its pass queued; the picture
+   *  follows a minute or so later. */
+  refine: (id: string) => invoke<Image>("refine_image", { id }),
+
+  /** Web: choose which picture an image shows, the one an upload gets
+   *  ("fast") or the refined one. The daemon answers the image. */
+  setLook: (id: string, look: "fast" | "refined") =>
+    invoke<Image>("set_image_look", { id, look }),
 
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),

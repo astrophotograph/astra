@@ -1,0 +1,278 @@
+//! The refined picture: a second, slower pass over an uploaded stack that
+//! borrows Seti Astro Suite Pro's algorithms for what Astra's own
+//! pipeline does less well (colour calibration against a star catalogue,
+//! AI sharpening and denoising) and keeps Astra's stretch.
+//!
+//! The Suite runs elsewhere, on a machine with a GPU, behind a small HTTP
+//! service ([`client`]). The pass ([`pass`]) is:
+//!
+//! 1. Suite, on the linear data: gradient removal, colour calibration,
+//!    neutral sky, sharpen. Which recipe and which curves comes from the
+//!    stack's header ([`plan`]).
+//! 2. Astra: its stretch, with one range for all channels so the
+//!    calibration survives it.
+//! 3. Suite: denoise of the stretched picture.
+//!
+//! What it leaves behind:
+//!
+//! - the **master**, the whole frame at full size, as the
+//!   `custom:refined` variant of the image's file. Like an attached
+//!   rendition's `Full` variant it is durable: nothing else writes it.
+//! - `metadata.refined`: the state of the pass and what it ran.
+//! - the image's Preview and Thumbnail, drawn from the master, **if nobody
+//!   has chosen another look meanwhile** (`metadata.processing` absent, or
+//!   already `engine: "refined"`). A picture someone processed or attached
+//!   is theirs; the master is stored beside it and can be chosen later
+//!   (`POST /api/images/{id}/look`).
+//!
+//! Like the automatic composites it runs off the upload path and is
+//! careful in the same way: [`on_image_stored`] returns at once, the work
+//! happens in a task of its own, and nothing here can fail an upload. One
+//! image is refined at a time on the whole server, because the service
+//! runs one job at a time.
+//!
+//! Off unless `ASTRA_REFINE_URL` is set.
+
+pub mod client;
+pub mod pass;
+pub mod plan;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hoardfs_core::Quality;
+use tokio::runtime::Handle;
+
+use crate::daemon::DaemonState;
+use crate::db::models::Image;
+
+/// `metadata.processing.engine` while the refined picture is the shown one.
+pub const ENGINE: &str = "refined";
+/// The metadata key of the pass's record.
+pub const METADATA_KEY: &str = "refined";
+
+/// The service's address, e.g. `https://saspro.bcc.sh`. Unset: off.
+pub const URL_ENV: &str = "ASTRA_REFINE_URL";
+/// Where its bearer token is (`file:<path>`, `env:<VAR>`, `ho:<name>`).
+pub const TOKEN_SOURCE_ENV: &str = "ASTRA_REFINE_TOKEN_SOURCE";
+/// User ids the pass runs for, comma separated. Unset: everyone.
+pub const USERS_ENV: &str = "ASTRA_REFINE_USERS";
+/// The owner's filter names and the Suite's curve for each, as
+/// `name=curve,name=curve`: e.g. `220=NB_OIII_3NM+HA_3NM`.
+pub const FILTERS_ENV: &str = "ASTRA_REFINE_FILTERS";
+
+/// The variant the master is stored as.
+pub fn quality() -> Quality {
+    Quality::Custom("refined".to_string())
+}
+
+pub struct Config {
+    pub client: client::Client,
+    /// `None`: every user.
+    pub users: Option<Vec<String>>,
+    pub filters: Vec<(String, String)>,
+    /// How long to wait before each further try when the service does not
+    /// answer; its length is the number of further tries.
+    pub retry_after: Vec<Duration>,
+}
+
+impl Config {
+    pub fn new(client: client::Client) -> Self {
+        Self {
+            client,
+            users: None,
+            filters: Vec::new(),
+            retry_after: vec![Duration::from_secs(60), Duration::from_secs(300)],
+        }
+    }
+}
+
+struct Inner {
+    config: Config,
+    /// One image at a time. Tokio's mutex is fair, so images are refined
+    /// in the order they asked.
+    turn: tokio::sync::Mutex<()>,
+}
+
+/// The daemon's handle on the feature; `default()` is off.
+#[derive(Clone, Default)]
+pub struct Refine(Option<Arc<Inner>>);
+
+impl Refine {
+    pub fn with(config: Config) -> Self {
+        Self(Some(Arc::new(Inner {
+            config,
+            turn: tokio::sync::Mutex::new(()),
+        })))
+    }
+
+    /// From the environment. Off when [`URL_ENV`] is unset; an address
+    /// with no readable token is a startup error, so a daemon told to
+    /// refine never silently does not.
+    pub fn from_env() -> Result<Self, String> {
+        let Some(url) = std::env::var(URL_ENV).ok().filter(|u| !u.trim().is_empty()) else {
+            log::info!("refined pictures off: {URL_ENV} not set");
+            return Ok(Self::default());
+        };
+        let spec = std::env::var(TOKEN_SOURCE_ENV)
+            .map_err(|_| format!("{URL_ENV} is set but {TOKEN_SOURCE_ENV} is not"))?;
+        let token = crate::mail::read_secret(&spec)
+            .map_err(|e| format!("{TOKEN_SOURCE_ENV}={spec:?}: {e}"))?;
+        let mut config = Config::new(client::Client::new(url.trim(), &token)?);
+        config.users = std::env::var(USERS_ENV).ok().map(|v| list(&v));
+        config.filters = std::env::var(FILTERS_ENV)
+            .ok()
+            .map(|v| {
+                list(&v)
+                    .iter()
+                    .filter_map(|pair| {
+                        let (name, curve) = pair.split_once('=')?;
+                        Some((name.trim().to_string(), curve.trim().to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        log::info!(
+            "refined pictures on: {} for {}",
+            url.trim(),
+            config
+                .users
+                .as_ref()
+                .map_or("every user".to_string(), |u| u.join(", "))
+        );
+        Ok(Self::with(config))
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether the pass runs for this user.
+    pub fn for_user(&self, user_id: &str) -> bool {
+        self.0.as_ref().is_some_and(|inner| {
+            inner
+                .config
+                .users
+                .as_ref()
+                .is_none_or(|users| users.iter().any(|u| u == user_id))
+        })
+    }
+}
+
+fn list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The pass's record on an image (`metadata.refined`), if it has one.
+pub fn info(image: &Image) -> Option<serde_json::Value> {
+    let root = serde_json::from_str::<serde_json::Value>(image.metadata.as_deref()?).ok()?;
+    root.get(METADATA_KEY).filter(|v| v.is_object()).cloned()
+}
+
+/// Whether the image's Preview and Thumbnail are the refined picture.
+pub fn is_shown(image: &Image) -> bool {
+    crate::daemon::rendition::processing_info(image)
+        .and_then(|p| p.get("engine").and_then(|e| e.as_str().map(str::to_string)))
+        .is_some_and(|engine| engine == ENGINE)
+}
+
+/// Whether there is a refined master of the file the image has now.
+pub fn has_master(image: &Image) -> bool {
+    info(image).is_some_and(|r| {
+        r.get("state").and_then(|s| s.as_str()) == Some("done")
+            && r.get("source_blob").and_then(|b| b.as_str()) == image.blob_id.as_deref()
+            && image.blob_id.is_some()
+    })
+}
+
+/// Why an image is not refined, or `Ok` when it can be.
+pub fn eligible(image: &Image) -> Result<(), &'static str> {
+    if crate::composite::is_composite(image) {
+        return Err("a composite is drawn from its components");
+    }
+    if !crate::daemon::process::processable(image) {
+        return Err("not a FITS image");
+    }
+    if crate::daemon::rendition::is_externally_processed(image) {
+        return Err("its picture was attached from outside Astra");
+    }
+    Ok(())
+}
+
+/// An image's bytes were just stored: refine it, later and elsewhere, if
+/// the feature is on for its owner. Returns immediately; never fails.
+pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
+    if state.refine.for_user(user_id) {
+        spawn(state, rt, user_id, image_id);
+    }
+}
+
+/// Queue the pass for one image. The caller has checked that the feature
+/// is on for the user.
+pub fn spawn(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
+    let Some(inner) = state.refine.0.clone() else {
+        return;
+    };
+    let (state, user_id, image_id) = (state.clone(), user_id.to_string(), image_id.to_string());
+    // Counted from here, before the task exists, to its end
+    let counted = state.processing.background_pass();
+    rt.spawn(async move {
+        let _counted = counted;
+        pass::mark_queued(&state, &image_id).await;
+        let _turn = inner.turn.lock().await;
+        match pass::run(&state, &inner.config, &user_id, &image_id).await {
+            pass::Outcome::Shown => log::info!("refined {image_id} for {user_id}: now shown"),
+            pass::Outcome::Stored => {
+                log::info!("refined {image_id} for {user_id}: stored beside the owner's picture")
+            }
+            pass::Outcome::Skipped(why) => {
+                log::info!("refine of {image_id} for {user_id} skipped: {why}")
+            }
+            pass::Outcome::Failed(why) => {
+                log::warn!("refine of {image_id} for {user_id} failed: {why}")
+            }
+        }
+    });
+}
+
+/// At startup: images whose pass was queued or running when the daemon
+/// stopped are queued again (the queue is in memory).
+pub fn requeue_unfinished(state: &Arc<DaemonState>, rt: &Handle) {
+    use crate::db::schema::images;
+    use diesel::prelude::*;
+
+    if !state.refine.enabled() {
+        return;
+    }
+    let rows: Vec<Image> = match state.db.get() {
+        Ok(mut conn) => images::table
+            .filter(images::metadata.like("%\"refined\"%"))
+            .load(&mut conn)
+            .unwrap_or_default(),
+        Err(e) => {
+            log::warn!("refine: could not look for unfinished passes: {e}");
+            return;
+        }
+    };
+    let mut queued = 0;
+    for image in rows {
+        let unfinished = info(&image)
+            .and_then(|r| r.get("state").and_then(|s| s.as_str().map(str::to_string)))
+            .is_some_and(|s| s == "queued" || s == "running");
+        if unfinished && state.refine.for_user(&image.user_id) {
+            spawn(state, rt, &image.user_id, &image.id);
+            queued += 1;
+        }
+    }
+    if queued > 0 {
+        log::info!("refine: {queued} unfinished pass(es) queued again");
+    }
+}
+
+#[cfg(test)]
+mod tests;

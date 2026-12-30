@@ -618,6 +618,9 @@ async fn store_asset(
         // is decided and rendered in a task of its own, after this request
         // has been answered; it cannot fail or slow the put.
         crate::composite::auto::on_image_stored(&state2, &rt, &user_id, &image.id);
+        // The refined picture, likewise: a second pass on another machine
+        // that replaces the one just made a minute or so from now.
+        crate::refine::on_image_stored(&state2, &rt, &user_id, &image.id);
         // The put regenerated the renditions of `stored_blob` (a re-push
         // of already-known content rewrites them in place): forget their
         // cached digests so the re-sign below hashes the bytes it has.
@@ -966,6 +969,7 @@ mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         (state, tmp, alice, bob)
     }

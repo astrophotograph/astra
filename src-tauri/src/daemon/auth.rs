@@ -526,6 +526,7 @@ mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         (state, tmp)
     }

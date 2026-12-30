@@ -1,0 +1,73 @@
+import { describe, expect, it } from "vitest";
+import { problemText, refineView } from "./refine";
+
+const of = (metadata: unknown, refinable = true) =>
+  refineView({
+    metadata: metadata === null ? null : JSON.stringify(metadata),
+    refinable,
+  });
+
+describe("refineView", () => {
+  it("offers nothing when the pass is off for the image", () => {
+    expect(of({}, false).available).toBe(false);
+    expect(refineView({ metadata: null }).available).toBe(false);
+  });
+
+  it("reads an image that was never refined", () => {
+    expect(of(null)).toMatchObject({
+      state: "none",
+      pending: false,
+      ready: false,
+      look: "fast",
+    });
+    expect(refineView({ metadata: "not json", refinable: true }).state).toBe(
+      "none",
+    );
+  });
+
+  it("is pending while queued or running", () => {
+    expect(of({ refined: { state: "queued" } }).pending).toBe(true);
+    expect(
+      of({ refined: { state: "running", started_at: "2026-12-30T18:00:00Z" } })
+        .pending,
+    ).toBe(true);
+  });
+
+  it("says which picture is shown", () => {
+    const done = { state: "done", seconds: 33.1 };
+    expect(
+      of({ refined: done, processing: { engine: "refined" } }),
+    ).toMatchObject({ ready: true, look: "refined" });
+    expect(of({ refined: done })).toMatchObject({ ready: true, look: "fast" });
+    expect(
+      of({ refined: done, processing: { engine: "processinator-native" } })
+        .look,
+    ).toBe("own");
+  });
+
+  it("carries why a try ended without a picture", () => {
+    const failed = of({
+      refined: { state: "failed", reason: "failed", error: "spcc: no stars" },
+    });
+    expect(failed).toMatchObject({ ready: false, problem: "spcc: no stars" });
+    expect(problemText(failed)).toContain("spcc: no stars");
+    const down = of({
+      refined: {
+        state: "failed",
+        reason: "unavailable",
+        error: "the processing service did not answer: connection refused",
+      },
+    });
+    expect(problemText(down)).toBe(
+      "The refining service could not be reached.",
+    );
+    expect(
+      of({ refined: { state: "skipped", reason: "not a FITS image" } }).problem,
+    ).toBe("not a FITS image");
+    expect(problemText(of({ refined: { state: "done" } }))).toBe("");
+  });
+
+  it("ignores a record it does not understand", () => {
+    expect(of({ refined: { state: "sideways" } }).state).toBe("none");
+  });
+});

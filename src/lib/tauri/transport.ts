@@ -401,6 +401,14 @@ const WEB_ROUTES = {
   // before it answers, with the image as it then is.
   set_image_crop: (a: Args) =>
     json<Image>("POST", `/api/images/${a.id}/crop`, a.rect ?? null).then(webThumbnail),
+  // The refined picture (`@/lib/refine`): queue the pass, and choose
+  // which picture is shown. Both answer `{ image }`.
+  refine_image: (a: Args) =>
+    json<{ image: Image }>("POST", `/api/images/${a.id}/refine`).then((r) => webThumbnail(r.image)),
+  set_image_look: (a: Args) =>
+    json<{ image: Image }>("POST", `/api/images/${a.id}/look`, { look: a.look }).then((r) =>
+      webThumbnail(r.image),
+    ),
   regenerate_preview: async (a: Args) => {
     // Desktop Apply runs the MTF pipeline locally; on web the daemon runs
     // the same pipeline via the process endpoint's "mtf" method and
@@ -577,6 +585,8 @@ type InScopeCommand =
   | "get_stretch_data"
   | "render_composite"
   | "set_image_crop"
+  | "refine_image"
+  | "set_image_look"
   | "regenerate_preview"
   | "attach_rendition"
   | "revert_rendition"

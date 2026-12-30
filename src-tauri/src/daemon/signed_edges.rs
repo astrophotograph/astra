@@ -469,6 +469,7 @@ pub(crate) mod tests {
             handles: fake_handles(key.clone()),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
             signer: Some(Arc::new(signer)),
         });
         Signed {
@@ -774,6 +775,7 @@ pub(crate) mod tests {
             handles: fake_handles(s.key.clone()),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
             signer: None,
         });
         let router = router(state.clone());
@@ -809,6 +811,7 @@ pub(crate) mod tests {
             handles: fake_handles(other.verifying_key()),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
             signer: s.state.signer.clone(),
         });
         let router = router(state.clone());

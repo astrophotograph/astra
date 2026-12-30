@@ -21,6 +21,8 @@
 //!
 //! - with the image's own recipe (`metadata.processing.recipe`) when it
 //!   has been processed here, so its look stays;
+//! - from the refined master when the refined picture is the one shown
+//!   (`crate::refine`): the pass that made it is not run again;
 //! - otherwise with the look an upload gets (`fits_variant`);
 //! - not at all when the preview was attached from outside Astra
 //!   (`rendition`): that picture is the owner's own file. The crop is
@@ -153,6 +155,11 @@ fn redraw(
         return Err(Refusal::SourceUnavailable);
     }
     let (preview, thumbnail) = match stored_recipe(image) {
+        // The refined picture is cut from its master: it has no recipe
+        // to run again, and the chain that made it is minutes long
+        _ if crate::refine::is_shown(image) => {
+            crate::refine::pass::draw_master(state, rt, user_id, image, crop)?
+        }
         Some(recipe) => {
             let drawn = crate::processing::recipe_fits_bytes(bytes, recipe, crop)?;
             (drawn.preview_jpeg, drawn.thumbnail_jpeg)

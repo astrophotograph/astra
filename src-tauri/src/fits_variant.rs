@@ -88,7 +88,7 @@ pub fn render_default(
 
 /// Longest side and JPEG quality of a rendition; `None` for a quality
 /// that is not made from a FITS file.
-fn sizes(quality: &Quality) -> Option<(u32, u8)> {
+pub(crate) fn sizes(quality: &Quality) -> Option<(u32, u8)> {
     match quality {
         Quality::Thumbnail => Some((256, 70)),
         Quality::Preview => Some((1920, 85)),
@@ -98,7 +98,11 @@ fn sizes(quality: &Quality) -> Option<(u32, u8)> {
 }
 
 /// `img` no larger than `max_dim` a side, as a JPEG.
-fn encode(img: &image::RgbImage, max_dim: u32, jpeg_quality: u8) -> HoardResult<VariantOutput> {
+pub(crate) fn encode(
+    img: &image::RgbImage,
+    max_dim: u32,
+    jpeg_quality: u8,
+) -> HoardResult<VariantOutput> {
     let (width, height) = (img.width(), img.height());
 
     // Resize if needed

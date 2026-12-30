@@ -1118,6 +1118,7 @@ pub(crate) mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         (state, tmp, alice, bob, image)
     }
@@ -1487,6 +1488,7 @@ pub(crate) mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         let router = crate::daemon::router(full.clone());
         let others = [
@@ -2451,6 +2453,7 @@ pub(crate) mod tests {
             handles: Default::default(),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
             signer: Some(Arc::new(crate::daemon::gallery::tests::test_signer())),
         });
 
@@ -2754,6 +2757,7 @@ pub(crate) mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         let router = crate::daemon::router(with_db);
         let (_, _, body) = request(

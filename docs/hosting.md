@@ -466,6 +466,92 @@ rectangle would name other pixels. This removes what the automatic crop
 cannot, a stack's own ragged border (the few pixels left down the left
 edge of the 2026-12-14 NGC 1499 composite).
 
+### The refined picture (a second pass on a machine with a GPU)
+
+The picture an upload gets is made in a second or two on the server's
+own processors. The refined picture is a slower second pass over the
+same stack that borrows Seti Astro Suite Pro for what Astra's own
+pipeline does less well and keeps Astra's stretch
+(`src-tauri/src/refine/`):
+
+1. Suite, on the linear data: gradient removal, colour calibration
+   against a star catalogue (SPCC), neutral sky, AI sharpen.
+2. Astra: the upload stretch, with one range for all channels so the
+   calibration survives it.
+3. Suite: AI denoise of the stretched picture.
+
+The Suite does not run here. It runs behind `saspro-mcp`'s HTTP service
+on a machine with a GPU (about 35 s for a 2 MP Seestar stack, four
+minutes for 26 MP); the daemon uploads the stack under a random name,
+runs the jobs, downloads the result and deletes its files there.
+
+**What is stored.** The refined master, the whole frame at full size, is
+the `custom:refined` variant of the image's file (JPEG, quality 95).
+Like an attached rendition's `Full` variant, nothing else writes it. The
+state of the pass is `metadata.refined`:
+
+    { "state": "queued" | "running" | "done" | "failed" | "skipped",
+      "reason", "error",                       // failed, skipped
+      "seconds", "recipe", "osc_camera", "lp_filter",
+      "gradient_removal", "warnings", "chain", // done
+      "source_blob", "width", "height" }
+
+**Which picture is shown.** Preview and Thumbnail stay the variants
+every page and published record reads. When a pass ends and nobody has
+chosen another look (`metadata.processing` absent, or already
+`engine: "refined"`), they are drawn from the master, cut to the owner's
+crop, `metadata.processing` becomes
+`{ "engine": "refined", "processed_at", "crop" }` and the blob digests
+follow as for any rewritten variant. A picture the owner made in Process
+or attached from outside is theirs: the master is stored beside it and
+not shown. While the refined picture is shown, the crop route cuts the
+new picture from the master and runs nothing again.
+
+**When it runs.** After an upload stores an image, in a task of its own:
+it cannot fail or slow an upload. One image at a time on the whole
+server (the service runs one job at a time), in the order they asked.
+A pass that was queued or running when the daemon stopped is queued
+again at startup. Not refined: composites, images that are not FITS,
+and images whose picture was attached from outside.
+
+**When it goes wrong.** A service that does not answer or stays busy is
+tried three times (after 1 and 5 minutes), then the pass is `failed`
+with `reason: "unavailable"`. A linear half that fails, or whose result
+the service warns about, is run once more without gradient removal (it
+breaks on a nebula that fills the frame); after that the pass is
+`failed`. Either way the fast picture stays and the owner can ask again.
+
+**Routes** (the owner's session or token):
+
+| Route | Does | Answers |
+|---|---|---|
+| `POST /api/images/{id}/refine` | Queue the pass now. | 202 `{ image }`, its `metadata.refined.state` `queued` |
+| `POST /api/images/{id}/look` `{"look": "fast" \| "refined"}` | Choose the shown picture. `fast` draws the upload picture again; the master is kept. | 200 `{ image }` |
+
+409 `refine_unavailable`: off, or not on for this user. 409
+`no_refined_picture`: `look: refined` with no master of the file the
+image has now. 409 `processed_elsewhere`: the picture was attached from
+outside, or `look: fast` over a picture made in Process (change that
+there). 422 `not_refinable`: a composite, or not a FITS image. 429: the
+user has another run in flight. Images in API answers carry
+`refinable`: the pass is on for the owner and takes this image.
+
+**Environment.** Off unless the address is set.
+
+| Variable | Meaning |
+|---|---|
+| `ASTRA_REFINE_URL` | The service, e.g. `https://saspro.bcc.sh`. Unset: no refined pictures, the routes answer 409. |
+| `ASTRA_REFINE_TOKEN_SOURCE` | Where its bearer token is, as `file:<path>` / `env:<VAR>` / `ho:<name>`. Set address with no readable token: the daemon refuses to start. |
+| `ASTRA_REFINE_USERS` | User ids the pass runs for, comma separated. Unset: every user. |
+| `ASTRA_REFINE_FILTERS` | The Suite's SPCC curve for each of the owner's filter names (`FILTER` in the header), as `name=curve,name=curve`. Cameras the daemon does not know by itself only; Seestar S30 and S50 stacks pick their curve from `INSTRUME` and `FILTER`. |
+
+Which recipe a stack gets: mono → stretch only; a colour camera the
+service has a curve for → `osc_broadband` with that curve; any other
+colour stack → `osc_quick` (no catalogue calibration).
+
+To try the chain against the real service from a checkout, see the
+`live` test in `src-tauri/src/refine/tests.rs`.
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

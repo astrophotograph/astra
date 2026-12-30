@@ -1,0 +1,175 @@
+//! The refined picture's two routes (`crate::refine` has the pass).
+//!
+//! `POST /api/images/{id}/refine`: queue the pass for one image now: an
+//! image that was uploaded before the feature was on, or whose pass
+//! failed. Answers 202 with the image; its `metadata.refined.state` is
+//! `queued`, and moves to `running`, then `done`, `failed` or `skipped`.
+//!
+//! `POST /api/images/{id}/look` with `{"look": "fast" | "refined"}`:
+//! choose which picture the image shows. `refined` draws the Preview and
+//! Thumbnail from the stored master; `fast` draws the picture an upload
+//! gets. The master is kept either way. Answers 200 with the image.
+//!
+//! - 404: not the caller's image.
+//! - 409 `refine_unavailable`: the feature is off, or not on for this
+//!   user.
+//! - 409 `no_refined_picture`: `look: refined` and no master of the file
+//!   the image has now.
+//! - 409 `processed_elsewhere`: the shown picture was attached from
+//!   outside Astra, or (for `look: fast`) made by the owner in Process:
+//!   those have their own ways back.
+//! - 422 `not_refinable`: a composite, or not a FITS image.
+//! - 429: another run of the caller's is in flight.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+
+use super::api::{image_out_linked, internal, not_found};
+use super::auth::AuthedUser;
+use super::DaemonState;
+use crate::commands::images::get_image_core;
+use crate::db::models::Image;
+use crate::refine;
+
+fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": error, "message": message })),
+    )
+        .into_response()
+}
+
+async fn owned_image(state: &DaemonState, user_id: &str, id: &str) -> Result<Image, Response> {
+    let (db, user_id, id) = (state.db.clone(), user_id.to_string(), id.to_string());
+    match tokio::task::spawn_blocking(move || get_image_core(&db, &user_id, &id)).await {
+        Ok(Ok(Some(image))) => Ok(image),
+        Ok(Ok(None)) => Err(not_found()),
+        Ok(Err(e)) => Err(internal("refine lookup", e)),
+        Err(e) => Err(internal("refine lookup task", e.to_string())),
+    }
+}
+
+fn unavailable() -> Response {
+    refusal(
+        StatusCode::CONFLICT,
+        "refine_unavailable",
+        "refined pictures are not turned on for this account",
+    )
+}
+
+/// `POST /api/images/{id}/refine`.
+pub async fn refine_image(
+    State(state): State<Arc<DaemonState>>,
+    user: AuthedUser,
+    Path(id): Path<String>,
+) -> Response {
+    if !state.refine.for_user(&user.user_id) {
+        return unavailable();
+    }
+    let image = match owned_image(&state, &user.user_id, &id).await {
+        Ok(image) => image,
+        Err(response) => return response,
+    };
+    if let Err(why) = refine::eligible(&image) {
+        return refusal(StatusCode::UNPROCESSABLE_ENTITY, "not_refinable", why);
+    }
+    // Written here, not only in the task, so the answer already says so
+    refine::pass::mark_queued(&state, &id).await;
+    refine::spawn(
+        &state,
+        &tokio::runtime::Handle::current(),
+        &user.user_id,
+        &id,
+    );
+    match owned_image(&state, &user.user_id, &id).await {
+        Ok(image) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "image": image_out_linked(&state, image).await })),
+        )
+            .into_response(),
+        Err(response) => response,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LookBody {
+    pub look: String,
+}
+
+/// `POST /api/images/{id}/look`.
+pub async fn choose_look(
+    State(state): State<Arc<DaemonState>>,
+    user: AuthedUser,
+    Path(id): Path<String>,
+    Json(body): Json<LookBody>,
+) -> Response {
+    let refined = match body.look.as_str() {
+        "refined" => true,
+        "fast" => false,
+        other => {
+            return refusal(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_look",
+                &format!("no such look: {other} (fast or refined)"),
+            )
+        }
+    };
+    let image = match owned_image(&state, &user.user_id, &id).await {
+        Ok(image) => image,
+        Err(response) => return response,
+    };
+    if let Err(why) = refine::eligible(&image) {
+        // An attached picture is eligible for nothing here, but it is a
+        // different answer from "not an image this is for"
+        return if super::rendition::is_externally_processed(&image) {
+            refusal(StatusCode::CONFLICT, "processed_elsewhere", why)
+        } else {
+            refusal(StatusCode::UNPROCESSABLE_ENTITY, "not_refinable", why)
+        };
+    }
+    let shown = refine::is_shown(&image);
+    if refined {
+        if !refine::has_master(&image) {
+            return refusal(
+                StatusCode::CONFLICT,
+                "no_refined_picture",
+                "this image has no refined picture yet",
+            );
+        }
+    } else if !shown && super::rendition::processing_info(&image).is_some() {
+        return refusal(
+            StatusCode::CONFLICT,
+            "processed_elsewhere",
+            "this picture was made in Process: change it there",
+        );
+    }
+
+    let permit = match state.processing.acquire(&user.user_id).await {
+        Ok(permit) => permit,
+        Err(busy) => return super::process::busy_response(busy),
+    };
+    let (task_state, rt) = (state.clone(), tokio::runtime::Handle::current());
+    let user_id = user.user_id.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if refined {
+            refine::pass::show(&task_state, &rt, &user_id, &image)
+        } else {
+            refine::pass::show_fast(&task_state, &rt, &user_id, &image)
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok(image)) => {
+            Json(serde_json::json!({ "image": image_out_linked(&state, image).await }))
+                .into_response()
+        }
+        Ok(Err(e)) => internal("choose look", e),
+        Err(e) => internal("choose look task", e.to_string()),
+    }
+}

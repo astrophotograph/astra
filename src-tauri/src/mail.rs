@@ -158,7 +158,7 @@ impl Mailer for ResendMailer {
 
 /// Read a secret named by a kenning-style source spec (`ho:<name>`,
 /// `file:<path>`, `env:<VAR>`).
-fn read_secret(spec: &str) -> Result<String, String> {
+pub(crate) fn read_secret(spec: &str) -> Result<String, String> {
     let source = KeySource::parse(spec).map_err(|e| e.to_string())?;
     let value = match &source {
         KeySource::Env(var) => std::env::var(var).map_err(|e| format!("env {var}: {e}"))?,

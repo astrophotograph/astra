@@ -445,6 +445,7 @@ mod tests {
             handles: fake_handles(f.verifying_key.clone()),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
             signer: f.state.signer.clone(),
         });
         let router = crate::daemon::router(state.clone());

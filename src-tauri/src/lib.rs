@@ -14,6 +14,7 @@ mod fits_variant;
 pub mod mail;
 pub mod processing;
 mod python;
+pub mod refine;
 pub mod relink;
 mod share;
 mod state;

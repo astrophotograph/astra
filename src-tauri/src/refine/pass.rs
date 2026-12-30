@@ -1,0 +1,647 @@
+//! One image through the refined pass, and the two things done with its
+//! result afterwards: showing it and going back to the fast picture.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use diesel::prelude::*;
+use hoardfs_core::Quality;
+use processinator::{StretchAlgorithm, StretchOptions};
+use serde_json::{json, Map, Value};
+
+use super::client::{Client, Error};
+use super::plan::{self, Header, Plan, Recipe};
+use super::{Config, ENGINE, METADATA_KEY};
+use crate::commands::hoardfs::resolve_hfs_path;
+use crate::commands::images::get_image_core;
+use crate::crop::CropRect;
+use crate::daemon::process::ProcessingPermit;
+use crate::daemon::DaemonState;
+use crate::db::models::Image;
+use crate::db::tenancy;
+
+/// The upload rendition's stretch (`fits_variant`), so the refined picture
+/// is as bright as the one it replaces.
+const STRETCH: StretchAlgorithm = StretchAlgorithm::Mtf {
+    bg_percent: 0.15,
+    sigma: 3.0,
+    linked: true,
+};
+/// JPEG quality of the master: it is drawn from again, so it is kept good.
+const MASTER_QUALITY: u8 = 95;
+
+/// How long the pass waits for the owner's processing slot (their own
+/// Process run, or a composite being drawn) before giving up.
+const SLOT_WAIT: Duration = Duration::from_secs(15 * 60);
+const SLOT_POLL: Duration = Duration::from_millis(250);
+
+/// What the steps of the chain are called in the record.
+const CHAIN: [&str; 4] = [
+    "suite:calibrate",
+    "suite:sharpen",
+    "astra:stretch",
+    "suite:denoise",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// The refined picture is the image's Preview and Thumbnail now.
+    Shown,
+    /// The master is stored; the picture someone chose stays shown.
+    Stored,
+    /// Not an image this pass is for; nothing was sent anywhere.
+    Skipped(String),
+    Failed(String),
+}
+
+/// The record of a pass that reached the end of the chain.
+struct Report {
+    plan: Plan,
+    gradient_removal: bool,
+    warnings: Vec<String>,
+    /// The original's blob the chain read.
+    source_blob: Option<String>,
+}
+
+/// Change an image's metadata in one step: the row is read and written on
+/// one connection, since other routes write metadata too. `bump` moves
+/// `updated_at`, which versions the picture's URLs; leave it alone for a
+/// change the picture does not show.
+fn update_metadata(
+    state: &DaemonState,
+    image_id: &str,
+    bump: bool,
+    change: impl FnOnce(&mut Map<String, Value>),
+) -> Result<Image, String> {
+    use crate::db::schema::images;
+    let mut conn = state.db.get().map_err(|e| e.to_string())?;
+    let image = images::table
+        .find(image_id)
+        .first::<Image>(&mut conn)
+        .map_err(|e| e.to_string())?;
+    let mut root = image
+        .metadata
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<Value>(m).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    change(root.as_object_mut().expect("an object"));
+    let metadata = Some(root.to_string());
+    if bump {
+        diesel::update(images::table.find(image_id))
+            .set((
+                images::metadata.eq(&metadata),
+                images::updated_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(&mut conn)
+    } else {
+        diesel::update(images::table.find(image_id))
+            .set(images::metadata.eq(&metadata))
+            .execute(&mut conn)
+    }
+    .map_err(|e| e.to_string())?;
+    images::table
+        .find(image_id)
+        .first::<Image>(&mut conn)
+        .map_err(|e| e.to_string())
+}
+
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+/// Write the pass's state on the image, keeping what the record already
+/// says about an earlier finished pass out of the way: a new state is a
+/// new record.
+async fn mark(state: &Arc<DaemonState>, image_id: &str, record: Value) {
+    let (state, image_id) = (state.clone(), image_id.to_string());
+    let done = tokio::task::spawn_blocking(move || {
+        update_metadata(&state, &image_id, false, |root| {
+            root.insert(METADATA_KEY.to_string(), record);
+        })
+        .map(|_| ())
+    })
+    .await;
+    if let Ok(Err(e)) = done {
+        log::warn!("refine: could not record the state of a pass: {e}");
+    }
+}
+
+/// The image is waiting for its turn.
+pub async fn mark_queued(state: &Arc<DaemonState>, image_id: &str) {
+    mark(
+        state,
+        image_id,
+        json!({ "state": "queued", "queued_at": now() }),
+    )
+    .await;
+}
+
+async fn wait_for_slot(state: &DaemonState, user_id: &str) -> Option<ProcessingPermit> {
+    let deadline = tokio::time::Instant::now() + SLOT_WAIT;
+    loop {
+        if let Some(permit) = state.processing.try_acquire(user_id) {
+            return Some(permit);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(SLOT_POLL).await;
+    }
+}
+
+/// Run a blocking piece of the pass, turning a panic (the FITS reader
+/// panics on a header it cannot make sense of) into an error.
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, Error> {
+    match tokio::task::spawn_blocking(move || catch_unwind(AssertUnwindSafe(work))).await {
+        Ok(Ok(Ok(value))) => Ok(value),
+        Ok(Ok(Err(e))) => Err(Error::Failed(format!("{what}: {e}"))),
+        Ok(Err(_)) | Err(_) => Err(Error::Failed(format!("{what} panicked"))),
+    }
+}
+
+/// A FITS file's bytes as a processinator image. The reader works from a
+/// path, so the bytes pass through a temporary file.
+fn read_fits_bytes(bytes: &[u8]) -> Result<processinator::Image, String> {
+    let tmp = std::env::temp_dir().join(format!("astra_refine_{}.fits", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("temp write: {e}"))?;
+    let result = processinator::read_fits(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    result.map_err(|e| format!("FITS decode: {e}"))
+}
+
+fn write_fits_bytes(image: &processinator::Image) -> Result<Vec<u8>, String> {
+    let tmp = std::env::temp_dir().join(format!("astra_refine_{}.fits", uuid::Uuid::new_v4()));
+    let written = processinator::write_fits(image, &tmp).map_err(|e| format!("FITS encode: {e}"));
+    let bytes = written.and_then(|_| std::fs::read(&tmp).map_err(|e| format!("temp read: {e}")));
+    let _ = std::fs::remove_file(&tmp);
+    bytes
+}
+
+/// Astra's stretch of the calibrated linear file, as float FITS for the
+/// denoise that follows.
+///
+/// All channels are normalised with **one** range. The upload path gives
+/// each channel its own, which is part of how it takes a sky cast off an
+/// uncalibrated stack; here it would rescale the channels against each
+/// other and undo the calibration (measured: a neutral sky came back
+/// 46/36/50).
+fn stretch_calibrated(linear: &[u8]) -> Result<Vec<u8>, String> {
+    let mut image = read_fits_bytes(linear)?;
+    // Dark stacking edges stay out of the statistics, as in `stretch`
+    let bounds = processinator::detect_edges(&image, &processinator::AutocropParams::default());
+    processinator::stretch::normalize(&mut image, bounds, true);
+    let stretched = processinator::stretch(
+        image,
+        &StretchOptions {
+            algorithm: STRETCH,
+            autocrop: false,
+            pre_normalized: true,
+        },
+    );
+    write_fits_bytes(&stretched)
+}
+
+/// `picture` cut to `crop`.
+fn cut(picture: &image::RgbImage, crop: Option<CropRect>) -> Result<image::RgbImage, String> {
+    let Some(crop) = crop else {
+        return Ok(picture.clone());
+    };
+    let frame = (picture.width(), picture.height());
+    crop.check(frame).map_err(|problem| {
+        format!("the stored crop does not fit the refined picture: {problem}")
+    })?;
+    if crop.is_whole(frame) {
+        return Ok(picture.clone());
+    }
+    Ok(image::imageops::crop_imm(picture, crop.x, crop.y, crop.w, crop.h).to_image())
+}
+
+/// The preview and thumbnail of `picture` cut to `crop`, as JPEG bytes.
+fn renditions(
+    picture: &image::RgbImage,
+    crop: Option<CropRect>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let picture = cut(picture, crop)?;
+    let draw = |quality: Quality| {
+        let (edge, jpeg) = crate::fits_variant::sizes(&quality).expect("a size for it");
+        crate::fits_variant::encode(&picture, edge, jpeg)
+            .map(|out| out.data)
+            .map_err(|e| e.to_string())
+    };
+    Ok((draw(Quality::Preview)?, draw(Quality::Thumbnail)?))
+}
+
+fn lock(state: &DaemonState) -> Result<std::sync::MutexGuard<'_, hoardfs_volume::HoardFs>, String> {
+    state
+        .hoardfs
+        .lock()
+        .map_err(|_| "HoardFS lock poisoned".to_string())
+}
+
+/// The preview and thumbnail of an image's refined master, cut to `crop`.
+/// Blocking. For the crop route, which stores them with the crop.
+pub fn draw_master(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image: &Image,
+    crop: Option<CropRect>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let path = resolve_hfs_path(image).ok_or("the image has no file")?;
+    let volume = tenancy::volume_name(user_id);
+    let (bytes, found, _) = rt
+        .block_on(lock(state)?.get_file_quality(&volume, &path, super::quality()))
+        .map_err(|e| format!("refined master of {path}: {e}"))?;
+    if found != super::quality() {
+        return Err(format!("{path} has no refined master"));
+    }
+    let picture = image::load_from_memory(&bytes)
+        .map_err(|e| format!("refined master of {path}: {e}"))?
+        .to_rgb8();
+    renditions(&picture, crop)
+}
+
+fn store_shown(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image: &Image,
+    preview: &[u8],
+    thumbnail: &[u8],
+) -> Result<(), String> {
+    let path = resolve_hfs_path(image).ok_or("the image has no file")?;
+    let volume = tenancy::volume_name(user_id);
+    let hfs = lock(state)?;
+    for (quality, bytes) in [(Quality::Preview, preview), (Quality::Thumbnail, thumbnail)] {
+        rt.block_on(hfs.add_variant(&volume, &path, quality.clone(), bytes, "image/jpeg"))
+            .map_err(|e| format!("store {quality:?} variant: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The shown picture's bytes changed: the signed records and the cached
+/// digests follow. Best effort, as everywhere this is called.
+fn pictures_changed(state: &DaemonState, image: &Image) {
+    if let Some(blob_id) = image.blob_id.as_deref() {
+        if let Err(e) = crate::share::records::on_variant_written(
+            &state.db,
+            &state.hoardfs,
+            state.signer.as_deref(),
+            blob_id,
+            &crate::share::records::PUBLIC_RENDITIONS,
+        ) {
+            log::warn!(
+                "refine {}: digest invalidation after variant rewrite failed: {e}",
+                image.id
+            );
+        }
+    }
+}
+
+fn shown_record(crop: Option<CropRect>) -> Value {
+    json!({ "processed_at": now(), "engine": ENGINE, "crop": crop })
+}
+
+/// Make the refined master the image's picture. Blocking; the caller
+/// holds the owner's processing slot.
+pub fn show(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image: &Image,
+) -> Result<Image, String> {
+    let crop = CropRect::of(image);
+    let (preview, thumbnail) = draw_master(state, rt, user_id, image, crop)?;
+    store_shown(state, rt, user_id, image, &preview, &thumbnail)?;
+    let updated = update_metadata(state, &image.id, true, |root| {
+        root.insert("processing".to_string(), shown_record(crop));
+    })?;
+    pictures_changed(state, &updated);
+    Ok(updated)
+}
+
+/// Go back to the picture an upload gets. The master stays. Blocking; the
+/// caller holds the owner's processing slot.
+pub fn show_fast(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image: &Image,
+) -> Result<Image, String> {
+    let path = resolve_hfs_path(image).ok_or("the image has no file")?;
+    let volume = tenancy::volume_name(user_id);
+    let source = rt
+        .block_on(lock(state)?.get_file(&volume, &path))
+        .map_err(|e| format!("FITS fetch {path}: {e}"))?;
+    if !source.starts_with(b"SIMPLE") {
+        return Err("the original FITS is not reachable from this server".to_string());
+    }
+    let (preview, thumbnail) = crate::fits_variant::render_default(&source, CropRect::of(image))?;
+    store_shown(state, rt, user_id, image, &preview.data, &thumbnail.data)?;
+    let updated = update_metadata(state, &image.id, true, |root| {
+        root.remove("processing");
+    })?;
+    pictures_changed(state, &updated);
+    Ok(updated)
+}
+
+/// The chain on the service: the stack in, the denoised picture out.
+/// Files are named by the caller under `dir`; the caller removes them.
+async fn chain(
+    state: &Arc<DaemonState>,
+    client: &Client,
+    user_id: &str,
+    dir: &str,
+    plan: &Plan,
+    source: Vec<u8>,
+) -> Result<(image::RgbImage, bool, Vec<String>), Error> {
+    let name = |file: &str| format!("{dir}/{file}");
+    client.put_file(&name("in.fit"), source).await?;
+
+    // Gradient removal fails on a nebula that fills the frame: when the
+    // linear half fails or its result looks wrong, once more without it
+    let mut gradient_removal = true;
+    loop {
+        let mut arguments = json!({
+            "recipe": plan.recipe.as_str(),
+            "input": name("in.fit"),
+            "output": name("lin.fit"),
+            "gradient_removal": gradient_removal,
+            "stretch": false,
+            "denoise": false,
+            "overwrite": true,
+        });
+        if let Some(camera) = &plan.osc_camera {
+            arguments["osc_camera"] = json!(camera);
+        }
+        if let Some(filter) = &plan.lp_filter {
+            arguments["lp_filter"] = json!(filter);
+        }
+        match client.run_job("start_process", arguments).await {
+            Ok(done) if done.warnings.is_empty() => break,
+            Ok(done) if !gradient_removal => {
+                return Err(Error::Failed(format!(
+                    "the calibrated image looked wrong: {}",
+                    done.warnings.join("; ")
+                )))
+            }
+            Err(Error::Failed(e)) if !gradient_removal => return Err(Error::Failed(e)),
+            Ok(_) | Err(Error::Failed(_)) => gradient_removal = false,
+            Err(e) => return Err(e),
+        }
+    }
+    let linear = client.get_file(&name("lin.fit")).await?;
+
+    // Astra's own step is seconds of every core: it takes the owner's
+    // processing slot like any other run of theirs
+    let Some(permit) = wait_for_slot(state, user_id).await else {
+        return Err(Error::Failed(
+            "the owner's processing slot stayed busy".to_string(),
+        ));
+    };
+    let stretched = blocking("stretch", move || stretch_calibrated(&linear)).await?;
+    drop(permit);
+    client.put_file(&name("st.fit"), stretched).await?;
+
+    let denoised = client
+        .run_job(
+            "start_cosmic_clarity",
+            json!({
+                "operation": "denoise",
+                "input": name("st.fit"),
+                "output": name("out.fit"),
+                "overwrite": true,
+            }),
+        )
+        .await?;
+    let out = client.get_file(&name("out.fit")).await?;
+    let picture = blocking("decode of the denoised picture", move || {
+        Ok(processinator::to_dynamic_image(&read_fits_bytes(&out)?).to_rgb8())
+    })
+    .await?;
+    Ok((picture, gradient_removal, denoised.warnings))
+}
+
+/// Everything between "it is this image's turn" and "the picture is in
+/// hand": read the original, decide the plan, run the chain, clean up.
+async fn refine(
+    state: &Arc<DaemonState>,
+    config: &Config,
+    user_id: &str,
+    image: &Image,
+) -> Result<(image::RgbImage, Report), Error> {
+    let path = resolve_hfs_path(image).ok_or_else(|| Error::Failed("no file".to_string()))?;
+    let volume = tenancy::volume_name(user_id);
+    let source = {
+        let (state, rt) = (state.clone(), tokio::runtime::Handle::current());
+        blocking("read of the original", move || {
+            rt.block_on(lock(&state)?.get_file(&volume, &path))
+                .map_err(|e| format!("FITS fetch {path}: {e}"))
+        })
+        .await?
+    };
+    // Every FITS file begins with a "SIMPLE" card; anything else is a
+    // cached preview standing in for an original that is not here
+    if !source.starts_with(b"SIMPLE") {
+        return Err(Error::Failed(
+            "the original FITS is not reachable from this server".to_string(),
+        ));
+    }
+    let header = Header::of(&source);
+    let mut plan = plan::plan(&header, &[], &config.filters);
+    if plan.recipe == Recipe::OscQuick && header.instrume.is_some() {
+        // Not a camera this code knows by itself: ask the service's list
+        let cameras = config.client.osc_cameras().await?;
+        plan = plan::plan(&header, &cameras, &config.filters);
+    }
+
+    // Named by a random id: nothing of the user or the file leaves here
+    let dir = format!("astra/{}", uuid::Uuid::new_v4().simple());
+    let result = chain(state, &config.client, user_id, &dir, &plan, source).await;
+    for file in ["in.fit", "lin.fit", "st.fit", "out.fit"] {
+        if let Err(e) = config.client.delete_file(&format!("{dir}/{file}")).await {
+            log::debug!("refine: {dir}/{file} left on the service: {e}");
+        }
+    }
+    let (picture, gradient_removal, warnings) = result?;
+    Ok((
+        picture,
+        Report {
+            plan,
+            gradient_removal,
+            warnings,
+            source_blob: image.blob_id.clone(),
+        },
+    ))
+}
+
+/// Store the master and, when nobody chose another look meanwhile, show
+/// it. Blocking.
+fn keep(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image_id: &str,
+    picture: &image::RgbImage,
+    report: &Report,
+    seconds: f64,
+) -> Result<Outcome, String> {
+    // The row as it is now: the chain took a minute or more
+    let image = get_image_core(&state.db, user_id, image_id)?.ok_or("the image is gone")?;
+    if image.blob_id != report.source_blob {
+        return Ok(Outcome::Skipped(
+            "the original changed while it was refined".to_string(),
+        ));
+    }
+    let path = resolve_hfs_path(&image).ok_or("the image has no file")?;
+    let volume = tenancy::volume_name(user_id);
+
+    let mut master = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut master, MASTER_QUALITY)
+        .encode(
+            picture.as_raw(),
+            picture.width(),
+            picture.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|e| format!("JPEG encode: {e}"))?;
+    rt.block_on(lock(state)?.add_variant(
+        &volume,
+        &path,
+        super::quality(),
+        master.get_ref(),
+        "image/jpeg",
+    ))
+    .map_err(|e| format!("store the refined master: {e}"))?;
+
+    // A picture someone processed here or attached is theirs
+    let untouched =
+        crate::daemon::rendition::processing_info(&image).is_none() || super::is_shown(&image);
+    let crop = CropRect::of(&image);
+    if untouched {
+        let (preview, thumbnail) = renditions(picture, crop)?;
+        store_shown(state, rt, user_id, &image, &preview, &thumbnail)?;
+    }
+    let record = json!({
+        "state": "done",
+        "finished_at": now(),
+        "seconds": (seconds * 10.0).round() / 10.0,
+        "chain": CHAIN,
+        "recipe": report.plan.recipe.as_str(),
+        "osc_camera": report.plan.osc_camera,
+        "lp_filter": report.plan.lp_filter,
+        "gradient_removal": report.gradient_removal,
+        "warnings": report.warnings,
+        "source_blob": report.source_blob,
+        "width": picture.width(),
+        "height": picture.height(),
+    });
+    let updated = update_metadata(state, image_id, untouched, |root| {
+        root.insert(METADATA_KEY.to_string(), record);
+        if untouched {
+            root.insert("processing".to_string(), shown_record(crop));
+        }
+    })?;
+    if untouched {
+        pictures_changed(state, &updated);
+        Ok(Outcome::Shown)
+    } else {
+        Ok(Outcome::Stored)
+    }
+}
+
+/// The pass for one image, start to end. Writes its state on the image as
+/// it goes and never returns an error: the caller only logs.
+pub async fn run(
+    state: &Arc<DaemonState>,
+    config: &Config,
+    user_id: &str,
+    image_id: &str,
+) -> Outcome {
+    let started = Instant::now();
+    let image = {
+        let (db, user, id) = (state.db.clone(), user_id.to_string(), image_id.to_string());
+        match tokio::task::spawn_blocking(move || get_image_core(&db, &user, &id)).await {
+            Ok(Ok(Some(image))) => image,
+            Ok(Ok(None)) => return Outcome::Skipped("the image is gone".to_string()),
+            Ok(Err(e)) => return Outcome::Failed(e),
+            Err(e) => return Outcome::Failed(e.to_string()),
+        }
+    };
+    if let Err(why) = super::eligible(&image) {
+        mark(
+            state,
+            image_id,
+            json!({ "state": "skipped", "reason": why, "finished_at": now() }),
+        )
+        .await;
+        return Outcome::Skipped(why.to_string());
+    }
+    mark(
+        state,
+        image_id,
+        json!({ "state": "running", "started_at": now() }),
+    )
+    .await;
+
+    // A service that does not answer is tried again a few times; a job
+    // that fails is not (the chain has its own second try)
+    let mut waits = config.retry_after.iter();
+    let refined = loop {
+        match refine(state, config, user_id, &image).await {
+            Err(Error::Unreachable(_) | Error::Busy) if waits.len() > 0 => {
+                tokio::time::sleep(*waits.next().expect("one more")).await;
+            }
+            other => break other,
+        }
+    };
+    let failed = |reason: &str, error: String| json!({ "state": "failed", "reason": reason, "error": error, "finished_at": now() });
+    let (picture, report) = match refined {
+        Ok(done) => done,
+        Err(e) => {
+            let reason = match e {
+                Error::Unreachable(_) | Error::Busy => "unavailable",
+                Error::Failed(_) => "failed",
+            };
+            mark(state, image_id, failed(reason, e.to_string())).await;
+            return Outcome::Failed(e.to_string());
+        }
+    };
+
+    let Some(permit) = wait_for_slot(state, user_id).await else {
+        let why = "the owner's processing slot stayed busy".to_string();
+        mark(state, image_id, failed("failed", why.clone())).await;
+        return Outcome::Failed(why);
+    };
+    let kept = {
+        let (state, rt) = (state.clone(), tokio::runtime::Handle::current());
+        let (user, id) = (user_id.to_string(), image_id.to_string());
+        let seconds = started.elapsed().as_secs_f64();
+        blocking("store", move || {
+            let _permit = permit;
+            keep(&state, &rt, &user, &id, &picture, &report, seconds)
+        })
+        .await
+    };
+    match kept {
+        Ok(Outcome::Skipped(why)) => {
+            mark(
+                state,
+                image_id,
+                json!({ "state": "skipped", "reason": why, "finished_at": now() }),
+            )
+            .await;
+            Outcome::Skipped(why)
+        }
+        Ok(outcome) => outcome,
+        Err(e) => {
+            mark(state, image_id, failed("failed", e.to_string())).await;
+            Outcome::Failed(e.to_string())
+        }
+    }
+}

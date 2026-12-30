@@ -311,6 +311,7 @@ mod tests {
             signer: Some(Arc::new(signer)),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         (state, tmp, key)
     }

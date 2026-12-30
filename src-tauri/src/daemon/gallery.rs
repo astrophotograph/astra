@@ -893,6 +893,7 @@ pub(crate) mod tests {
             signer: Some(Arc::new(signer)),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         Fixture {
             state,
@@ -924,6 +925,7 @@ pub(crate) mod tests {
             signer: f.state.signer.clone(),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: crate::daemon::magic_link::MagicLinkState::new(public_url),
+            refine: Default::default(),
         })
     }
 
@@ -1135,6 +1137,7 @@ pub(crate) mod tests {
             handles,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         })
     }
 
@@ -1814,6 +1817,7 @@ pub(crate) mod tests {
             ),
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: crate::daemon::magic_link::MagicLinkState::new("https://astra.test/"),
+            refine: Default::default(),
         });
         let router = crate::daemon::router(state);
 

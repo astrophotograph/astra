@@ -49,6 +49,7 @@ pub mod magic_link;
 pub mod oidc;
 pub mod process;
 pub mod records;
+pub mod refine;
 pub mod rendition;
 pub mod session;
 pub mod session_log;
@@ -157,6 +158,9 @@ pub struct DaemonState {
     /// Magic-link link base (`ASTRA_PUBLIC_URL`) and request rate limiter
     /// (`magic_link.rs`).
     pub magic: magic_link::MagicLinkState,
+    /// The refined second pass over uploads (`crate::refine`). Off unless
+    /// `ASTRA_REFINE_URL` is set.
+    pub refine: crate::refine::Refine,
 }
 
 impl DaemonState {
@@ -236,6 +240,8 @@ impl Daemon {
         let addr = self.local_addr()?;
         let app = router_with_web(self.state.clone(), self.web_dist.clone());
         log::info!("astra_daemon listening on http://{addr}");
+        // Passes that were waiting or running when the daemon last stopped
+        crate::refine::requeue_unfinished(&self.state, &tokio::runtime::Handle::current());
         axum::serve(self.listener, app)
             .with_graceful_shutdown(shutdown)
             .await
@@ -325,6 +331,14 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
             axum::routing::post(solve::plate_solve_image),
         )
         .route("/images/{id}/crop", axum::routing::post(crop::set_crop))
+        .route(
+            "/images/{id}/refine",
+            axum::routing::post(refine::refine_image),
+        )
+        .route(
+            "/images/{id}/look",
+            axum::routing::post(refine::choose_look),
+        )
         .route("/solvers", get(solve::solver_capabilities))
         .route("/images/{id}/stretch-data", get(process::stretch_data))
         .route("/processing/defaults", get(process::processing_defaults))
@@ -757,6 +771,7 @@ async fn init_backend(data_dir: &Path) -> Result<DaemonState, String> {
         signer,
         mailer,
         magic: magic_link::MagicLinkState::from_env(),
+        refine: crate::refine::Refine::from_env()?,
     })
 }
 

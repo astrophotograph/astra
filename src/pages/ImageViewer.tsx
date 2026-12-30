@@ -38,6 +38,7 @@ import { CompositeEditor } from "@/components/CompositeEditor";
 import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
 import { compositePrep, compositeView, isComposite } from "@/lib/composites";
 import { CropBar, CropOverlay } from "@/components/CropTool";
+import { RefineControl } from "@/components/RefineControl";
 import { croppedPixel, shownSolve } from "@/lib/cropped-solve";
 import {
   WHOLE,
@@ -1114,6 +1115,9 @@ export default function ImageViewerPage() {
               <Crop className="w-4 h-4 mr-2" />
               Crop
             </Button>
+          )}
+          {!isTauri() && (
+            <RefineControl image={image} onPoll={refetch} onPictureChanged={reloadServedPreview} />
           )}
           {!isTauri() && (
             <>

@@ -206,6 +206,10 @@ pub(crate) struct ImageOut {
     /// Whether this server has a solver database: kept for `linked`.
     #[serde(skip)]
     solver_available: bool,
+    /// Whether the refined pass (`crate::refine`) is on for the image's
+    /// owner and this is an image it takes. Behind the viewer's Refine
+    /// button and its Fast / Refined switch.
+    refinable: bool,
     /// Composites this image is a component of. Not empty means "tucked":
     /// the library shows the composite in its place.
     component_of: Vec<String>,
@@ -214,6 +218,13 @@ pub(crate) struct ImageOut {
 }
 
 impl ImageOut {
+    /// Say whether the refined pass takes this image.
+    pub(crate) fn refinable(mut self, refine: &crate::refine::Refine) -> Self {
+        self.refinable =
+            refine.for_user(&self.image.user_id) && crate::refine::eligible(&self.image).is_ok();
+        self
+    }
+
     /// Attach the image's composite links.
     pub(crate) fn linked(mut self, links: &ComponentLinks) -> Self {
         self.component_of = links
@@ -246,6 +257,7 @@ pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
         solver_available,
         image: strip_thumbnail(image),
         processable,
+        refinable: false,
         component_of: Vec::new(),
         components: Vec::new(),
     }
@@ -254,7 +266,9 @@ pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
 /// [`image_out`] for one image, with its composite links looked up.
 pub(crate) async fn image_out_linked(state: &Arc<DaemonState>, image: Image) -> ImageOut {
     let links = load_links(state, LinkScope::Image(image.id.clone())).await;
-    image_out(image, super::solve::solver_available_for(state)).linked(&links)
+    image_out(image, super::solve::solver_available_for(state))
+        .refinable(&state.refine)
+        .linked(&links)
 }
 
 /// [`image_out`] for a user's images, with composite links loaded once.
@@ -267,7 +281,11 @@ pub(crate) async fn images_out_linked(
     let solver = super::solve::solver_available_for(state);
     images
         .into_iter()
-        .map(|image| image_out(image, solver).linked(&links))
+        .map(|image| {
+            image_out(image, solver)
+                .refinable(&state.refine)
+                .linked(&links)
+        })
         .collect()
 }
 
@@ -1040,6 +1058,7 @@ mod tests {
             signer: None,
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
+            refine: Default::default(),
         });
         (state, tmp, alice_token, bob_token, image)
     }
