@@ -112,6 +112,16 @@ impl Gradient {
     }
 }
 
+/// Whether the queued or running pass on this image was asked for by its
+/// owner (the Refine button), as against made on upload. One asked for
+/// takes the image's picture where versions are kept (`crate::versions`);
+/// one that was not leaves a picture the owner made.
+pub fn asked_by_hand(image: &Image) -> bool {
+    info(image)
+        .and_then(|r| r.get("by_hand").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
 /// The steps of a pass in the order they happen, as [`Progress`] names
 /// them: the stack is sent, calibrated and sharpened there, stretched
 /// here, denoised there, and the picture is stored.
@@ -296,7 +306,7 @@ pub fn eligible(image: &Image) -> Result<(), &'static str> {
 /// the feature is on for its owner. Returns immediately; never fails.
 pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
     if state.refine.for_user(user_id) {
-        spawn(state, rt, user_id, image_id, Gradient::default());
+        spawn(state, rt, user_id, image_id, Gradient::default(), false);
     }
 }
 
@@ -308,6 +318,7 @@ pub fn spawn(
     user_id: &str,
     image_id: &str,
     gradient: Gradient,
+    by_hand: bool,
 ) {
     let Some(inner) = state.refine.0.clone() else {
         return;
@@ -317,7 +328,7 @@ pub fn spawn(
     let counted = state.processing.background_pass();
     rt.spawn(async move {
         let _counted = counted;
-        pass::mark_queued(&state, &image_id, gradient).await;
+        pass::mark_queued(&state, &image_id, gradient, by_hand).await;
         let _turn = inner.turn.lock().await;
         match pass::run(&state, &inner.config, &user_id, &image_id).await {
             pass::Outcome::Shown => log::info!("refined {image_id} for {user_id}: now shown"),
@@ -365,6 +376,7 @@ pub fn requeue_unfinished(state: &Arc<DaemonState>, rt: &Handle) {
                 &image.user_id,
                 &image.id,
                 Gradient::asked(&image),
+                asked_by_hand(&image),
             );
             queued += 1;
         }

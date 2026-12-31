@@ -635,7 +635,12 @@ back, so the editors open on that version's recipe and crop.
 `look`, or going back to the attached file) is pinned
 (`images.default_pinned`): a refined pass nobody asked for is kept as one
 more version and leaves the picture alone. Any run the owner asks for
-(Apply, crop, attach, Refine) clears the pin and takes the default.
+(Apply, crop, attach, Refine) clears the pin and takes the default: the
+newest picture is the image's. That includes a refined pass asked for
+over a picture the owner made in Process (`metadata.refined.by_hand` on
+the queued and running record says the pass was asked for); the
+processed one stays on the list. A pass nobody asked for, the one an
+upload gets, still leaves a picture the owner made.
 
 **Routes.** All for the image's owner only.
 

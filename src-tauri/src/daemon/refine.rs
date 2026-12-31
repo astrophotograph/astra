@@ -117,13 +117,14 @@ pub async fn refine_image(
     if state.versions.for_user(&user.user_id) {
         crate::versions::unpin(&state, &id);
     }
-    refine::pass::mark_queued(&state, &id, gradient).await;
+    refine::pass::mark_queued(&state, &id, gradient, true).await;
     refine::spawn(
         &state,
         &tokio::runtime::Handle::current(),
         &user.user_id,
         &id,
         gradient,
+        true,
     );
     match owned_image(&state, &user.user_id, &id).await {
         Ok(image) => (

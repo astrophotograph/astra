@@ -194,11 +194,21 @@ async fn mark(state: &Arc<DaemonState>, image_id: &str, record: Value) {
 }
 
 /// The image is waiting for its turn.
-pub async fn mark_queued(state: &Arc<DaemonState>, image_id: &str, gradient: Gradient) {
+pub async fn mark_queued(
+    state: &Arc<DaemonState>,
+    image_id: &str,
+    gradient: Gradient,
+    by_hand: bool,
+) {
     mark(
         state,
         image_id,
-        json!({ "state": "queued", "queued_at": now(), "gradient_asked": gradient.as_str() }),
+        json!({
+            "state": "queued",
+            "queued_at": now(),
+            "gradient_asked": gradient.as_str(),
+            "by_hand": by_hand,
+        }),
     )
     .await;
 }
@@ -676,8 +686,15 @@ fn keep(
         .unwrap_or(false);
     let untouched = (crate::daemon::rendition::processing_info(&image).is_none() && !chose_fast)
         || super::is_shown(&image);
-    // A version the owner made the default by hand stays the default
-    let untouched = untouched && !(versions && image.default_pinned);
+    // Where versions are kept, the newest picture is the image's: a pass
+    // the owner asked for takes it, also from one they made in Process
+    // (it is on the list to go back to). A pass nobody asked for still
+    // leaves a picture the owner made, and no pass takes it from a
+    // version the owner made the default by hand since
+    let untouched = match versions {
+        true => !image.default_pinned && (untouched || super::asked_by_hand(&image)),
+        false => untouched,
+    };
     let crop = CropRect::of(&image);
     let drawn = match untouched || versions {
         true => Some(renditions(picture, crop)?),
@@ -773,12 +790,18 @@ pub async fn run(
     // What the queued record asked for; kept on the running one so a
     // pass cut short by a restart is queued again with it
     let asked = Gradient::asked(&image);
+    let by_hand = super::asked_by_hand(&image);
     let tracker = Tracker::new(state, image_id);
     tracker.at("send");
     mark(
         state,
         image_id,
-        json!({ "state": "running", "started_at": now(), "gradient_asked": asked.as_str() }),
+        json!({
+            "state": "running",
+            "started_at": now(),
+            "gradient_asked": asked.as_str(),
+            "by_hand": by_hand,
+        }),
     )
     .await;
 

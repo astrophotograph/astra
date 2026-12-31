@@ -684,7 +684,7 @@ async fn a_pass_cut_short_by_a_restart_is_queued_again() {
     let (state, _tmp, _alice, _bob, image) = seeded().await;
     let (base, fake) = service().await;
     let state = turned_on(state, config(&base));
-    pass::mark_queued(&state, &image.id, super::Gradient::Full).await;
+    pass::mark_queued(&state, &image.id, super::Gradient::Full, false).await;
     assert_eq!(metadata(&row(&state, &image))["refined"]["state"], "queued");
 
     super::requeue_unfinished(&state, &tokio::runtime::Handle::current());
@@ -990,4 +990,85 @@ async fn a_pass_is_a_version_and_a_default_chosen_by_hand_is_left_alone() {
         serde_json::from_str::<Value>(newest.recipe.as_deref().unwrap()).unwrap()["gradient"],
         "full"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_the_owner_asked_for_takes_the_picture_from_one_they_processed() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, _fake) = service().await;
+    let state = turned_on(state, config(&base));
+    state.versions.set_users(&["alice"]);
+    let router = crate::daemon::router(state.clone());
+
+    // The owner's own picture, made in Process
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &format!("/api/images/{}/process", image.id),
+        Some(json!({ "stretchMethod": "arcsinh" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let processed = row(&state, &image).default_version_id.expect("a version");
+
+    // A pass nobody asked for is kept and leaves it
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Stored
+    );
+    assert_eq!(
+        row(&state, &image).default_version_id.as_deref(),
+        Some(processed.as_str())
+    );
+
+    // One the owner asks for is the image's picture when it ends
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &format!("/api/images/{}/refine", image.id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    finished(&state).await;
+    let after = row(&state, &image);
+    let newest = crate::versions::list(&state, &image.id).unwrap().remove(0);
+    assert_eq!(newest.kind, "refined");
+    assert_eq!(
+        after.default_version_id.as_deref(),
+        Some(newest.id.as_str())
+    );
+    assert!(super::is_shown(&after));
+    // The processed one is still there to go back to
+    assert!(crate::versions::get(&state, &image.id, &processed).is_ok());
+
+    // Without versions the older rule stands: the owner's picture stays
+    state.versions.set_users(&[]);
+    let (status, _, _) = request(
+        &router,
+        "POST",
+        &alice,
+        &format!("/api/images/{}/process", image.id),
+        Some(json!({ "stretchMethod": "arcsinh" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = request(
+        &router,
+        "POST",
+        &alice,
+        &format!("/api/images/{}/refine", image.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    finished(&state).await;
+    assert!(!super::is_shown(&row(&state, &image)));
 }
