@@ -281,6 +281,14 @@ pub struct ProcessBody {
     /// The version of this image's picture the run was tweaked from
     /// (`crate::versions`); the image's default when absent.
     parent: Option<String>,
+    /// `"linear"`: run over the linear data `parent`'s refined pass kept,
+    /// not over the original (`crate::refine::Tweak`). The run is queued
+    /// like a refined pass and the answer is a 202.
+    base: Option<String>,
+    /// With `base: "linear"`: the noise reduction after the stretch,
+    /// `suite` (the default: the GPU service's, as the pass ends), `astra`
+    /// (a wavelet denoise step in the recipe) or `none`.
+    denoise: Option<String>,
 }
 
 /// The live-stretch Apply parameters carved out of a `ProcessBody` when
@@ -390,6 +398,31 @@ pub async fn process_image(
     let started = std::time::Instant::now();
     let mut body = body.map(|Json(b)| b).unwrap_or_default();
     let parent = body.parent.take();
+    let invalid = |error: &str, message: String| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({ "error": error, "message": message })),
+        )
+            .into_response()
+    };
+    // Over the linear data a refined pass kept, with the noise reduction
+    // the body names
+    let linear = match (body.base.take().as_deref(), body.denoise.take()) {
+        (None, _) => None,
+        (Some("linear"), None) => Some(crate::refine::Denoise::Suite),
+        (Some("linear"), Some(name)) => match crate::refine::Denoise::parse(&name) {
+            Some(denoise) => Some(denoise),
+            None => {
+                return invalid(
+                    "invalid_denoise",
+                    format!("no such noise reduction: {name} (suite, astra or none)"),
+                )
+            }
+        },
+        (Some(other), _) => {
+            return invalid("invalid_base", format!("no such base: {other} (linear)"))
+        }
+    };
     // The MTF path bypasses ProcessingParams: it is the desktop
     // regenerate_preview pipeline, not the target-classified one
     let mtf = (body.stretch_method.as_deref() == Some("mtf")).then(|| MtfApply {
@@ -397,7 +430,9 @@ pub async fn process_image(
         sigma: body.sigma.unwrap_or(3.0),
         green_removal: body.green_removal,
         saturation: body.saturation,
-        gradient: body.background_removal.unwrap_or(true),
+        // On unless the body says otherwise; over the linear data, where
+        // the pass already removed the gradient, off unless it says so
+        gradient: body.background_removal.unwrap_or(linear.is_none()),
         contrast: body.contrast,
     });
     // A recipe, when sent, is the whole instruction. Check it before taking
@@ -472,6 +507,25 @@ pub async fn process_image(
         (recipe, _, _) => recipe,
     };
     let params = body.into_params();
+
+    // A new stretch of a refined version's linear data is the last part
+    // of a refined pass: it is queued like one
+    if let Some(denoise) = linear {
+        let recipe = match (recipe, &mtf) {
+            (Some(recipe), _) => Some(recipe),
+            (None, Some(m)) => Some(processing::stretch_recipe(
+                m.bg_percent,
+                m.sigma,
+                m.green_removal,
+                m.saturation,
+                m.gradient,
+                m.contrast,
+            )),
+            (None, None) => None,
+        };
+        return super::refine::tweak(&state, &user.user_id, &id, parent, recipe, params, denoise)
+            .await;
+    }
 
     // One run per user at a time — the permit lives until this handler
     // returns, covering the fetch + pipeline + store sequence
@@ -766,6 +820,12 @@ pub struct StretchDataQuery {
     /// the same JSON). The composite editor tries settings with it;
     /// nothing is stored. Ignored for any other image.
     prep: Option<String>,
+    /// A refined version of this image: the payload is built from the
+    /// linear data its pass kept, not from the original. The pass already
+    /// removed the gradient and calibrated the colour, so here the
+    /// gradient step is off unless `gradient=1`, and all channels are
+    /// normalised with one range.
+    base: Option<String>,
 }
 
 /// Web default texture cap — half the desktop command's 4096: this payload
@@ -790,7 +850,10 @@ pub async fn stretch_data(
         .max_dim
         .unwrap_or(STRETCH_MAX_DIM_DEFAULT)
         .clamp(STRETCH_MAX_DIM_MIN, STRETCH_MAX_DIM_MAX);
-    let gradient = !matches!(q.gradient.as_deref(), Some("0") | Some("false"));
+    let gradient = match q.base {
+        Some(_) => matches!(q.gradient.as_deref(), Some("1") | Some("true")),
+        None => !matches!(q.gradient.as_deref(), Some("0") | Some("false")),
+    };
     let calibrate = matches!(q.calibrate.as_deref(), Some("1") | Some("true"));
 
     // Owner-scoped lookup, same as /process: someone else's image id is
@@ -819,6 +882,20 @@ pub async fn stretch_data(
     }
     let hfs_path = resolve_hfs_path(&image).unwrap_or_default();
     let crop = crate::crop::CropRect::of(&image);
+
+    // The refined version whose linear data the payload is built from
+    let base = match q.base.as_deref().filter(|_| !composite) {
+        Some(version_id) => match super::refine::linear_version(&state, &image, version_id).await {
+            Ok(version) => Some(version),
+            Err(response) => return response,
+        },
+        None => None,
+    };
+    let base_key = base
+        .as_ref()
+        .and_then(|v| v.linear_key.as_deref())
+        .map(|key| format!("-b{}", &blake3::hash(key.as_bytes()).to_hex()[..12]))
+        .unwrap_or_default();
 
     // A trial preparation is read and checked here, before the cache is
     // consulted or anything is loaded: one that cannot be run is a 422.
@@ -878,11 +955,12 @@ pub async fn stretch_data(
         } else {
             // The owner's crop changes the planes and is not in the blob
             format!(
-                "\"sd{}-{blob}-{max_dim}{}{}{}\"",
+                "\"sd{}-{blob}-{max_dim}{}{}{}{}\"",
                 crate::stretch::display::PAYLOAD_VERSION,
                 if gradient { "" } else { "-g0" },
                 if calibrate { "-k1" } else { "" },
-                crop_key
+                crop_key,
+                base_key
             )
         }
     });
@@ -932,12 +1010,19 @@ pub async fn stretch_data(
                 trial_prep,
             )?
         } else {
-            let hfs = hfs_arc
-                .lock()
-                .map_err(|_| "HoardFS lock poisoned".to_string())?;
-            let bytes = rt
-                .block_on(hfs.get_file(&volume, &path_for_task))
-                .map_err(|e| format!("FITS fetch {path_for_task}: {e}"))?;
+            let bytes = match &base {
+                Some(version) => {
+                    crate::versions::linear_fits(&task_state, &rt, &task_image, version)
+                        .map_err(|e| format!("linear data of version {}: {e}", version.seq))?
+                }
+                None => {
+                    let hfs = hfs_arc
+                        .lock()
+                        .map_err(|_| "HoardFS lock poisoned".to_string())?;
+                    rt.block_on(hfs.get_file(&volume, &path_for_task))
+                        .map_err(|e| format!("FITS fetch {path_for_task}: {e}"))?
+                }
+            };
             if !bytes.starts_with(b"SIMPLE") {
                 return Err(PipelineError::SourceUnavailable);
             }
@@ -953,6 +1038,7 @@ pub async fn stretch_data(
                     &crate::stretch::StretchParams {
                         gradient_removal: gradient,
                         color_calibration: calibrate,
+                        linked_normalization: base.is_some(),
                         ..Default::default()
                     },
                     max_dim,

@@ -684,7 +684,15 @@ async fn a_pass_cut_short_by_a_restart_is_queued_again() {
     let (state, _tmp, _alice, _bob, image) = seeded().await;
     let (base, fake) = service().await;
     let state = turned_on(state, config(&base));
-    pass::mark_queued(&state, &image.id, super::Gradient::Full, false).await;
+    pass::mark_queued(
+        &state,
+        &image.id,
+        &super::Job {
+            gradient: super::Gradient::Full,
+            ..Default::default()
+        },
+    )
+    .await;
     assert_eq!(metadata(&row(&state, &image))["refined"]["state"], "queued");
 
     super::requeue_unfinished(&state, &tokio::runtime::Handle::current());
@@ -834,6 +842,7 @@ async fn live() {
     std::fs::create_dir_all(&out).unwrap();
 
     let (state, _tmp, alice, _bob, image) = seeded().await;
+    state.versions.set_users(&["alice"]);
     // the real stack in place of the seeded one
     {
         let (state, id) = (state.clone(), image.id.clone());
@@ -880,6 +889,51 @@ async fn live() {
         variant(&state, super::quality()).await.unwrap(),
     )
     .unwrap();
+
+    // New stretches of the linear data the pass kept, when recipes are
+    // given: ASTRA_REFINE_LIVE_RECIPES names a JSON file of
+    // { "<name>": { "recipe": {...}, "denoise": "suite" | "astra" | "none" } }
+    let Ok(recipes) = std::env::var("ASTRA_REFINE_LIVE_RECIPES") else {
+        return;
+    };
+    let recipes: Value = serde_json::from_slice(&std::fs::read(recipes).unwrap()).unwrap();
+    let refined = crate::versions::list(&state, &image.id).unwrap().remove(0);
+    let key = refined.linear_key.clone().expect("the linear file is kept");
+    let packed = variant(
+        &state,
+        Quality::Custom(key.strip_prefix("custom:").unwrap().to_string()),
+    )
+    .await
+    .unwrap();
+    println!(
+        "linear kept: {:.1} MB packed",
+        packed.len() as f64 / 1048576.0
+    );
+    for (name, entry) in recipes.as_object().unwrap() {
+        let job = super::Job::tweak(super::Tweak {
+            parent: refined.id.clone(),
+            recipe: processinator::Recipe::from_value(entry["recipe"].clone()).unwrap(),
+            denoise: super::Denoise::parse(entry["denoise"].as_str().unwrap()).unwrap(),
+        });
+        pass::mark_queued(&state, &image.id, &job).await;
+        let started = std::time::Instant::now();
+        let outcome = pass::run(&state, &config, "alice", &image.id).await;
+        println!(
+            "tweak {name} ({}): {outcome:?} in {:.1} s",
+            entry["denoise"],
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(outcome, Outcome::Shown);
+        let version = crate::versions::list(&state, &image.id).unwrap().remove(0);
+        assert_eq!(version.linear_key.as_deref(), Some(key.as_str()));
+        std::fs::write(
+            out.join(format!("tweak-{name}.jpg")),
+            variant(&state, crate::versions::master_quality(&version.id))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1071,4 +1125,341 @@ async fn a_pass_the_owner_asked_for_takes_the_picture_from_one_they_processed() 
     assert_eq!(status, StatusCode::ACCEPTED);
     finished(&state).await;
     assert!(!super::is_shown(&row(&state, &image)));
+}
+
+/// How many jobs of that tool the service was given.
+fn jobs_started(fake: &Shared, tool: &str) -> usize {
+    let fake = fake.lock().unwrap();
+    fake.calls.iter().filter(|(name, _)| name == tool).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_keeps_its_linear_file_and_a_new_stretch_starts_from_it() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, fake) = service().await;
+    let state = turned_on(state, config(&base));
+    state.versions.set_users(&["alice"]);
+    let router = crate::daemon::router(state.clone());
+    let newest =
+        |state: &Arc<DaemonState>| crate::versions::list(state, &image.id).unwrap().remove(0);
+    let record = |version: &crate::db::models::ImageVersion| -> Value {
+        serde_json::from_str(version.recipe.as_deref().unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Shown
+    );
+    let refined = newest(&state);
+    assert_eq!((refined.seq, refined.kind.as_str()), (2, "refined"));
+    let key = refined.linear_key.clone().expect("the linear file is kept");
+
+    // What is kept is the file the service answered with, bit for bit
+    // (the stand-in answers with what it was sent: the original)
+    let original = {
+        let state = state.clone();
+        let rt = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let hfs = state.hoardfs.lock().unwrap();
+            rt.block_on(hfs.get_file("user-alice", "/2026/m42.fits"))
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    let kept = {
+        let (state, rt) = (state.clone(), tokio::runtime::Handle::current());
+        let (image, refined) = (row(&state, &image), refined.clone());
+        tokio::task::spawn_blocking(move || {
+            crate::versions::linear_fits(&state, &rt, &image, &refined).unwrap()
+        })
+        .await
+        .unwrap()
+    };
+    assert!(
+        kept == original,
+        "the kept linear file is not the one fetched"
+    );
+    assert_eq!(
+        (
+            jobs_started(&fake, "start_process"),
+            jobs_started(&fake, "start_cosmic_clarity")
+        ),
+        (1, 1)
+    );
+
+    // A new stretch of it, with the Suite's denoise: queued like a pass
+    let process = format!("/api/images/{}/process", image.id);
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &process,
+        Some(json!({
+            "stretchMethod": "mtf", "bgPercent": 0.2, "sigma": 2.5,
+            "base": "linear", "parent": refined.id, "denoise": "suite",
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let answer = body_json(&body);
+    assert_eq!(answer["queued"], true);
+    finished(&state).await;
+
+    let second = newest(&state);
+    assert_eq!((second.seq, second.kind.as_str()), (3, "refined"));
+    assert_eq!(second.parent_id.as_deref(), Some(refined.id.as_str()));
+    assert_eq!(second.linear_key.as_deref(), Some(key.as_str()), "shared");
+    assert!(second.master_key.is_some() && second.has_full);
+    assert_eq!(
+        row(&state, &image).default_version_id.as_deref(),
+        Some(second.id.as_str()),
+        "a run the owner asked for is the default"
+    );
+    let made = record(&second);
+    assert_eq!(made["state"], "done");
+    assert_eq!(made["chain"], json!(["astra:recipe", "suite:denoise"]));
+    assert_eq!(made["tweak"]["denoise"], "suite");
+    assert_eq!(made["tweak"]["parent"], json!(refined.id));
+    assert_eq!(made["tweak"]["parent_seq"], 2);
+    // One range for all channels, whatever the recipe said: the data is
+    // calibrated. And the gradient step is off unless asked for
+    let recipe = &made["tweak"]["recipe"];
+    assert_eq!(recipe["linkedNormalization"], true);
+    let step = |op: &str| -> Option<Value> {
+        recipe["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["op"] == op)
+            .cloned()
+    };
+    assert_eq!(step("gradient").unwrap()["enabled"], false);
+    assert_eq!(step("stretch").unwrap()["algorithm"]["bgPercent"], 0.2);
+    assert!(step("denoise").is_none());
+    // How the linear data was made is carried over from the pass
+    assert_eq!(made["recipe"], record(&refined)["recipe"]);
+    assert_eq!(made["gradient"], record(&refined)["gradient"]);
+    // The linear half did not run again; only the denoise was asked for,
+    // and nothing but its two files went to the service
+    assert_eq!(
+        (
+            jobs_started(&fake, "start_process"),
+            jobs_started(&fake, "start_cosmic_clarity")
+        ),
+        (1, 2)
+    );
+    {
+        let fake = fake.lock().unwrap();
+        let sent = |file: &str| fake.stored.iter().filter(|n| n.ends_with(file)).count();
+        assert_eq!((sent("/in.fit"), sent("/st.fit")), (1, 2));
+        assert!(
+            fake.files.is_empty(),
+            "left on the service: {:?}",
+            fake.files.keys()
+        );
+    }
+    // The picture is another one
+    assert_ne!(
+        variant(&state, crate::versions::master_quality(&second.id)).await,
+        variant(&state, crate::versions::master_quality(&refined.id)).await
+    );
+
+    // Astra's denoise is a step of the recipe: the service is not asked
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &process,
+        Some(json!({
+            "stretchMethod": "mtf", "base": "linear", "parent": second.id, "denoise": "astra",
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    finished(&state).await;
+    let third = newest(&state);
+    assert_eq!(third.seq, 4);
+    assert_eq!(third.parent_id.as_deref(), Some(second.id.as_str()));
+    assert_eq!(third.linear_key.as_deref(), Some(key.as_str()));
+    let made = record(&third);
+    assert_eq!(made["chain"], json!(["astra:recipe"]));
+    let steps: Vec<String> = made["tweak"]["recipe"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["op"].as_str().unwrap().to_string())
+        .collect();
+    let at = |op: &str| steps.iter().position(|s| s == op).unwrap();
+    assert_eq!(at("denoise"), at("stretch") + 1, "{steps:?}");
+    assert_eq!(jobs_started(&fake, "start_cosmic_clarity"), 2);
+
+    // None, with a whole recipe; no parent named is the default version
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &process,
+        Some(json!({
+            "base": "linear", "denoise": "none",
+            "recipe": { "version": 1, "steps": [
+                { "op": "stretch", "algorithm": { "method": "mtf", "bgPercent": 0.1, "sigma": 3.0, "linked": true } },
+                { "op": "saturation", "amount": 1.4 },
+            ] },
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    finished(&state).await;
+    let fourth = newest(&state);
+    assert_eq!(fourth.seq, 5);
+    assert_eq!(fourth.parent_id.as_deref(), Some(third.id.as_str()));
+    assert_eq!(jobs_started(&fake, "start_cosmic_clarity"), 2);
+    assert_eq!(
+        row(&state, &image).default_version_id.as_deref(),
+        Some(fourth.id.as_str())
+    );
+
+    // The editor's data for a version is built from its linear file
+    let plain = format!("/api/images/{}/stretch-data", image.id);
+    let from = |version: &str| format!("{plain}?base={version}");
+    let (status, headers, payload) =
+        request(&router, "GET", &alice, &from(&refined.id), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(payload.len() > 1000);
+    let (_, plain_headers, _) = request(&router, "GET", &alice, &plain, None).await;
+    assert_ne!(headers.get("etag"), plain_headers.get("etag"));
+    // ... and it is the same data for versions that share the file
+    let (_, shared, _) = request(&router, "GET", &alice, &from(&fourth.id), None).await;
+    assert_eq!(headers.get("etag"), shared.get("etag"));
+
+    // What cannot be done is said
+    let fast = crate::versions::list(&state, &image.id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(fast.kind, "fast");
+    let refused = |body: Value| {
+        let (router, alice, process) = (router.clone(), alice.clone(), process.clone());
+        async move {
+            let (status, _, bytes) = request(&router, "POST", &alice, &process, Some(body)).await;
+            (
+                status,
+                body_json(&bytes)["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        }
+    };
+    assert_eq!(
+        refused(json!({ "stretchMethod": "mtf", "base": "linear", "parent": fast.id })).await,
+        (StatusCode::CONFLICT, "no_linear".to_string())
+    );
+    assert_eq!(
+        refused(json!({ "stretchMethod": "mtf", "base": "linear", "denoise": "magic" })).await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_denoise".to_string()
+        )
+    );
+    assert_eq!(
+        refused(json!({ "stretchMethod": "mtf", "base": "raw" })).await,
+        (StatusCode::UNPROCESSABLE_ENTITY, "invalid_base".to_string())
+    );
+    let (status, _, bytes) = request(&router, "GET", &alice, &from(&fast.id), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body_json(&bytes)["error"], "no_linear");
+    assert_eq!(crate::versions::list(&state, &image.id).unwrap().len(), 5);
+
+    // The list says which versions can be stretched again
+    let (_, _, bytes) = request(
+        &router,
+        "GET",
+        &alice,
+        &format!("/api/images/{}/versions", image.id),
+        None,
+    )
+    .await;
+    let listed: Vec<(i64, bool)> = body_json(&bytes)["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["seq"].as_i64().unwrap(),
+                v["has_linear"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![(5, true), (4, true), (3, true), (2, true), (1, false)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_stretch_that_cannot_reach_the_service_makes_no_version() {
+    let (state, _tmp, _alice, _bob, image) = seeded().await;
+    let (base, _fake) = service().await;
+    let state = turned_on(state, config(&base));
+    state.versions.set_users(&["alice"]);
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Shown
+    );
+    let refined = crate::versions::list(&state, &image.id).unwrap().remove(0);
+    let before = row(&state, &image);
+
+    let recipe = crate::processing::stretch_recipe(0.2, 3.0, None, None, false, None);
+    let job = super::Job::tweak(super::Tweak {
+        parent: refined.id.clone(),
+        recipe,
+        denoise: super::Denoise::Suite,
+    });
+    pass::mark_queued(&state, &image.id, &job).await;
+    // Read back as a restart would
+    assert_eq!(super::Job::asked(&row(&state, &image)), job);
+
+    // Nothing listens there
+    let mut down = config("http://127.0.0.1:1");
+    down.retry_after = Vec::new();
+    let outcome = pass::run(&state, &down, "alice", &image.id).await;
+    assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    let after = row(&state, &image);
+    assert_eq!(metadata(&after)["refined"]["state"], "failed");
+    assert_eq!(metadata(&after)["refined"]["reason"], "unavailable");
+    assert_eq!(crate::versions::list(&state, &image.id).unwrap().len(), 2);
+    assert_eq!(after.default_version_id, before.default_version_id);
+    assert_eq!(
+        served(&state, &_alice, &after).await,
+        served(&state, &_alice, &before).await
+    );
+
+    // With no denoise of the Suite's, the service is not needed at all
+    let job = super::Job::tweak(super::Tweak {
+        denoise: super::Denoise::None,
+        ..job.tweak.unwrap()
+    });
+    pass::mark_queued(&state, &image.id, &job).await;
+    assert_eq!(
+        pass::run(&state, &down, "alice", &image.id).await,
+        Outcome::Shown
+    );
+    assert_eq!(crate::versions::list(&state, &image.id).unwrap().len(), 3);
 }

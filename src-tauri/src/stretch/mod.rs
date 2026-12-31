@@ -30,6 +30,10 @@ pub struct StretchParams {
     /// gradient removal (processinator `color_calibrate`). Off unless asked
     /// for: the live editor's "Colour calibration" switch.
     pub color_calibration: bool,
+    /// Normalise all channels with one range, not one each. For data that
+    /// is already colour calibrated (a refined pass's linear file): a
+    /// range per channel would rescale the channels against each other.
+    pub linked_normalization: bool,
 }
 
 impl Default for StretchParams {
@@ -46,6 +50,7 @@ impl Default for StretchParams {
             green_removal: lib.green_removal,
             saturation: lib.saturation,
             color_calibration: false,
+            linked_normalization: false,
         }
     }
 }
@@ -65,6 +70,7 @@ impl StretchParams {
             green_removal: self.green_removal,
             saturation: self.saturation,
             color_calibration: self.color_calibration,
+            linked_normalization: self.linked_normalization,
             ..Default::default()
         }
     }

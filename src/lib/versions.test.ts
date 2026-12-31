@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   canTweak,
+  editorRecipe,
+  linearBase,
   metadataForTweak,
   kindLabel,
   madeAgo,
@@ -238,5 +240,96 @@ describe("tweaking a version", () => {
     expect(JSON.parse(metadataForTweak(null, made)).processing.engine).toBe(
       "processinator-native",
     );
+  });
+
+  describe("from a refined version's linear data", () => {
+    const pass = (over: Record<string, unknown> = {}) =>
+      parseVersion(
+        version({
+          kind: "refined",
+          recipe: {
+            state: "done",
+            gradient: "plane",
+            chain: ["suite:calibrate"],
+          },
+          has_linear: true,
+          ...over,
+        }),
+      )!;
+    const stretch = {
+      version: 1,
+      linkedNormalization: true,
+      steps: [
+        { op: "gradient", order: 2, sigma: 2.5, enabled: false },
+        {
+          op: "stretch",
+          algorithm: {
+            method: "mtf",
+            bgPercent: 0.2,
+            sigma: 2.5,
+            linked: true,
+          },
+        },
+        { op: "saturation", amount: 1.25 },
+      ],
+    };
+    const again = pass({
+      id: "v-5",
+      seq: 5,
+      recipe: {
+        state: "done",
+        gradient: "plane",
+        chain: ["astra:recipe", "suite:denoise"],
+        tweak: {
+          parent: "v-2",
+          parent_seq: 2,
+          recipe: stretch,
+          denoise: "suite",
+        },
+      },
+    });
+
+    it("can be tweaked when the pass kept its linear data", () => {
+      expect(canTweak(pass())).toBe(true);
+      expect(canTweak(pass({ has_linear: false }))).toBe(false);
+      expect(canTweak(pass({ stale: true }))).toBe(false);
+      expect(linearBase(pass())).toEqual({
+        versionId: "v-2",
+        title: versionTitle(pass()),
+        gradientRemoved: true,
+      });
+      expect(
+        linearBase(pass({ recipe: { gradient: "off" } }))?.gradientRemoved,
+      ).toBe(false);
+      expect(linearBase(pass({ has_linear: false }))).toBeNull();
+      // A processed version is tweaked from the original, as before
+      expect(linearBase(parseVersion(version())!)).toBeNull();
+    });
+
+    it("opens the editor on its defaults for a pass, and on the stretch for a new stretch", () => {
+      const metadata = JSON.stringify({
+        object_name: "M 42",
+        processing: {
+          engine: "processinator-native",
+          recipe: { version: 1, steps: [] },
+        },
+      });
+      expect(editorRecipe(pass())).toBeNull();
+      const forPass = JSON.parse(metadataForTweak(metadata, pass()));
+      expect(forPass.object_name).toBe("M 42");
+      expect(forPass.processing).toBeUndefined();
+
+      expect(editorRecipe(again)).toEqual(stretch);
+      const forAgain = JSON.parse(metadataForTweak(metadata, again));
+      expect(forAgain.processing.recipe).toEqual(stretch);
+      expect(parseRecipe(forAgain.processing.recipe)).not.toBeNull();
+    });
+
+    it("says in one line what a new stretch was", () => {
+      expect(versionSummary(again)).toBe(
+        "Refined data of v2 stretched again: mtf stretch, saturation 1.25, suite denoise (gpu)",
+      );
+      expect(versionSummary(pass())).not.toContain("stretched again");
+    });
   });
 });

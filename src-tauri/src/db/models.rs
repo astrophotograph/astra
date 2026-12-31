@@ -285,6 +285,9 @@ pub struct ImageVersion {
     /// Refined only: the variant of the pass's whole-frame result.
     pub master_key: Option<String>,
     pub created_at: NaiveDateTime,
+    /// Refined only: the variant of the linear file the pass stretched
+    /// (`versions::linear`). Versions tweaked from one another share it.
+    pub linear_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Insertable, Serialize, Deserialize)]

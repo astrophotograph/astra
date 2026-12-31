@@ -71,6 +71,7 @@ base64 = "0.22"
 
 # Response compression for the daemon's stretch-data payload
 flate2 = "1"
+zstd = "0.13"
 
 # OAuth callback server
 tiny_http = "0.12"

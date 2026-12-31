@@ -122,6 +122,133 @@ pub fn asked_by_hand(image: &Image) -> bool {
         .unwrap_or(false)
 }
 
+/// The noise reduction a new stretch of a refined version's linear data
+/// ends with ([`Tweak`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Denoise {
+    /// The Suite's, on the GPU machine: what the pass itself ends with.
+    Suite,
+    /// Astra's own wavelet denoise, as a step of the recipe; no GPU.
+    Astra,
+    None,
+}
+
+impl Denoise {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "suite" => Some(Denoise::Suite),
+            "astra" => Some(Denoise::Astra),
+            "none" => Some(Denoise::None),
+            _ => None,
+        }
+    }
+}
+
+/// A new stretch of a refined version: its recipe run over the linear
+/// data the version's pass kept (`crate::versions::linear`), then the
+/// noise reduction. The linear half of the pass (gradient removal, colour
+/// calibration against the catalogue, sharpen) is not run again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Tweak {
+    /// The refined version whose linear data is stretched.
+    pub parent: String,
+    pub recipe: processinator::Recipe,
+    pub denoise: Denoise,
+}
+
+impl Tweak {
+    /// What the queued or running record on this image asks for.
+    pub fn asked(image: &Image) -> Option<Self> {
+        info(image)
+            .and_then(|r| r.get("tweak").cloned())
+            .and_then(|t| serde_json::from_value(t).ok())
+    }
+
+    /// The recipe as it runs over the linear data.
+    ///
+    /// All channels are normalised with one range, whatever the recipe
+    /// says: the data is colour calibrated, and a range per channel would
+    /// rescale the channels against each other and undo that. Astra's
+    /// denoise, when it is the one asked for and the recipe has none, goes
+    /// right after the stretch, where a recipe made from a configuration
+    /// has it.
+    pub fn recipe_to_run(&self) -> processinator::Recipe {
+        use processinator::StepOp;
+        let mut recipe = self.recipe.clone();
+        recipe.linked_normalization = true;
+        let has_denoise = recipe
+            .steps
+            .iter()
+            .any(|s| s.enabled && matches!(s.op, StepOp::Denoise { .. }));
+        if self.denoise == Denoise::Astra && !has_denoise {
+            let defaults = processinator::PipelineConfig::default();
+            let tone = recipe
+                .steps
+                .iter()
+                .position(|s| {
+                    s.enabled && matches!(s.op, StepOp::Stretch { .. } | StepOp::View { .. })
+                })
+                .map_or(recipe.steps.len(), |at| at + 1);
+            recipe.steps.insert(
+                tone,
+                StepOp::Denoise {
+                    scales: defaults.denoise_scales,
+                    threshold: defaults.denoise_threshold,
+                    mode: defaults.denoise_mode,
+                }
+                .into(),
+            );
+        }
+        recipe
+    }
+}
+
+/// What a pass is asked to do. It is written on the image when the pass
+/// is queued ([`pass::mark_queued`]) and read from there when its turn
+/// comes, so a pass cut short by a restart is queued again as it was.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Job {
+    pub gradient: Gradient,
+    /// Asked for by the owner, as against made on upload.
+    pub by_hand: bool,
+    /// A new stretch of a refined version, in place of the whole pass.
+    pub tweak: Option<Tweak>,
+}
+
+impl Job {
+    /// The pass an upload gets.
+    pub fn automatic() -> Self {
+        Self::default()
+    }
+
+    /// The whole pass, asked for by the owner.
+    pub fn by_hand(gradient: Gradient) -> Self {
+        Self {
+            gradient,
+            by_hand: true,
+            tweak: None,
+        }
+    }
+
+    pub fn tweak(tweak: Tweak) -> Self {
+        Self {
+            gradient: Gradient::default(),
+            by_hand: true,
+            tweak: Some(tweak),
+        }
+    }
+
+    /// What the queued or running record on this image asks for.
+    pub fn asked(image: &Image) -> Self {
+        Self {
+            gradient: Gradient::asked(image),
+            by_hand: asked_by_hand(image),
+            tweak: Tweak::asked(image),
+        }
+    }
+}
+
 /// The steps of a pass in the order they happen, as [`Progress`] names
 /// them: the stack is sent, calibrated and sharpened there, stretched
 /// here, denoised there, and the picture is stored.
@@ -306,20 +433,13 @@ pub fn eligible(image: &Image) -> Result<(), &'static str> {
 /// the feature is on for its owner. Returns immediately; never fails.
 pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
     if state.refine.for_user(user_id) {
-        spawn(state, rt, user_id, image_id, Gradient::default(), false);
+        spawn(state, rt, user_id, image_id, Job::automatic());
     }
 }
 
 /// Queue the pass for one image. The caller has checked that the feature
 /// is on for the user.
-pub fn spawn(
-    state: &Arc<DaemonState>,
-    rt: &Handle,
-    user_id: &str,
-    image_id: &str,
-    gradient: Gradient,
-    by_hand: bool,
-) {
+pub fn spawn(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str, job: Job) {
     let Some(inner) = state.refine.0.clone() else {
         return;
     };
@@ -328,7 +448,7 @@ pub fn spawn(
     let counted = state.processing.background_pass();
     rt.spawn(async move {
         let _counted = counted;
-        pass::mark_queued(&state, &image_id, gradient, by_hand).await;
+        pass::mark_queued(&state, &image_id, &job).await;
         let _turn = inner.turn.lock().await;
         match pass::run(&state, &inner.config, &user_id, &image_id).await {
             pass::Outcome::Shown => log::info!("refined {image_id} for {user_id}: now shown"),
@@ -370,14 +490,7 @@ pub fn requeue_unfinished(state: &Arc<DaemonState>, rt: &Handle) {
             .and_then(|r| r.get("state").and_then(|s| s.as_str().map(str::to_string)))
             .is_some_and(|s| s == "queued" || s == "running");
         if unfinished && state.refine.for_user(&image.user_id) {
-            spawn(
-                state,
-                rt,
-                &image.user_id,
-                &image.id,
-                Gradient::asked(&image),
-                asked_by_hand(&image),
-            );
+            spawn(state, rt, &image.user_id, &image.id, Job::asked(&image));
             queued += 1;
         }
     }

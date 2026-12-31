@@ -62,6 +62,7 @@ import {
   type LiveState,
   type StretchApply,
 } from "@/lib/stretch/view-state";
+import { DENOISES, type Denoise, type LinearBase } from "@/lib/versions";
 
 interface StretchPreviewProps {
   imageId: string;
@@ -96,6 +97,11 @@ interface StretchPreviewProps {
   fault?: StepFault | null;
   /** What "Use defaults" goes back to when the editor opened on `lastUsed`. */
   defaults?: { bgPercent: number; sigma: number };
+  /** Web: start from the linear data a refined version's pass kept, not
+   *  from the original (`linearBase`). The pass already removed the
+   *  gradient and calibrated the colour, so both switches start off, and
+   *  Apply names the noise reduction the run ends with. */
+  linear?: LinearBase;
   /** Apply is running (disables controls, shows spinner). */
   isApplying: boolean;
   onApply: (request: StretchApply) => void;
@@ -123,6 +129,7 @@ export function StretchPreview({
   steps,
   fault,
   defaults,
+  linear,
   isApplying,
   onApply,
   onCancel,
@@ -135,7 +142,9 @@ export function StretchPreview({
   const [fromLast, setFromLast] = useState(!!lastUsed);
   // Background gradient removal. It happens before the stretch, in the
   // payload's own pixels, so changing it fetches another payload
-  const [gradient, setGradient] = useState(lastUsed?.gradient ?? true);
+  const [gradient, setGradient] = useState(lastUsed?.gradient ?? !linear);
+  // The noise reduction a run over the refined linear data ends with
+  const [denoise, setDenoise] = useState<Denoise>("suite");
   // Colour calibration, the other step before the stretch with a switch:
   // also in the payload's own pixels, also another payload. Web only (it is
   // a step of the recipe the web editor sends), and off unless asked for
@@ -180,7 +189,14 @@ export function StretchPreview({
     setPayload(null);
     setState(null);
     imageApi
-      .getStretchData(imageId, undefined, gradient, undefined, calibrating)
+      .getStretchData(
+        imageId,
+        undefined,
+        gradient,
+        undefined,
+        calibrating,
+        linear?.versionId,
+      )
       .then((buf) => {
         if (cancelled) return;
         const parsed = parseDisplayPayload(buf);
@@ -222,7 +238,7 @@ export function StretchPreview({
     return () => {
       cancelled = true;
     };
-  }, [imageId, gradient, calibrating]);
+  }, [imageId, gradient, calibrating, linear?.versionId]);
 
   const channel =
     selected === "master"
@@ -255,7 +271,7 @@ export function StretchPreview({
     );
     setSelected("master");
     setFromLast(false);
-    setGradient(true);
+    setGradient(!linear);
     setCalibrate(false);
     setContrast(1);
     // The defaults are the editor's own recipe: nothing carried
@@ -596,7 +612,11 @@ export function StretchPreview({
             <span className="text-xs text-muted-foreground">
               {gradient
                 ? "Background gradient is subtracted before the stretch."
-                : "Off: the picture keeps its background gradient."}
+                : linear?.gradientRemoved
+                  ? "Off: the refined pass already removed it."
+                  : linear
+                    ? "Off: the refined pass ran without gradient removal. Switch on to remove it here."
+                    : "Off: the picture keeps its background gradient."}
             </span>
           </Row>
 
@@ -611,7 +631,30 @@ export function StretchPreview({
               <span className="text-xs text-muted-foreground">
                 {calibrate
                   ? "The channels' backgrounds are made equal before the stretch."
-                  : "Off: the channels keep their own background levels."}
+                  : linear
+                    ? "Off: the refined pass calibrated the colour against a star catalogue."
+                    : "Off: the channels keep their own background levels."}
+              </span>
+            </Row>
+          )}
+
+          {linear && (
+            <Row label="Noise reduction">
+              <select
+                className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                value={denoise}
+                disabled={disabled}
+                aria-label="Noise reduction"
+                onChange={(e) => setDenoise(e.target.value as Denoise)}
+              >
+                {DENOISES.map((d) => (
+                  <option key={d.value} value={d.value}>
+                    {d.label}
+                  </option>
+                ))}
+              </select>
+              <span className="text-xs text-muted-foreground">
+                {DENOISES.find((d) => d.value === denoise)?.hint}
               </span>
             </Row>
           )}
@@ -634,6 +677,7 @@ export function StretchPreview({
                   ...applyRequest(state, isColor),
                   gradient,
                   contrast,
+                  ...(linear ? { denoise } : {}),
                 };
                 onApply(
                   list

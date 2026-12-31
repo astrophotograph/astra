@@ -12,7 +12,9 @@ use serde_json::{json, Map, Value};
 
 use super::client::{Client, Error, Seen};
 use super::plan::{self, Header, Plan, Recipe};
-use super::{Config, Gradient, Progress, Refine, ENGINE, LOOK_KEY, METADATA_KEY, STEPS};
+use super::{
+    Config, Denoise, Gradient, Job, Progress, Refine, Tweak, ENGINE, LOOK_KEY, METADATA_KEY, STEPS,
+};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::get_image_core;
 use crate::crop::CropRect;
@@ -108,16 +110,36 @@ pub enum Outcome {
     Failed(String),
 }
 
+/// What the record of a new stretch carries over from the pass whose
+/// linear data it stretched: how that data was made.
+const CARRIED: [&str; 6] = [
+    "recipe",
+    "osc_camera",
+    "lp_filter",
+    "gradient",
+    "gradient_asked",
+    "gradient_removal",
+];
+
 /// The record of a pass that reached the end of the chain.
 struct Report {
-    plan: Plan,
-    /// What the pass was asked to use, and what the linear half ran with
-    /// in the end (`Off` when it went wrong with the other).
-    asked: Gradient,
-    gradient: Gradient,
-    warnings: Vec<String>,
+    /// How the picture was made, as the record says it: everything but
+    /// the state, the time it took and the picture's size.
+    made: Map<String, Value>,
     /// The original's blob the chain read.
     source_blob: Option<String>,
+    /// The linear data the picture was stretched from, to be kept with
+    /// its version.
+    linear: Option<crate::versions::Linear>,
+    /// The version the picture was tweaked from.
+    parent: Option<String>,
+}
+
+fn made(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 /// Change an image's metadata in one step: the row is read and written on
@@ -194,23 +216,23 @@ async fn mark(state: &Arc<DaemonState>, image_id: &str, record: Value) {
 }
 
 /// The image is waiting for its turn.
-pub async fn mark_queued(
-    state: &Arc<DaemonState>,
-    image_id: &str,
-    gradient: Gradient,
-    by_hand: bool,
-) {
-    mark(
-        state,
-        image_id,
-        json!({
-            "state": "queued",
-            "queued_at": now(),
-            "gradient_asked": gradient.as_str(),
-            "by_hand": by_hand,
-        }),
-    )
-    .await;
+pub async fn mark_queued(state: &Arc<DaemonState>, image_id: &str, job: &Job) {
+    mark(state, image_id, asked_record("queued", "queued_at", job)).await;
+}
+
+/// The record of a pass that has not ended: what it was asked to do, so
+/// one cut short by a restart is queued again as it was ([`Job::asked`]).
+fn asked_record(state: &str, since: &str, job: &Job) -> Value {
+    let mut record = made(json!({
+        "state": state,
+        "gradient_asked": job.gradient.as_str(),
+        "by_hand": job.by_hand,
+    }));
+    record.insert(since.to_string(), json!(now()));
+    if let Some(tweak) = &job.tweak {
+        record.insert("tweak".to_string(), json!(tweak));
+    }
+    Value::Object(record)
 }
 
 async fn wait_for_slot(state: &DaemonState, user_id: &str) -> Option<ProcessingPermit> {
@@ -494,7 +516,7 @@ async fn chain(
     source: Vec<u8>,
     asked: Gradient,
     tracker: &Tracker,
-) -> Result<(image::RgbImage, Gradient, Vec<String>), Error> {
+) -> Result<(image::RgbImage, Gradient, Vec<String>, Option<Vec<u8>>), Error> {
     let name = |file: &str| format!("{dir}/{file}");
     tracker.at("send");
     client.put_file(&name("in.fit"), source).await?;
@@ -543,8 +565,36 @@ async fn chain(
             "the owner's processing slot stayed busy".to_string(),
         ));
     };
-    let stretched = blocking("stretch", move || stretch_calibrated(&linear)).await?;
+    // The linear file is kept with the version the pass makes, so the
+    // owner can stretch it again without this half of the chain. Losing
+    // that is no reason to lose the pass
+    let keep_linear = state.versions.for_user(user_id);
+    let (stretched, packed) = blocking("stretch", move || {
+        let stretched = stretch_calibrated(&linear)?;
+        let packed = match keep_linear {
+            true => crate::versions::linear::pack(&linear)
+                .map_err(|e| log::warn!("refine: the linear file is not kept: {e}"))
+                .ok(),
+            false => None,
+        };
+        Ok((stretched, packed))
+    })
+    .await?;
     drop(permit);
+    let (picture, warnings) = denoise(client, dir, stretched, tracker).await?;
+    Ok((picture, gradient, warnings, packed))
+}
+
+/// The second half of the Suite's part: a stretched float FITS through
+/// its denoise, back as a picture. Leaves `st.fit` and `out.fit` in `dir`
+/// on the service for the caller to remove.
+async fn denoise(
+    client: &Client,
+    dir: &str,
+    stretched: Vec<u8>,
+    tracker: &Tracker,
+) -> Result<(image::RgbImage, Vec<String>), Error> {
+    let name = |file: &str| format!("{dir}/{file}");
     tracker.at("denoise");
     client.put_file(&name("st.fit"), stretched).await?;
 
@@ -566,7 +616,119 @@ async fn chain(
         Ok(processinator::to_dynamic_image(&read_fits_bytes(&out)?).to_rgb8())
     })
     .await?;
-    Ok((picture, gradient, denoised.warnings))
+    Ok((picture, denoised.warnings))
+}
+
+async fn forget(client: &Client, dir: &str, files: &[&str]) {
+    for file in files {
+        if let Err(e) = client.delete_file(&format!("{dir}/{file}")).await {
+            log::debug!("refine: {dir}/{file} left on the service: {e}");
+        }
+    }
+}
+
+/// A new stretch of a refined version ([`Tweak`]): its recipe over the
+/// linear data the version's pass kept, then the noise reduction asked
+/// for. Nothing of the linear half runs, and with Astra's denoise or
+/// none the service is not asked at all.
+async fn tweaked(
+    state: &Arc<DaemonState>,
+    config: &Config,
+    user_id: &str,
+    image: &Image,
+    tweak: &Tweak,
+    tracker: &Tracker,
+) -> Result<(image::RgbImage, Report), Error> {
+    tracker.at("stretch");
+    let Some(permit) = wait_for_slot(state, user_id).await else {
+        return Err(Error::Failed(
+            "the owner's processing slot stayed busy".to_string(),
+        ));
+    };
+    let (stretched, parent) = {
+        let (state, rt) = (state.clone(), tokio::runtime::Handle::current());
+        let (image, tweak) = (image.clone(), tweak.clone());
+        blocking("the new stretch", move || {
+            let _permit = permit;
+            use crate::versions::{self, Problem};
+            let parent = versions::get(&state, &image.id, &tweak.parent)
+                .map_err(|_| "the version to stretch again is gone".to_string())?;
+            let linear =
+                versions::linear_fits(&state, &rt, &image, &parent).map_err(|e| match e {
+                    Problem::NotFound => "the version has no linear data kept".to_string(),
+                    Problem::Stale => "the version was made from another original".to_string(),
+                    other => other.to_string(),
+                })?;
+            let data = read_fits_bytes(&linear)?;
+            drop(linear);
+            let stretched = processinator::run_recipe(data, &tweak.recipe_to_run())
+                .map_err(|e| format!("recipe: {e}"))?;
+            Ok((stretched, parent))
+        })
+        .await?
+    };
+
+    let (picture, warnings) = match tweak.denoise {
+        Denoise::Suite => {
+            let fits = blocking("encode for the denoise", move || {
+                write_fits_bytes(&stretched)
+            })
+            .await?;
+            // Named by a random id: nothing of the user or the file leaves here
+            let dir = format!("astra/{}", uuid::Uuid::new_v4().simple());
+            let result = denoise(&config.client, &dir, fits, tracker).await;
+            forget(&config.client, &dir, &["st.fit", "out.fit"]).await;
+            result?
+        }
+        Denoise::Astra | Denoise::None => {
+            let picture = blocking("draw", move || {
+                Ok(processinator::to_dynamic_image(&stretched).to_rgb8())
+            })
+            .await?;
+            (picture, Vec::new())
+        }
+    };
+
+    // How the linear data was made is the parent's to say; how it was
+    // stretched is this run's
+    let before = parent
+        .recipe
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        .unwrap_or_default();
+    let mut record = Map::new();
+    for key in CARRIED {
+        if let Some(value) = before.get(key) {
+            record.insert(key.to_string(), value.clone());
+        }
+    }
+    let mut chain = vec!["astra:recipe"];
+    if tweak.denoise == Denoise::Suite {
+        chain.push("suite:denoise");
+    }
+    record.insert("chain".to_string(), json!(chain));
+    record.insert("warnings".to_string(), json!(warnings));
+    record.insert(
+        "tweak".to_string(),
+        json!({
+            "parent": parent.id,
+            "parent_seq": parent.seq,
+            "recipe": tweak.recipe_to_run(),
+            "denoise": tweak.denoise,
+        }),
+    );
+    Ok((
+        picture,
+        Report {
+            made: record,
+            source_blob: image.blob_id.clone(),
+            linear: parent
+                .linear_key
+                .clone()
+                .map(crate::versions::Linear::Shared),
+            parent: Some(parent.id),
+        },
+    ))
 }
 
 /// Everything between "it is this image's turn" and "the picture is in
@@ -617,20 +779,31 @@ async fn refine(
         tracker,
     )
     .await;
-    for file in ["in.fit", "lin.fit", "st.fit", "out.fit"] {
-        if let Err(e) = config.client.delete_file(&format!("{dir}/{file}")).await {
-            log::debug!("refine: {dir}/{file} left on the service: {e}");
-        }
-    }
-    let (picture, gradient, warnings) = result?;
+    forget(
+        &config.client,
+        &dir,
+        &["in.fit", "lin.fit", "st.fit", "out.fit"],
+    )
+    .await;
+    let (picture, gradient, warnings, linear) = result?;
     Ok((
         picture,
         Report {
-            plan,
-            asked,
-            gradient,
-            warnings,
+            made: made(json!({
+                "chain": CHAIN,
+                "recipe": plan.recipe.as_str(),
+                "osc_camera": plan.osc_camera,
+                "lp_filter": plan.lp_filter,
+                // What the linear half ran with in the end (`off` when it
+                // went wrong with what was asked)
+                "gradient": gradient.as_str(),
+                "gradient_asked": asked.as_str(),
+                "gradient_removal": gradient != Gradient::Off,
+                "warnings": warnings,
+            })),
             source_blob: image.blob_id.clone(),
+            linear: linear.map(crate::versions::Linear::Kept),
+            parent: None,
         },
     ))
 }
@@ -643,7 +816,7 @@ fn keep(
     user_id: &str,
     image_id: &str,
     picture: &image::RgbImage,
-    report: &Report,
+    report: Report,
     seconds: f64,
 ) -> Result<Outcome, String> {
     // The row as it is now: the chain took a minute or more
@@ -703,22 +876,16 @@ fn keep(
     if let (true, Some((preview, thumbnail))) = (untouched, &drawn) {
         store_shown(state, rt, user_id, &image, preview, thumbnail)?;
     }
-    let record = json!({
+    let mut record = made(json!({
         "state": "done",
         "finished_at": now(),
         "seconds": (seconds * 10.0).round() / 10.0,
-        "chain": CHAIN,
-        "recipe": report.plan.recipe.as_str(),
-        "osc_camera": report.plan.osc_camera,
-        "lp_filter": report.plan.lp_filter,
-        "gradient": report.gradient.as_str(),
-        "gradient_asked": report.asked.as_str(),
-        "gradient_removal": report.gradient != Gradient::Off,
-        "warnings": report.warnings,
         "source_blob": report.source_blob,
         "width": picture.width(),
         "height": picture.height(),
-    });
+    }));
+    record.extend(report.made);
+    let record = Value::Object(record);
     let shown_as = shown_record(crop);
     let (record_kept, shown_kept) = (record.clone(), shown_as.clone());
     let updated = update_metadata(state, image_id, untouched, |root| {
@@ -746,6 +913,8 @@ fn keep(
             },
         );
         new.master = Some(master.into_inner());
+        new.linear = report.linear;
+        new.parent = report.parent;
         new.mirror = Some(json!({ "processing": shown_kept, "refined": record_kept }));
         new.crop = Some(crop);
         if let Err(e) = crate::versions::record(state, rt, &updated, new, untouched) {
@@ -789,29 +958,32 @@ pub async fn run(
     }
     // What the queued record asked for; kept on the running one so a
     // pass cut short by a restart is queued again with it
-    let asked = Gradient::asked(&image);
-    let by_hand = super::asked_by_hand(&image);
+    let job = Job::asked(&image);
     let tracker = Tracker::new(state, image_id);
-    tracker.at("send");
-    mark(
-        state,
-        image_id,
-        json!({
-            "state": "running",
-            "started_at": now(),
-            "gradient_asked": asked.as_str(),
-            "by_hand": by_hand,
-        }),
-    )
-    .await;
+    tracker.at(match job.tweak {
+        Some(_) => "stretch",
+        None => "send",
+    });
+    mark(state, image_id, asked_record("running", "started_at", &job)).await;
 
     // A service that does not answer is tried again a few times; a job
     // that fails is not (the chain has its own second try)
     let mut waits = config.retry_after.iter();
     let refined = loop {
-        match refine(state, config, user_id, &image, asked, &tracker).await {
+        let attempt = match &job.tweak {
+            Some(tweak) => tweaked(state, config, user_id, &image, tweak, &tracker).await,
+            None => refine(state, config, user_id, &image, job.gradient, &tracker).await,
+        };
+        match attempt {
             Err(Error::Unreachable(_) | Error::Busy) if waits.len() > 0 => {
-                tracker.set("send", None, true);
+                tracker.set(
+                    match job.tweak {
+                        Some(_) => "denoise",
+                        None => "send",
+                    },
+                    None,
+                    true,
+                );
                 tokio::time::sleep(*waits.next().expect("one more")).await;
             }
             other => break other,
@@ -842,7 +1014,7 @@ pub async fn run(
         let seconds = started.elapsed().as_secs_f64();
         blocking("store", move || {
             let _permit = permit;
-            keep(&state, &rt, &user, &id, &picture, &report, seconds)
+            keep(&state, &rt, &user, &id, &picture, report, seconds)
         })
         .await
     };

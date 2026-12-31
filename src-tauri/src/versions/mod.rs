@@ -52,6 +52,7 @@ use crate::db::models::{Image, ImageVersion};
 use crate::db::schema::{image_versions, images};
 use crate::db::tenancy;
 
+pub mod linear;
 #[cfg(test)]
 mod tests;
 
@@ -173,6 +174,21 @@ pub fn master_quality(version_id: &str) -> Quality {
     Quality::Custom(format!("r/{version_id}/master"))
 }
 
+/// The variant a refined pass's linear intermediate is stored as, named
+/// by the version the pass made.
+pub fn linear_quality(version_id: &str) -> Quality {
+    Quality::Custom(format!("r/{version_id}/linear"))
+}
+
+/// The linear intermediate a refined version is drawn from.
+pub enum Linear {
+    /// Of the pass that made the version: stored with it, packed
+    /// ([`linear::pack`]).
+    Kept(Vec<u8>),
+    /// Of the version it was tweaked from: the same file, by its key.
+    Shared(String),
+}
+
 /// A version's pictures, as bytes.
 pub struct Pictures {
     /// The picture at full size and its content type; `None` when there is
@@ -192,6 +208,9 @@ pub struct NewVersion {
     pub parent: Option<String>,
     /// Refined: the whole frame the pass returned, as JPEG.
     pub master: Option<Vec<u8>>,
+    /// Refined only: the linear intermediate the picture was stretched
+    /// from.
+    pub linear: Option<Linear>,
     /// The metadata keys that describe this version when it is the shown
     /// one ([`mirror_of`]). `None`: the image row's, as it is now, which
     /// is right whenever the caller has just made this the shown picture.
@@ -208,6 +227,7 @@ impl NewVersion {
             pictures,
             parent: None,
             master: None,
+            linear: None,
             mirror: None,
             crop: None,
             created_at: None,
@@ -404,11 +424,12 @@ pub fn record(
     let (volume, path, blob) = place(image)?;
     let id = uuid::Uuid::new_v4().to_string();
 
-    let (full_q, preview_q, thumb_q, master_q) = (
+    let (full_q, preview_q, thumb_q, master_q, linear_q) = (
         quality(&id, Size::Full),
         quality(&id, Size::Preview),
         quality(&id, Size::Thumbnail),
         master_quality(&id),
+        linear_quality(&id),
     );
     let mut variants: Vec<(Quality, &[u8], &str)> = vec![
         (preview_q, &new.pictures.preview, "image/jpeg"),
@@ -420,6 +441,14 @@ pub fn record(
     if let Some(master) = &new.master {
         variants.push((master_q.clone(), master, "image/jpeg"));
     }
+    let linear_key = match &new.linear {
+        Some(Linear::Kept(packed)) => {
+            variants.push((linear_q.clone(), packed, linear::CONTENT_TYPE));
+            Some(linear_q.to_string())
+        }
+        Some(Linear::Shared(key)) => Some(key.clone()),
+        None => None,
+    };
     // Pictures before the row: a crash between leaves bytes nothing
     // points at, never a version without its pictures
     write(state, rt, &volume, &path, &variants)?;
@@ -452,6 +481,7 @@ pub fn record(
             created_at: new
                 .created_at
                 .unwrap_or_else(|| chrono::Utc::now().naive_utc()),
+            linear_key: linear_key.clone(),
         };
         diesel::insert_into(image_versions::table)
             .values(&row)
@@ -467,6 +497,25 @@ pub fn record(
         Ok(row)
     })
     .map_err(|e| format!("record a version of {}: {e}", image.id))
+}
+
+/// The linear intermediate a refined version was stretched from, as the
+/// FITS file the service answered with. `Problem::NotFound` when the
+/// version has none (made before they were kept, or not refined).
+pub fn linear_fits(
+    state: &DaemonState,
+    rt: &Handle,
+    image: &Image,
+    version: &ImageVersion,
+) -> Result<Vec<u8>, Problem> {
+    if !is_current(image, version) {
+        return Err(Problem::Stale);
+    }
+    let key = version.linear_key.as_deref().ok_or(Problem::NotFound)?;
+    let quality = Quality::Custom(key.strip_prefix("custom:").unwrap_or(key).to_string());
+    let (volume, path, _) = place(image)?;
+    let (packed, _) = read(state, rt, &volume, &path, &quality)?.ok_or(Problem::NotFound)?;
+    Ok(linear::unpack(&packed)?)
 }
 
 /// A version's picture of that size. `Problem::NotFound` when the version

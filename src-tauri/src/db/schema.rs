@@ -69,6 +69,7 @@ diesel::table! {
         has_full -> Bool,
         master_key -> Nullable<Text>,
         created_at -> Timestamp,
+        linear_key -> Nullable<Text>,
     }
 }
 

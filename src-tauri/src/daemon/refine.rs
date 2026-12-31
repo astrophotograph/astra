@@ -117,14 +117,14 @@ pub async fn refine_image(
     if state.versions.for_user(&user.user_id) {
         crate::versions::unpin(&state, &id);
     }
-    refine::pass::mark_queued(&state, &id, gradient, true).await;
+    let job = refine::Job::by_hand(gradient);
+    refine::pass::mark_queued(&state, &id, &job).await;
     refine::spawn(
         &state,
         &tokio::runtime::Handle::current(),
         &user.user_id,
         &id,
-        gradient,
-        true,
+        job,
     );
     match owned_image(&state, &user.user_id, &id).await {
         Ok(image) => (
@@ -216,5 +216,129 @@ pub async fn choose_look(
         }
         Ok(Err(e)) => internal("choose look", e),
         Err(e) => internal("choose look task", e.to_string()),
+    }
+}
+
+/// The refined version of `image` named, when its linear data is kept
+/// and it was made from the original the image has now.
+pub(crate) async fn linear_version(
+    state: &Arc<DaemonState>,
+    image: &Image,
+    version_id: &str,
+) -> Result<crate::db::models::ImageVersion, Response> {
+    use crate::versions::{self, Problem};
+    if !versions::kept(state, image) {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "versions_unavailable",
+            "versions are not kept for this image",
+        ));
+    }
+    let (task_state, image_id, version_id) =
+        (state.clone(), image.id.clone(), version_id.to_string());
+    let found =
+        tokio::task::spawn_blocking(move || versions::get(&task_state, &image_id, &version_id))
+            .await
+            .map_err(|e| internal("version lookup task", e.to_string()))?;
+    let version = match found {
+        Ok(version) => version,
+        Err(Problem::Other(e)) => return Err(internal("version lookup", e)),
+        Err(_) => return Err(not_found()),
+    };
+    if !versions::is_current(image, &version) {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "stale_version",
+            "the version was made from another original",
+        ));
+    }
+    if version.linear_key.is_none() {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "no_linear",
+            "the version has no linear data kept: refine the image again to have it",
+        ));
+    }
+    Ok(version)
+}
+
+/// `POST /api/images/{id}/process` with `base: "linear"`: a new stretch
+/// of a refined version's linear data ([`refine::Tweak`]), queued like a
+/// pass. `parent` is the version (the image's default when absent);
+/// `recipe` what to run, or `params` made into one when there is none.
+pub(crate) async fn tweak(
+    state: &Arc<DaemonState>,
+    user_id: &str,
+    id: &str,
+    parent: Option<String>,
+    recipe: Option<processinator::Recipe>,
+    params: crate::python::image_process::ProcessingParams,
+    denoise: refine::Denoise,
+) -> Response {
+    if !state.refine.for_user(user_id) {
+        return unavailable();
+    }
+    let image = match owned_image(state, user_id, id).await {
+        Ok(image) => image,
+        Err(response) => return response,
+    };
+    if let Err(why) = refine::eligible(&image) {
+        return refusal(StatusCode::UNPROCESSABLE_ENTITY, "not_refinable", why);
+    }
+    let Some(parent) = parent.or_else(|| image.default_version_id.clone()) else {
+        return refusal(
+            StatusCode::CONFLICT,
+            "no_linear",
+            "the image has no refined version to stretch again",
+        );
+    };
+    let version = match linear_version(state, &image, &parent).await {
+        Ok(version) => version,
+        Err(response) => return response,
+    };
+    let recipe = recipe.unwrap_or_else(|| {
+        let object_name = image
+            .metadata
+            .as_deref()
+            .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+            .and_then(|v| {
+                v.get("object_name")
+                    .and_then(|n| n.as_str().map(String::from))
+            })
+            .or_else(|| image.summary.clone());
+        crate::processing::params_recipe(&params, object_name.as_deref()).0
+    });
+    let tweak = refine::Tweak {
+        parent: version.id,
+        recipe,
+        denoise,
+    };
+    if let Err(e) = tweak.recipe_to_run().validate() {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::json!({
+                "error": "invalid_recipe",
+                "message": e.message,
+                "step": e.step,
+            })),
+        )
+            .into_response();
+    }
+    refine::pass::forget_chosen_look(state, id).await;
+    crate::versions::unpin(state, id);
+    let job = refine::Job::tweak(tweak);
+    refine::pass::mark_queued(state, id, &job).await;
+    refine::spawn(state, &tokio::runtime::Handle::current(), user_id, id, job);
+    match owned_image(state, user_id, id).await {
+        Ok(image) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "success": true,
+                "queued": true,
+                "image": image_out_linked(state, image).await,
+            })),
+        )
+            .into_response(),
+        Err(response) => response,
     }
 }

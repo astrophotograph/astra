@@ -42,6 +42,9 @@ export const versionSchema = z.looseObject({
   preview_url: z.string().nullish(),
   thumbnail_url: z.string().nullish(),
   full_url: z.string().nullish(),
+  /** The linear data of its refined pass is kept: it can be stretched
+   *  again without the pass running again. */
+  has_linear: z.boolean().nullish(),
 });
 
 export type Version = z.infer<typeof versionSchema>;
@@ -114,7 +117,67 @@ export function recipeSummary(recipe: Recipe): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
-const refinedRecord = z.looseObject({ gradient: z.string().nullish() });
+const refinedRecord = z.looseObject({
+  gradient: z.string().nullish(),
+  /** A new stretch of another refined version's linear data. */
+  tweak: z
+    .looseObject({
+      parent_seq: z.number().int().nullish(),
+      recipe: z.unknown(),
+      denoise: z.string().nullish(),
+    })
+    .nullish(),
+});
+
+/** The noise reductions a new stretch of the refined linear data can end
+ *  with, as the route names them. */
+export const DENOISES = [
+  {
+    value: "suite",
+    label: "Suite denoise (GPU)",
+    hint: "What the refined pass ends with. Takes the longest.",
+  },
+  {
+    value: "astra",
+    label: "Astra denoise",
+    hint: "A wavelet denoise step in the recipe. No GPU.",
+  },
+  { value: "none", label: "No denoise", hint: "The stretch as it comes." },
+] as const;
+export type Denoise = (typeof DENOISES)[number]["value"];
+
+/** The recipe an editor opens on for a version: the one that ran for a
+ *  processed version, the new stretch's for a refined version that is one,
+ *  and none for a refined pass itself (its stretch is the pass's own). */
+export function editorRecipe(
+  version: Pick<Version, "kind" | "recipe">,
+): unknown {
+  if (version.kind !== "refined") return version.recipe ?? null;
+  const record = refinedRecord.safeParse(version.recipe);
+  return (record.success && record.data.tweak?.recipe) || null;
+}
+
+/** What the stretch editor is told when it starts from a refined
+ *  version's linear data. */
+export interface LinearBase {
+  versionId: string;
+  title: string;
+  /** Whether the pass that made the data removed the gradient. */
+  gradientRemoved: boolean;
+}
+
+/** The linear data a version can be stretched again from, when its pass
+ *  kept it. */
+export function linearBase(version: Version): LinearBase | null {
+  if (!version.has_linear || version.stale) return null;
+  const record = refinedRecord.safeParse(version.recipe);
+  const gradient = record.success ? record.data.gradient : null;
+  return {
+    versionId: version.id,
+    title: versionTitle(version),
+    gradientRemoved: !!gradient && gradient !== "off",
+  };
+}
 
 /** One line saying how a version was made, for when it has no name. */
 export function versionSummary(
@@ -128,6 +191,16 @@ export function versionSummary(
       return "Processed outside Astra";
     case "refined": {
       const record = refinedRecord.safeParse(version.recipe);
+      const tweak = record.success ? record.data.tweak : null;
+      if (tweak) {
+        const recipe = parseRecipe(tweak.recipe);
+        const from = tweak.parent_seq ? ` of v${tweak.parent_seq}` : "";
+        const denoise = DENOISES.find((d) => d.value === tweak.denoise)?.label;
+        const steps = recipe ? `: ${recipeSummary(recipe).toLowerCase()}` : "";
+        return `Refined data${from} stretched again${steps}${
+          denoise ? `, ${denoise.toLowerCase()}` : ""
+        }${cropped}`;
+      }
       const gradient = record.success ? record.data.gradient : null;
       const label = GRADIENTS.find((g) => g.value === gradient)?.label;
       return `${label ?? "Refined pass"}${cropped}`;
@@ -224,7 +297,7 @@ export function placeTwo(
  */
 export function metadataForTweak(
   metadata: string | null | undefined,
-  version: Pick<Version, "recipe" | "created_at">,
+  version: Pick<Version, "kind" | "recipe" | "created_at">,
 ): string {
   let root: Record<string, unknown> = {};
   try {
@@ -235,12 +308,17 @@ export function metadataForTweak(
   } catch {
     // Metadata that is not JSON has nothing to carry over
   }
+  const recipe = editorRecipe(version);
+  // A refined pass has no recipe of its own to open on: the editor then
+  // starts from its defaults, not from the image's last run
+  const { processing: _last, ...rest } = root;
+  if (!recipe) return JSON.stringify(rest);
   return JSON.stringify({
-    ...root,
+    ...rest,
     processing: {
       engine: "processinator-native",
       processed_at: version.created_at,
-      recipe: version.recipe,
+      recipe,
     },
   });
 }
@@ -248,6 +326,6 @@ export function metadataForTweak(
 /** Whether an editor can start from this version: one made here by a
  *  recipe, of the original the image still has. */
 export const canTweak = (version: Version): boolean =>
-  version.kind === "processed" &&
   !version.stale &&
-  parseRecipe(version.recipe) !== null;
+  ((version.kind === "processed" && parseRecipe(version.recipe) !== null) ||
+    !!version.has_linear);

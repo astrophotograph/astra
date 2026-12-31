@@ -378,8 +378,17 @@ const WEB_ROUTES = {
     // prepared another way than stored, for the editor to try.
     const params = [
       a.maxDim ? `maxDim=${encodeURIComponent(String(a.maxDim))}` : "",
-      a.gradient === false ? "gradient=0" : "",
+      // Over a refined version's linear data the gradient step is off
+      // unless asked for; over the original it is on unless switched off
+      a.base
+        ? a.gradient === true
+          ? "gradient=1"
+          : ""
+        : a.gradient === false
+          ? "gradient=0"
+          : "",
       a.calibrate === true ? "calibrate=1" : "",
+      a.base ? `base=${encodeURIComponent(String(a.base))}` : "",
       a.prep ? `prep=${encodeURIComponent(JSON.stringify(a.prep))}` : "",
     ].filter(Boolean);
     const q = params.length ? `?${params.join("&")}` : "";
@@ -434,16 +443,23 @@ const WEB_ROUTES = {
     // the same pipeline via the process endpoint's "mtf" method and
     // replaces the served preview/thumbnail variants.
     const url = `/api/images/${a.id}/process${a.force ? "?force=1" : ""}`;
+    // Over the linear data the parent's refined pass kept: queued, and
+    // the answer (a 202) says so
+    const linear = a.denoise ? { base: "linear", denoise: a.denoise } : {};
+    const queued = (answer: unknown) =>
+      !!(answer && typeof answer === "object" && (answer as { queued?: unknown }).queued);
     if (a.recipe) {
       // The editor built the whole run: gradient switch, stretch or view,
       // contrast, and the steps it carries from the stored recipe
-      await json("POST", url, { recipe: a.recipe, parent: a.parent });
+      const answer = await json("POST", url, { recipe: a.recipe, parent: a.parent, ...linear });
       return {
         previewPath: `/api/images/${a.id}/preview`,
         thumbnail: `/api/images/${a.id}/thumbnail`,
+        queued: queued(answer),
       };
     }
-    await json("POST", url, {
+    const answer = await json("POST", url, {
+      ...linear,
       parent: a.parent,
       stretchMethod: "mtf",
       bgPercent: a.bgPercent,
@@ -454,7 +470,12 @@ const WEB_ROUTES = {
       // steps before the stretch and this view after them
       view: a.view,
       // The editor's gradient switch; left out when on, the default
-      backgroundRemoval: a.backgroundRemoval === false ? false : undefined,
+      // ... and over the linear data, where off is the default, when on
+      backgroundRemoval: a.denoise
+        ? a.backgroundRemoval === true
+        : a.backgroundRemoval === false
+          ? false
+          : undefined,
       // The editor's contrast slider; left out when off
       contrast:
         typeof a.contrast === "number" && a.contrast > 1
@@ -466,6 +487,7 @@ const WEB_ROUTES = {
     return {
       previewPath: `/api/images/${a.id}/preview`,
       thumbnail: `/api/images/${a.id}/thumbnail`,
+      queued: queued(answer),
     };
   },
   // ---- externally processed rendition ------------------------------------

@@ -678,6 +678,70 @@ source", slice 0). There is no cap on how many versions an image has.
 |---|---|
 | `ASTRA_VERSIONS_USERS` | User ids versions are kept for, comma separated; `*` for everyone. Unset: nobody, and the routes answer 409. |
 
+#### Stretching a refined version again
+
+A refined pass has two halves: the service's linear half (gradient
+removal, colour calibration against a star catalogue, sharpen), then
+Astra's stretch and the service's denoise. The linear result is kept with
+the version the pass makes, so the owner can give it another stretch
+without the first half running again.
+
+**What is kept.** The float FITS the service answered with, bit for bit,
+as the variant `custom:r/<version id>/linear`, in a small container
+(`src/versions/linear.rs`): the FITS header as fetched, then the data
+with the bytes of each number grouped and zstd over that (plain zstd gets
+1.2x on float data, this 1.35x to 1.5x, losing nothing). The row's
+`linear_key` names the variant; versions stretched from one another share
+it. A version made before 2026-12-31 has none: refine the image again to
+have one.
+
+**The run.** `POST /api/images/{id}/process` with `base: "linear"`, the
+`parent` version (the default when absent) and `denoise`:
+
+| `denoise` | What ends the run |
+| --- | --- |
+| `suite` (default) | The service's denoise on the GPU, as the pass ends |
+| `astra` | A wavelet `denoise` step put in the recipe after the stretch; no GPU |
+| `none` | Nothing |
+
+The body's recipe (or the live stretch's numbers) is what runs over the
+linear data, with two differences from a run over the original: all
+channels are normalised with one range whatever the recipe says (the data
+is calibrated; a range per channel would undo that), and the live
+stretch's gradient step is off unless asked for. The run is queued like a
+pass (202, `queued: true`; `metadata.refined` says `queued`, then
+`running` with the step, as for a pass, and carries the request under
+`tweak` so a restart queues it again). The result is a refined version
+with `parent_id`, the same `linear_key`, a master of its own, and a record
+whose `tweak` holds the recipe and the noise reduction, beside what it
+carries over from the pass that made the data (`recipe`, `gradient`...).
+It becomes the default, as any run the owner asks for.
+
+Refusals: 409 `no_linear` (the version has no linear data), 409
+`stale_version`, 409 `refine_unavailable`, 422 `invalid_base`,
+`invalid_denoise`, `invalid_recipe`. A run that cannot reach the service
+for `suite` ends `failed` like a pass and makes no version.
+
+**The editor.** `GET /api/images/{id}/stretch-data?base=<version id>`
+builds the live stretch's payload from that version's linear data, with
+one range for all channels and no gradient step unless `gradient=1`.
+In the viewer, "Tweak" on such a version opens the live stretch on it.
+
+Measured 2026-12-31 against the service (Seestar S30, 1080x1920): the
+whole pass 42 s; a new stretch with the Suite's denoise 15 s, with
+Astra's or none under a second; 17.9 MB kept.
+On a 26 MP stack (2600MC, 4176x6248), from a debug build on a
+workstation: the whole pass 213 s; a new stretch with the Suite's denoise
+128 s, with none 8 s; 204 MB kept. The Suite's denoise and moving the
+313 MB float file there and back are most of a pass at that size, so the
+saving with `suite` is the linear half only; `astra` and `none` skip the
+GPU machine altogether.
+
+Known difference: the crop. The editor's payload is of the cropped frame,
+as always; the run stretches the whole frame and the crop is cut from the
+result, as a pass does. A stretch solved from the background of the
+cropped frame can differ slightly from one solved from the whole frame.
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

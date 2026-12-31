@@ -60,6 +60,9 @@ export interface StretchApply {
    *  editor from its controls and the steps it carries. When present it is
    *  what is sent, and the fields above only describe it. */
   recipe?: unknown;
+  /** Set when the editor started from a refined version's linear data:
+   *  the noise reduction the run ends with ("suite", "astra" or "none"). */
+  denoise?: string;
 }
 
 /** The smallest distance kept between a channel's black and white points. */

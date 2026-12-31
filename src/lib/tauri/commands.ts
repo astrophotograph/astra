@@ -384,8 +384,13 @@ export const imageApi = {
     /** Web only: the version of the picture this run was tweaked from
      *  (`@/lib/versions`); the default version when not given. */
     parent?: string,
+    /** Web only: run over the linear data `parent`'s refined pass kept,
+     *  ending with this noise reduction ("suite", "astra" or "none"). The
+     *  run is then queued like a refined pass (`queued` in the answer). */
+    denoise?: string,
   ) =>
-    invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
+    invoke<{ previewPath: string; thumbnail: string; queued?: boolean }>("regenerate_preview", {
+      denoise,
       parent,
       id,
       bgPercent,
@@ -426,6 +431,9 @@ export const imageApi = {
     /** Web: with colour calibration after the gradient step (the live
      *  stretch's calibration switch). Another payload, like `gradient`. */
     calibrate?: boolean,
+    /** Web: a refined version of the image. The payload is then built
+     *  from the linear data its pass kept, not from the original. */
+    base?: string,
   ) =>
     invoke<ArrayBuffer>("get_stretch_data", {
       id,
@@ -433,6 +441,7 @@ export const imageApi = {
       gradient,
       prep,
       calibrate,
+      base,
     }),
 
   /** Web: draw a composite again with this look (a stretchinator view, or

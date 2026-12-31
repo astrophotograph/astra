@@ -104,6 +104,9 @@ fn version_out(image: &Image, version: &ImageVersion) -> Value {
         "preview_url": current.then(|| format!("{base}/preview")),
         "thumbnail_url": current.then(|| format!("{base}/thumbnail")),
         "full_url": (current && version.has_full).then(|| format!("{base}/full")),
+        // The linear data of its refined pass is kept: it can be given
+        // another stretch without the pass running again
+        "has_linear": current && version.linear_key.is_some(),
     })
 }
 

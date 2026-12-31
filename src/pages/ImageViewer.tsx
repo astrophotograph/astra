@@ -43,7 +43,7 @@ import { AdjustPanel, AdjustRow } from "@/components/AdjustPanel";
 import { VersionsList } from "@/components/VersionsList";
 import { VersionCompare } from "@/components/VersionCompare";
 import { useVersions, versionKeys } from "@/hooks/use-versions";
-import { metadataForTweak, versionTitle, type Version } from "@/lib/versions";
+import { linearBase, metadataForTweak, versionTitle, type Version } from "@/lib/versions";
 import { refineView } from "@/lib/refine";
 import { croppedPixel, shownSolve } from "@/lib/cropped-solve";
 import {
@@ -223,6 +223,9 @@ export default function ImageViewerPage() {
   // then start from it in place of the last run, for as long as one is open
   const [tweakFromId, setTweakFromId] = useState<string | null>(null);
   const tweakFrom = versionById(tweakFromId);
+  // ... and, for a refined version whose pass kept its linear data, the
+  // data the live stretch starts from in place of the original
+  const tweakLinear = useMemo(() => (tweakFrom ? linearBase(tweakFrom) : null), [tweakFrom]);
   const editorMetadata = useMemo(
     () => (tweakFrom ? metadataForTweak(image?.metadata, tweakFrom) : image?.metadata),
     [image?.metadata, tweakFrom],
@@ -858,7 +861,7 @@ export default function ImageViewerPage() {
     setViewedId(null);
     setCropSelection(null);
     setTweakFromId(version.id);
-    if (canStretch && !isTauri() && listStart(metadataForTweak(image.metadata, version))) {
+    if (canStretch && !isTauri() && (linearBase(version) || listStart(metadataForTweak(image.metadata, version)))) {
       setProcessOpen(false);
       setLiveStretch(true);
     } else {
@@ -892,14 +895,17 @@ export default function ImageViewerPage() {
     gradient?: boolean,
     contrast?: number,
     recipe?: unknown,
+    denoise?: string,
   ): Promise<boolean> => {
     if (!image) return false;
     setIsRegenerating(true);
     setStretchFault(null);
-    toast.info("Regenerating preview...");
+    toast.info(denoise ? "Sending the new stretch..." : "Regenerating preview...");
     try {
-      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe, tweakFrom?.id);
-      toast.success("Preview regenerated");
+      const answer = await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe, tweakFrom?.id, denoise);
+      // Over the refined linear data the run is queued like a pass: the
+      // Versions row shows its steps, and the new version when it is done
+      toast.success(answer.queued ? "Queued: the new version appears when it is done" : "Preview regenerated");
       await reloadServedPreview();
       return true;
     } catch (e) {
@@ -1228,8 +1234,9 @@ export default function ImageViewerPage() {
               className="mb-2 rounded-md border border-indigo-400/40 bg-indigo-950/40 py-2 pl-3 pr-10 text-sm text-slate-100"
               role="status"
             >
-              Tweaking {versionTitle(tweakFrom)}: the editor starts from its settings, and Apply
-              makes a new version.
+              {tweakLinear && liveStretch
+                ? `Tweaking ${versionTitle(tweakFrom)}: starting from its refined linear data (calibrated and sharpened), so only the stretch and what follows run again. Apply makes a new version.`
+                : `Tweaking ${versionTitle(tweakFrom)}: the editor starts from its settings, and Apply makes a new version.`}
             </div>
           )}
           {liveStretch && isComposite(image) ? (
@@ -1270,10 +1277,11 @@ export default function ImageViewerPage() {
               fault={stretchFault}
               defaults={defaultStretch}
               isApplying={isRegenerating}
-              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast, recipe }) => {
+              linear={tweakLinear ?? undefined}
+              onApply={async ({ bgPercent, sigma, greenRemoval, saturation, view, gradient, contrast, recipe, denoise }) => {
                 // A run that failed leaves the editor open on what was
                 // asked for, so it can be changed and sent again
-                if (await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast, recipe))
+                if (await handleRegeneratePreview(bgPercent, sigma, greenRemoval, saturation, false, view, gradient, contrast, recipe, denoise))
                   setLiveStretch(false);
               }}
               onCancel={() => setLiveStretch(false)}
