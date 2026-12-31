@@ -58,7 +58,7 @@ sent, the response carries `recipe`, the recipe that ran.
 | `{ "recipe": { ... } }` | Run this recipe. Every other field is ignored. |
 | `{ "stretchMethod": "mtf", "bgPercent", "sigma", "greenRemoval", "saturation" }` | The live stretch's sliders. |
 | the same with `"view": { ... }` | The live stretch with curves or a stretch per channel. |
-| the processing dialog's fields (`targetType`, `stretchMethod`, ...) | The dialog. |
+| the processing form's fields (`targetType`, `stretchMethod`, ...) | The Process section of the viewer's Adjust panel (`ProcessForm`), once a dialog. |
 
 The two parameter forms are turned into recipes by
 `processing::stretch_recipe` and `processing::params_recipe`, through
@@ -139,15 +139,15 @@ Sending a stored recipe back unchanged reproduces the preview byte for byte
   `view` step. The editor then opens in the same mode with the same curves
   and numbers (`startState` in `src/lib/stretch/view-state.ts`; a linked
   view's channel numbers are solved again from this image's payload).
-- `dialogStart(metadata)`: the processing dialog's form, when the last run
-  used a stretch the dialog offers.
+- `dialogStart(metadata)`: the processing form (Adjust panel, Process), when
+  the last run used a stretch the form offers.
 
 Each also says whether the editor shows the whole of that run (`complete`).
 When it does not (the recipe had a curve, say, sent by another client), the
 editor says that applying from here replaces those steps. Both editors show
 that they opened on the last run and offer "Use defaults".
 
-The dialog opens with the target type on "Auto-detect" even if the last run
+The form opens with the target type on "Auto-detect" even if the last run
 resolved a type: choosing a type loads that type's defaults over the form.
 The numbers it opens on are explicit, so the type no longer decides them.
 

@@ -31,7 +31,7 @@ import { dialogStart, stretchStart } from "@/lib/recipe/recipe";
 import { defaultList, listStart } from "@/lib/recipe/step-list";
 import { isSolveWcs, objectsOfStoredSolve, queryObjectsInFovClient } from "@/lib/solve-annotations";
 import { buildChainEntries } from "@/lib/solver-config";
-import { ProcessingDialog } from "@/components/ProcessingDialog";
+import { ProcessForm } from "@/components/ProcessForm";
 import { StretchPreview } from "@/components/StretchPreview";
 import type { StepFault } from "@/components/StepListPanel";
 import { CompositeEditor } from "@/components/CompositeEditor";
@@ -39,6 +39,8 @@ import { ChannelStrip, CompositeLinks } from "@/components/ChannelStrip";
 import { compositePrep, compositeView, isComposite } from "@/lib/composites";
 import { CropBar, CropOverlay } from "@/components/CropTool";
 import { RefineControl } from "@/components/RefineControl";
+import { AdjustPanel, AdjustRow } from "@/components/AdjustPanel";
+import { refineView } from "@/lib/refine";
 import { croppedPixel, shownSolve } from "@/lib/cropped-solve";
 import {
   WHOLE,
@@ -58,7 +60,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardAction, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -174,8 +176,11 @@ export default function ImageViewerPage() {
   const [skymapImage, setSkymapImage] = useState<string | null>(null);
   const [isLoadingSkymap, setIsLoadingSkymap] = useState(false);
   const [skymapExpanded, setSkymapExpanded] = useState(false);
-  const [processingDialogOpen, setProcessingDialogOpen] = useState(false);
+  // The one-run processing form, a section of the Adjust panel
+  const [processOpen, setProcessOpen] = useState(false);
   const [detailsPanelOpen, setDetailsPanelOpen] = useState(true);
+  // The Adjust panel: every tool that changes the picture, in one place
+  const [adjustOpen, setAdjustOpen] = useState(false);
   const [liveStretch, setLiveStretch] = useState(false);
   // What the route said when it refused the live stretch's recipe
   const [stretchFault, setStretchFault] = useState<StepFault | null>(null);
@@ -983,6 +988,32 @@ export default function ImageViewerPage() {
     image.url?.toLowerCase().endsWith(".fits")
   );
 
+  // What can be done to this image's picture: each is a row of the
+  // Adjust panel, with the rule its toolbar button had
+  const canProcess = isTauri() ? developerMode : !!image.processable;
+  const canStretch = isTauri() ? hasFits : !!image.processable;
+  const canColours = !isTauri() && isComposite(image);
+  const canCrop = !isTauri() && (!!image.processable || isComposite(image)) && !!cropRegion;
+  const canRefine = !isTauri() && !!image.refinable;
+  const canAttach = !isTauri();
+  const canAdjust = canProcess || canStretch || canColours || canCrop || canRefine || canAttach;
+  const refinePending = canRefine && refineView(image).pending;
+  const toggleAdjust = () => {
+    const open = !(adjustOpen && detailsPanelOpen);
+    setAdjustOpen(open);
+    if (open) setDetailsPanelOpen(true);
+  };
+  const canPlateSolve = isTauri() ? developerMode : !!image.solvable;
+  const startPlateSolve = () => {
+    // Web: server-side tetra3 only, no solver choice to make.
+    // Desktop: skip the dialog if we already have what we need.
+    if (!isTauri() || plateSolveSolver !== "nova" || plateSolveApiKey) {
+      void handlePlateSolve();
+    } else {
+      setPlateSolveDialogOpen(true);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -1038,120 +1069,20 @@ export default function ImageViewerPage() {
               }`}
             />
           </Button>
-          {(isTauri() ? developerMode : !!image.solvable) && (
+          {canAdjust && (
             <Button
-              variant="outline"
+              variant={adjustOpen || liveStretch || cropSelection ? "default" : "outline"}
               size="sm"
-              onClick={() => {
-                // Web: server-side tetra3 only — no solver choice to make.
-                // Desktop: skip dialog if we already have what we need.
-                if (!isTauri() || plateSolveSolver !== "nova" || plateSolveApiKey) {
-                  handlePlateSolve();
-                } else {
-                  setPlateSolveDialogOpen(true);
-                }
-              }}
-              disabled={isPlateSolving}
+              onClick={toggleAdjust}
+              aria-expanded={adjustOpen && detailsPanelOpen}
+              title="Change how the picture looks: refine it, crop it, stretch it, process it, or attach your own version"
             >
-              {isPlateSolving ? (
-                <>
-                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                  Solving...
-                </>
+              {refinePending ? (
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
               ) : (
-                <>
-                  <Compass className="w-4 h-4 mr-2" />
-                  Plate Solve
-                </>
+                <SlidersHorizontal className="w-4 h-4 mr-2" />
               )}
-            </Button>
-          )}
-          {(isTauri() ? developerMode : !!image.processable) && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => setProcessingDialogOpen(true)}
-              disabled={isTauri() && !hasFits}
-              title={
-                isTauri() && !hasFits
-                  ? "No FITS file available for processing"
-                  : "Process image with stretch and enhancements"
-              }
-            >
-              <Wand2 className="w-4 h-4 mr-2" />
-              Process
-            </Button>
-          )}
-          {(isTauri() ? hasFits : !!image.processable) && (
-            <Button
-              variant={liveStretch ? "default" : "outline"}
-              size="sm"
-              onClick={() => setLiveStretch((v) => !v)}
-              title="Adjust stretch parameters live (GPU preview)"
-            >
-              <SlidersHorizontal className="w-4 h-4 mr-2" />
-              Stretch
-            </Button>
-          )}
-          {!isTauri() && isComposite(image) && (
-            <Button
-              variant={liveStretch ? "default" : "outline"}
-              size="sm"
-              onClick={() => setLiveStretch((v) => !v)}
-              title="Change the palette, the colour of each channel and its stretch (GPU preview)"
-            >
-              <SlidersHorizontal className="w-4 h-4 mr-2" />
-              Colours
-            </Button>
-          )}
-          {!isTauri() && (!!image.processable || isComposite(image)) && cropRegion && (
-            <Button
-              variant={cropSelection ? "default" : "outline"}
-              size="sm"
-              onClick={() => (cropSelection ? setCropSelection(null) : startCrop())}
-              disabled={cropBusy}
-              title="Keep only part of the frame: trim a ragged or dark border"
-            >
-              <Crop className="w-4 h-4 mr-2" />
-              Crop
-            </Button>
-          )}
-          {!isTauri() && (
-            <RefineControl image={image} onPoll={refetch} onPictureChanged={reloadServedPreview} />
-          )}
-          {!isTauri() && (
-            <>
-              <input
-                ref={renditionInputRef}
-                type="file"
-                accept="image/jpeg,image/png,image/tiff,image/webp,.jpg,.jpeg,.png,.tif,.tiff,.webp"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  e.target.value = "";
-                  if (file) void handleAttachRendition(file);
-                }}
-              />
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={isAttaching}
-                onClick={() => renditionInputRef.current?.click()}
-                title="Attach a version you processed outside Astra (JPEG, PNG, TIFF). It becomes this image's preview; the original file is kept."
-              >
-                {isAttaching ? (
-                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                ) : (
-                  <Upload className="w-4 h-4 mr-2" />
-                )}
-                Attach Processed
-              </Button>
-            </>
-          )}
-          {!isEditing && (
-            <Button variant="outline" size="sm" onClick={handleStartEdit}>
-              <Edit className="w-4 h-4 mr-2" />
-              Edit
+              Adjust
             </Button>
           )}
           <DropdownMenu>
@@ -1190,15 +1121,6 @@ export default function ImageViewerPage() {
                   <DropdownMenuSeparator />
                 </>
               )}
-              {!isTauri() && renditionState.attached && !renditionState.external && (
-                <>
-                  <DropdownMenuItem onClick={handleRevertRendition} disabled={isRegenerating}>
-                    <Upload className="w-4 h-4 mr-2" />
-                    Revert to Attached Rendition
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              )}
               <DropdownMenuItem onClick={handleToggleHidden}>
                 {image.hidden ? (
                   <Eye className="w-4 h-4 mr-2" />
@@ -1220,9 +1142,9 @@ export default function ImageViewerPage() {
         </div>
       </div>
 
-      <div className="grid lg:grid-cols-3 gap-6 relative">
+      <div className="grid lg:grid-cols-3 lg:grid-rows-[auto_1fr] gap-6 relative">
         {/* Image Display */}
-        <div className={`${detailsPanelOpen ? "lg:col-span-2" : "lg:col-span-3"} space-y-2 transition-all`}>
+        <div className={`${detailsPanelOpen ? "lg:col-span-2" : "lg:col-span-3"} lg:row-span-2 space-y-2 transition-all`}>
           {cropSelection && cropFrame && cropRegion && !liveStretch && (
             <CropBar
               rect={toFrameRect(cropSelection, cropRegion)}
@@ -1493,13 +1415,166 @@ export default function ImageViewerPage() {
           )}
         </button>
 
+        {/* Adjust: every way of changing the picture, one row each. Kept
+            mounted while closed, so the refine row goes on polling a pass
+            that is running and says when it ends. */}
+        {canAdjust && (
+          <AdjustPanel
+            className={`${adjustOpen && detailsPanelOpen ? "" : "hidden"} order-first lg:order-none lg:col-start-3 lg:row-start-1`}
+            onClose={() => setAdjustOpen(false)}
+          >
+            {(canRefine || canAttach) && (
+              <AdjustRow
+                title="Picture"
+                hint="Which picture this image shows: the quick one from the upload, the refined one, or a version you processed elsewhere."
+              >
+                <RefineControl image={image} onPoll={refetch} onPictureChanged={reloadServedPreview} />
+                {canAttach && (
+                  <>
+                    <input
+                      ref={renditionInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/tiff,image/webp,.jpg,.jpeg,.png,.tif,.tiff,.webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) void handleAttachRendition(file);
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={isAttaching}
+                      onClick={() => renditionInputRef.current?.click()}
+                      title="Attach a version you processed outside Astra (JPEG, PNG, TIFF). It becomes this image's preview; the original file is kept."
+                    >
+                      {isAttaching ? (
+                        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      ) : (
+                        <Upload className="w-4 h-4 mr-2" />
+                      )}
+                      From a file…
+                    </Button>
+                    {renditionState.attached && !renditionState.external && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={handleRevertRendition}
+                        disabled={isRegenerating}
+                        title="Show the version you attached again, in place of the one made here"
+                      >
+                        <Upload className="w-4 h-4 mr-2" />
+                        Back to the attached version
+                      </Button>
+                    )}
+                  </>
+                )}
+              </AdjustRow>
+            )}
+            {canCrop && (
+              <AdjustRow title="Crop" hint="Keep only part of the frame: trim a ragged or dark border.">
+                <Button
+                  variant={cropSelection ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => (cropSelection ? setCropSelection(null) : startCrop())}
+                  disabled={cropBusy}
+                >
+                  <Crop className="w-4 h-4 mr-2" />
+                  Crop
+                </Button>
+              </AdjustRow>
+            )}
+            {(canStretch || canColours) && (
+              <AdjustRow
+                title="Tone and colour"
+                hint={
+                  canColours && !canStretch
+                    ? "The palette, the colour of each channel and its stretch, previewed live."
+                    : "Brightness, contrast and colour, previewed live as you move the sliders."
+                }
+              >
+                {canStretch && (
+                  <Button
+                    variant={liveStretch ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setLiveStretch((v) => !v)}
+                  >
+                    <SlidersHorizontal className="w-4 h-4 mr-2" />
+                    Stretch
+                  </Button>
+                )}
+                {canColours && (
+                  <Button
+                    variant={liveStretch ? "default" : "outline"}
+                    size="sm"
+                    onClick={() => setLiveStretch((v) => !v)}
+                  >
+                    <SlidersHorizontal className="w-4 h-4 mr-2" />
+                    Colours
+                  </Button>
+                )}
+              </AdjustRow>
+            )}
+            {canProcess && (
+              <AdjustRow
+                title="Process"
+                hint="One run with no preview: a stretch method, background removal, colour calibration, star reduction and noise reduction."
+              >
+                {!processOpen && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setProcessOpen(true)}
+                    disabled={isTauri() && !hasFits}
+                    title={isTauri() && !hasFits ? "No FITS file available for processing" : undefined}
+                  >
+                    <Wand2 className="w-4 h-4 mr-2" />
+                    Settings…
+                  </Button>
+                )}
+                <ProcessForm
+                  open={processOpen}
+                  onClose={() => setProcessOpen(false)}
+                  imageId={image.id}
+                  objectName={image.summary || undefined}
+                  lastUsed={lastDialog}
+                  onProcess={(_result: ProcessImageResponse) => {
+                    // Refresh the image data to get updated metadata
+                    refetch();
+                    // Server-side processing replaces THIS image's preview variants
+                    // (desktop writes a sibling into the Processed collection instead)
+                    if (!isTauri()) {
+                      setImageDataUrl(null);
+                      setImageVersion((v) => v + 1);
+                      queryClient.invalidateQueries({ queryKey: imageKeys.lists() });
+                    }
+                  }}
+                />
+              </AdjustRow>
+            )}
+          </AdjustPanel>
+        )}
         {/* Metadata Panel */}
-        {detailsPanelOpen && <div className="space-y-6">
+        {detailsPanelOpen && <div className={`space-y-6 lg:col-start-3 ${canAdjust && adjustOpen ? "lg:row-start-2" : "lg:row-start-1"}`}>
           <Card className="bg-slate-800/50">
             <CardHeader>
               <CardTitle className="font-serif text-xl font-light tracking-wide text-slate-100">
                 Details
               </CardTitle>
+              {!isEditing && (
+                <CardAction>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleStartEdit}
+                    title="Change the summary, description, tags and location"
+                  >
+                    <Edit className="w-4 h-4 mr-2" />
+                    Edit
+                  </Button>
+                </CardAction>
+              )}
             </CardHeader>
             <CardContent className="space-y-4">
               {isEditing ? (
@@ -1852,11 +1927,50 @@ export default function ImageViewerPage() {
                   )}
 
                   {/* === Plate Solve Results === */}
+                  {!plateSolveInfo && canPlateSolve && (
+                    <div className="pt-4 border-t flex items-center justify-between gap-3">
+                      <div>
+                        <Label>Sky position</Label>
+                        <p className="text-sm text-muted-foreground">Not solved yet</p>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={startPlateSolve}
+                        disabled={isPlateSolving}
+                        title="Find where on the sky this image is, from its stars"
+                      >
+                        {isPlateSolving ? (
+                          <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                        ) : (
+                          <Compass className="w-4 h-4 mr-2" />
+                        )}
+                        {isPlateSolving ? "Solving…" : "Plate solve"}
+                      </Button>
+                    </div>
+                  )}
                   {plateSolveInfo && (
                     <div className="pt-4 border-t">
                       <div className="flex items-center gap-2 mb-3">
                         <Sparkles className="w-4 h-4 text-teal-400" />
                         <Label className="text-teal-400">Plate Solve Results</Label>
+                        {canPlateSolve && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="ml-auto h-7"
+                            onClick={startPlateSolve}
+                            disabled={isPlateSolving}
+                            title="Solve this image's position on the sky again"
+                          >
+                            {isPlateSolving ? (
+                              <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                            ) : (
+                              <Compass className="w-4 h-4 mr-2" />
+                            )}
+                            {isPlateSolving ? "Solving…" : "Solve again"}
+                          </Button>
+                        )}
                       </div>
                       <div className="space-y-3 text-sm">
                         {/* RA in HMS and decimal */}
@@ -2068,25 +2182,6 @@ export default function ImageViewerPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <ProcessingDialog
-        open={processingDialogOpen}
-        onOpenChange={setProcessingDialogOpen}
-        imageId={image?.id || ""}
-        objectName={image?.summary || undefined}
-        lastUsed={lastDialog}
-        onProcess={(_result: ProcessImageResponse) => {
-          // Refresh the image data to get updated metadata
-          refetch();
-          // Server-side processing replaces THIS image's preview variants
-          // (desktop writes a sibling into the Processed collection instead)
-          if (!isTauri()) {
-            setImageDataUrl(null);
-            setImageVersion((v) => v + 1);
-            queryClient.invalidateQueries({ queryKey: imageKeys.lists() });
-          }
-        }}
-      />
     </div>
   );
 }
