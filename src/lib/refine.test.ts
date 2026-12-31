@@ -70,4 +70,55 @@ describe("refineView", () => {
   it("ignores a record it does not understand", () => {
     expect(of({ refined: { state: "sideways" } }).state).toBe("none");
   });
+
+  it("names the step in hand while the pass runs", () => {
+    const steps = [
+      "send",
+      "calibrate",
+      "sharpen",
+      "stretch",
+      "denoise",
+      "save",
+    ];
+    const running = (refine_progress: unknown) =>
+      refineView({
+        metadata: JSON.stringify({ refined: { state: "running" } }),
+        refinable: true,
+        refine_progress: refine_progress as never,
+      }).progress;
+
+    const at = running({ step: "sharpen", percent: 40.4, steps });
+    expect(at).toMatchObject({
+      label: "Sharpening",
+      number: 3,
+      percent: 40,
+      waiting: false,
+    });
+    expect(at?.steps.map((s) => s.state)).toEqual([
+      "done",
+      "done",
+      "current",
+      "todo",
+      "todo",
+      "todo",
+    ]);
+    expect(
+      running({ step: "calibrate", percent: null, waiting: true, steps }),
+    ).toMatchObject({ number: 2, percent: null, waiting: true });
+
+    // a daemon that says nothing, or something this page does not know
+    expect(running(undefined)).toBeNull();
+    expect(running({ step: "polish", steps })).toBeNull();
+    expect(running({ step: "polish", steps: ["polish"] })?.label).toBe(
+      "polish",
+    );
+    // not running: no steps, whatever is left over
+    expect(
+      refineView({
+        metadata: JSON.stringify({ refined: { state: "done" } }),
+        refinable: true,
+        refine_progress: { step: "save", steps },
+      }).progress,
+    ).toBeNull();
+  });
 });

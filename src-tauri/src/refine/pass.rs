@@ -10,9 +10,9 @@ use hoardfs_core::Quality;
 use processinator::{StretchAlgorithm, StretchOptions};
 use serde_json::{json, Map, Value};
 
-use super::client::{Client, Error};
+use super::client::{Client, Error, Seen};
 use super::plan::{self, Header, Plan, Recipe};
-use super::{Config, ENGINE, METADATA_KEY};
+use super::{Config, Progress, Refine, ENGINE, METADATA_KEY, STEPS};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::get_image_core;
 use crate::crop::CropRect;
@@ -36,6 +36,15 @@ const MASTER_QUALITY: u8 = 95;
 const SLOT_WAIT: Duration = Duration::from_secs(15 * 60);
 const SLOT_POLL: Duration = Duration::from_millis(250);
 
+/// How much the Suite's gradient removal takes out, by the service's
+/// names. Its full model (a degree-2 polynomial and a local surface) fits
+/// faint extended nebulosity as if it were sky and subtracts it: measured
+/// on three stacks, 18 to 29 percent of the faint signal was left. A
+/// tilted plane, enough for a light-pollution slope, left 34 to 56.
+const GRADIENT: &str = "plane";
+/// What the pass falls back to when the linear half goes wrong.
+const NO_GRADIENT: &str = "off";
+
 /// What the steps of the chain are called in the record.
 const CHAIN: [&str; 4] = [
     "suite:calibrate",
@@ -43,6 +52,59 @@ const CHAIN: [&str; 4] = [
     "astra:stretch",
     "suite:denoise",
 ];
+
+/// Says where one image's pass is ([`Refine::progress`]) and, when
+/// dropped, that it is over.
+struct Tracker {
+    refine: Refine,
+    image_id: String,
+}
+
+impl Tracker {
+    fn new(state: &DaemonState, image_id: &str) -> Self {
+        Self {
+            refine: state.refine.clone(),
+            image_id: image_id.to_string(),
+        }
+    }
+
+    fn set(&self, step: &'static str, percent: Option<u8>, waiting: bool) {
+        self.refine.set_progress(
+            &self.image_id,
+            Some(Progress {
+                step,
+                percent,
+                waiting,
+                steps: STEPS,
+            }),
+        );
+    }
+
+    /// The step in hand, from its start.
+    fn at(&self, step: &'static str) {
+        self.set(step, None, false);
+    }
+
+    /// What a job of the service's says of itself. `step` is the step the
+    /// job begins with; a job of several names the one it has reached.
+    fn job(&self, step: &'static str, seen: Seen<'_>) {
+        match seen {
+            Seen::Busy => self.set(step, None, true),
+            Seen::Running { stage, percent } => {
+                let named = stage
+                    .and_then(|s| s.split_whitespace().last())
+                    .and_then(|name| STEPS.iter().find(|s| **s == name));
+                self.set(named.copied().unwrap_or(step), percent, false);
+            }
+        }
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.refine.set_progress(&self.image_id, None);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -58,7 +120,8 @@ pub enum Outcome {
 /// The record of a pass that reached the end of the chain.
 struct Report {
     plan: Plan,
-    gradient_removal: bool,
+    /// [`GRADIENT`] or [`NO_GRADIENT`]: what the linear half ran with.
+    gradient: &'static str,
     warnings: Vec<String>,
     /// The original's blob the chain read.
     source_blob: Option<String>,
@@ -359,19 +422,21 @@ async fn chain(
     dir: &str,
     plan: &Plan,
     source: Vec<u8>,
-) -> Result<(image::RgbImage, bool, Vec<String>), Error> {
+    tracker: &Tracker,
+) -> Result<(image::RgbImage, &'static str, Vec<String>), Error> {
     let name = |file: &str| format!("{dir}/{file}");
+    tracker.at("send");
     client.put_file(&name("in.fit"), source).await?;
 
     // Gradient removal fails on a nebula that fills the frame: when the
     // linear half fails or its result looks wrong, once more without it
-    let mut gradient_removal = true;
+    let mut gradient = GRADIENT;
     loop {
         let mut arguments = json!({
             "recipe": plan.recipe.as_str(),
             "input": name("in.fit"),
             "output": name("lin.fit"),
-            "gradient_removal": gradient_removal,
+            "gradient": gradient,
             "stretch": false,
             "denoise": false,
             "overwrite": true,
@@ -382,16 +447,18 @@ async fn chain(
         if let Some(filter) = &plan.lp_filter {
             arguments["lp_filter"] = json!(filter);
         }
-        match client.run_job("start_process", arguments).await {
+        tracker.at("calibrate");
+        let seen = |seen: Seen<'_>| tracker.job("calibrate", seen);
+        match client.run_job("start_process", arguments, &seen).await {
             Ok(done) if done.warnings.is_empty() => break,
-            Ok(done) if !gradient_removal => {
+            Ok(done) if gradient == NO_GRADIENT => {
                 return Err(Error::Failed(format!(
                     "the calibrated image looked wrong: {}",
                     done.warnings.join("; ")
                 )))
             }
-            Err(Error::Failed(e)) if !gradient_removal => return Err(Error::Failed(e)),
-            Ok(_) | Err(Error::Failed(_)) => gradient_removal = false,
+            Err(Error::Failed(e)) if gradient == NO_GRADIENT => return Err(Error::Failed(e)),
+            Ok(_) | Err(Error::Failed(_)) => gradient = NO_GRADIENT,
             Err(e) => return Err(e),
         }
     }
@@ -399,6 +466,7 @@ async fn chain(
 
     // Astra's own step is seconds of every core: it takes the owner's
     // processing slot like any other run of theirs
+    tracker.at("stretch");
     let Some(permit) = wait_for_slot(state, user_id).await else {
         return Err(Error::Failed(
             "the owner's processing slot stayed busy".to_string(),
@@ -406,8 +474,10 @@ async fn chain(
     };
     let stretched = blocking("stretch", move || stretch_calibrated(&linear)).await?;
     drop(permit);
+    tracker.at("denoise");
     client.put_file(&name("st.fit"), stretched).await?;
 
+    let seen = |seen: Seen<'_>| tracker.job("denoise", seen);
     let denoised = client
         .run_job(
             "start_cosmic_clarity",
@@ -417,6 +487,7 @@ async fn chain(
                 "output": name("out.fit"),
                 "overwrite": true,
             }),
+            &seen,
         )
         .await?;
     let out = client.get_file(&name("out.fit")).await?;
@@ -424,7 +495,7 @@ async fn chain(
         Ok(processinator::to_dynamic_image(&read_fits_bytes(&out)?).to_rgb8())
     })
     .await?;
-    Ok((picture, gradient_removal, denoised.warnings))
+    Ok((picture, gradient, denoised.warnings))
 }
 
 /// Everything between "it is this image's turn" and "the picture is in
@@ -434,6 +505,7 @@ async fn refine(
     config: &Config,
     user_id: &str,
     image: &Image,
+    tracker: &Tracker,
 ) -> Result<(image::RgbImage, Report), Error> {
     let path = resolve_hfs_path(image).ok_or_else(|| Error::Failed("no file".to_string()))?;
     let volume = tenancy::volume_name(user_id);
@@ -462,18 +534,18 @@ async fn refine(
 
     // Named by a random id: nothing of the user or the file leaves here
     let dir = format!("astra/{}", uuid::Uuid::new_v4().simple());
-    let result = chain(state, &config.client, user_id, &dir, &plan, source).await;
+    let result = chain(state, &config.client, user_id, &dir, &plan, source, tracker).await;
     for file in ["in.fit", "lin.fit", "st.fit", "out.fit"] {
         if let Err(e) = config.client.delete_file(&format!("{dir}/{file}")).await {
             log::debug!("refine: {dir}/{file} left on the service: {e}");
         }
     }
-    let (picture, gradient_removal, warnings) = result?;
+    let (picture, gradient, warnings) = result?;
     Ok((
         picture,
         Report {
             plan,
-            gradient_removal,
+            gradient,
             warnings,
             source_blob: image.blob_id.clone(),
         },
@@ -535,7 +607,8 @@ fn keep(
         "recipe": report.plan.recipe.as_str(),
         "osc_camera": report.plan.osc_camera,
         "lp_filter": report.plan.lp_filter,
-        "gradient_removal": report.gradient_removal,
+        "gradient": report.gradient,
+        "gradient_removal": report.gradient != NO_GRADIENT,
         "warnings": report.warnings,
         "source_blob": report.source_blob,
         "width": picture.width(),
@@ -582,6 +655,8 @@ pub async fn run(
         .await;
         return Outcome::Skipped(why.to_string());
     }
+    let tracker = Tracker::new(state, image_id);
+    tracker.at("send");
     mark(
         state,
         image_id,
@@ -593,8 +668,9 @@ pub async fn run(
     // that fails is not (the chain has its own second try)
     let mut waits = config.retry_after.iter();
     let refined = loop {
-        match refine(state, config, user_id, &image).await {
+        match refine(state, config, user_id, &image, &tracker).await {
             Err(Error::Unreachable(_) | Error::Busy) if waits.len() > 0 => {
+                tracker.set("send", None, true);
                 tokio::time::sleep(*waits.next().expect("one more")).await;
             }
             other => break other,
@@ -613,6 +689,7 @@ pub async fn run(
         }
     };
 
+    tracker.at("save");
     let Some(permit) = wait_for_slot(state, user_id).await else {
         let why = "the owner's processing slot stayed busy".to_string();
         mark(state, image_id, failed("failed", why.clone())).await;

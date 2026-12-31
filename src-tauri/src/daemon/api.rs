@@ -210,6 +210,10 @@ pub(crate) struct ImageOut {
     /// owner and this is an image it takes. Behind the viewer's Refine
     /// button and its Fast / Refined switch.
     refinable: bool,
+    /// Where the image's refined pass is, while one is running: the step
+    /// in hand and how far it is. Behind the viewer's list of steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refine_progress: Option<crate::refine::Progress>,
     /// Composites this image is a component of. Not empty means "tucked":
     /// the library shows the composite in its place.
     component_of: Vec<String>,
@@ -222,6 +226,7 @@ impl ImageOut {
     pub(crate) fn refinable(mut self, refine: &crate::refine::Refine) -> Self {
         self.refinable =
             refine.for_user(&self.image.user_id) && crate::refine::eligible(&self.image).is_ok();
+        self.refine_progress = refine.progress(&self.image.id);
         self
     }
 
@@ -258,6 +263,7 @@ pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
         image: strip_thumbnail(image),
         processable,
         refinable: false,
+        refine_progress: None,
         component_of: Vec::new(),
         components: Vec::new(),
     }

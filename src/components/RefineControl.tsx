@@ -5,14 +5,20 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { Loader2, Sparkles } from "lucide-react";
+import { Check, Loader2, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { imageApi, type Image } from "@/lib/tauri/commands";
 import { problemText, refineView } from "@/lib/refine";
 
-/** How often the image is asked for again while its pass is under way. */
-const POLL_MS = 5000;
+/** How often the image is asked for again while its pass is under way:
+ *  often enough that the step in hand and its percent are seen to move. */
+const POLL_MS = 2000;
 
 interface Props {
   image: Image;
@@ -84,20 +90,77 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
     );
 
   if (view.pending) {
+    const progress = view.progress;
+    const queued = view.state === "queued";
     return (
-      <Button
-        variant="outline"
-        size="sm"
-        disabled
-        title={
-          view.state === "queued"
-            ? "Waiting for its turn: one picture is refined at a time"
-            : "The refined picture is being made: about a minute"
-        }
-      >
-        <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-        Refining…
-      </Button>
+      <Popover>
+        <PopoverTrigger asChild>
+          <Button
+            variant="outline"
+            size="sm"
+            title="The refined picture is being made: press to see its steps"
+          >
+            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+            {progress ? (
+              <span>
+                Refining {progress.number}/{progress.steps.length}:{" "}
+                {progress.waiting ? "waiting" : progress.label.toLowerCase()}
+                {progress.percent !== null && !progress.waiting && (
+                  <span className="tabular-nums"> {progress.percent}%</span>
+                )}
+              </span>
+            ) : queued ? (
+              "Waiting to refine…"
+            ) : (
+              "Refining…"
+            )}
+          </Button>
+        </PopoverTrigger>
+        <PopoverContent align="end" className="w-80 space-y-3 text-sm">
+          <p className="text-muted-foreground">
+            {queued
+              ? "Waiting for its turn: one picture is refined at a time."
+              : "The refined picture is being made on a machine with a GPU. A large image takes several minutes; you can leave this page."}
+          </p>
+          {progress && (
+            <ol className="space-y-1.5" aria-label="Steps of the refined pass">
+              {progress.steps.map((step) => (
+                <li
+                  key={step.key}
+                  className={`flex items-center gap-2 ${
+                    step.state === "todo" ? "text-muted-foreground" : ""
+                  }`}
+                  aria-current={step.state === "current" ? "step" : undefined}
+                >
+                  <span className="flex w-4 h-4 items-center justify-center shrink-0">
+                    {step.state === "done" && (
+                      <Check className="w-4 h-4 text-emerald-400" />
+                    )}
+                    {step.state === "current" && (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    )}
+                    {step.state === "todo" && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground/50" />
+                    )}
+                  </span>
+                  <span className="flex-1">{step.label}</span>
+                  {step.state === "current" && progress.percent !== null && (
+                    <span className="tabular-nums text-muted-foreground">
+                      {progress.percent}%
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+          {progress?.waiting && (
+            <p className="text-muted-foreground">
+              The GPU is busy with another picture; this step starts when it is
+              free.
+            </p>
+          )}
+        </PopoverContent>
+      </Popover>
     );
   }
 

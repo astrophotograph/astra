@@ -25,6 +25,65 @@ const metadataSchema = z.looseObject({
   processing: z.looseObject({ engine: z.string().nullish() }).nullish(),
 });
 
+const progressSchema = z.object({
+  step: z.string(),
+  percent: z.number().nullish(),
+  waiting: z.boolean().nullish(),
+  steps: z.array(z.string()),
+});
+
+/** What each step of the pass is called in the viewer. */
+const STEP_LABELS: Record<string, string> = {
+  send: "Sending the stack",
+  calibrate: "Calibrating colour and background",
+  sharpen: "Sharpening",
+  stretch: "Stretching",
+  denoise: "Reducing noise",
+  save: "Saving the picture",
+};
+
+export interface RefineStep {
+  key: string;
+  label: string;
+  state: "done" | "current" | "todo";
+}
+
+/** Where a running pass is. */
+export interface RefineProgress {
+  steps: RefineStep[];
+  /** The step in hand, as a few words: "Sharpening". */
+  label: string;
+  /** Its number among the steps, from 1. */
+  number: number;
+  /** How far the step in hand is, 0 to 100, when the service says. */
+  percent: number | null;
+  /** The service is busy with another picture; this step has not begun. */
+  waiting: boolean;
+}
+
+function progressOf(raw: unknown): RefineProgress | null {
+  const parsed = progressSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const { step, steps, percent, waiting } = parsed.data;
+  const at = steps.indexOf(step);
+  if (at < 0) return null;
+  const label = (key: string) => STEP_LABELS[key] ?? key;
+  return {
+    steps: steps.map((key, i) => ({
+      key,
+      label: label(key),
+      state: i < at ? "done" : i === at ? "current" : "todo",
+    })),
+    label: label(step),
+    number: at + 1,
+    percent:
+      typeof percent === "number"
+        ? Math.max(0, Math.min(100, Math.round(percent)))
+        : null,
+    waiting: !!waiting,
+  };
+}
+
 /** Which picture the image shows. */
 export type Look = "fast" | "refined" | "own";
 
@@ -41,11 +100,14 @@ export interface RefineView {
   problem: string | null;
   /** The last try ended because the service did not answer or was busy. */
   unavailable: boolean;
+  /** While the pass runs: its steps and the one in hand. Null when it is
+   *  not running, waits for its turn, or the daemon does not say. */
+  progress: RefineProgress | null;
 }
 
 /** What the viewer needs to know about an image's refined picture. */
 export function refineView(
-  image: Pick<Image, "metadata" | "refinable">,
+  image: Pick<Image, "metadata" | "refinable" | "refine_progress">,
 ): RefineView {
   let parsed: z.infer<typeof metadataSchema> = {};
   try {
@@ -67,6 +129,7 @@ export function refineView(
         ? (parsed.refined?.error ?? parsed.refined?.reason ?? null)
         : null,
     unavailable: state === "failed" && parsed.refined?.reason === "unavailable",
+    progress: state === "running" ? progressOf(image.refine_progress) : null,
   };
 }
 

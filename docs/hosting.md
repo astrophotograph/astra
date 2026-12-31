@@ -475,7 +475,13 @@ pipeline does less well and keeps Astra's stretch
 (`src-tauri/src/refine/`):
 
 1. Suite, on the linear data: gradient removal, colour calibration
-   against a star catalogue (SPCC), neutral sky, AI sharpen.
+   against a star catalogue (SPCC), neutral sky, AI sharpen. The
+   gradient removal fits a tilted plane only (`gradient: "plane"`),
+   enough for a light-pollution slope. The Suite's full model also fits
+   faint extended nebulosity and subtracts it with the sky: on three test
+   stacks it left 18 to 29 percent of the faint signal, the plane 34 to
+   56, no removal 58 to 81
+   (`~/astro-trials/2026-12-30-faint-nebulosity/measurements.txt`).
 2. Astra: the upload stretch, with one range for all channels so the
    calibration survives it.
 3. Suite: AI denoise of the stretched picture.
@@ -493,8 +499,22 @@ state of the pass is `metadata.refined`:
     { "state": "queued" | "running" | "done" | "failed" | "skipped",
       "reason", "error",                       // failed, skipped
       "seconds", "recipe", "osc_camera", "lp_filter",
+      "gradient",                              // done: "plane" | "off"
       "gradient_removal", "warnings", "chain", // done
       "source_blob", "width", "height" }
+
+**Where a running pass is.** Not on the image: the daemon keeps it in
+memory (it changes every few seconds and means nothing after a restart)
+and adds it to the image's answer while the pass runs:
+
+    "refine_progress": { "step": "sharpen", "percent": 40, "waiting": false,
+      "steps": ["send", "calibrate", "sharpen", "stretch", "denoise", "save"] }
+
+`step` is the one in hand. `percent` is how far it is, when the service
+says (its two AI steps do; the others are `null`). `waiting: true` means
+the service has someone else's job and this step has not begun. The
+service is asked every 3 seconds; the viewer's Refine button names the
+step and opens the list.
 
 **Which picture is shown.** Preview and Thumbnail stay the variants
 every page and published record reads. When a pass ends and nobody has

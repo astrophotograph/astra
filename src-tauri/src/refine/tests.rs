@@ -37,6 +37,9 @@ struct Fake {
     busy: usize,
     /// Every name a file was ever stored under.
     stored: Vec<String>,
+    /// While set, every job says it is still running, at this stage and
+    /// percent.
+    hold: Option<(&'static str, u64)>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -92,6 +95,17 @@ async fn tools(
 ) -> Response {
     if !allowed(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if name == "get_job" {
+        let held = fake.lock().unwrap().hold;
+        if let Some((stage, progress)) = held {
+            // As the service does: the question is held a moment
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            return Json(json!({
+                "id": arguments["job_id"], "state": "running", "stage": stage, "progress": progress,
+            }))
+            .into_response();
+        }
     }
     let mut fake = fake.lock().unwrap();
     fake.calls.push((name.clone(), arguments.clone()));
@@ -233,6 +247,7 @@ async fn a_pass_stores_the_master_and_shows_it() {
     let meta = metadata(&after);
     assert_eq!(meta["refined"]["state"], "done");
     assert_eq!(meta["refined"]["recipe"], "osc_quick");
+    assert_eq!(meta["refined"]["gradient"], "plane");
     assert_eq!(meta["refined"]["gradient_removal"], true);
     assert_eq!(meta["refined"]["source_blob"], json!(after.blob_id));
     assert_eq!(meta["processing"]["engine"], "refined");
@@ -412,13 +427,14 @@ async fn gradient_removal_is_dropped_when_the_linear_half_goes_wrong() {
             .calls
             .iter()
             .filter(|(n, _)| n == "start_process")
-            .map(|(_, a)| &a["gradient_removal"])
+            .map(|(_, a)| &a["gradient"])
             .collect();
-        assert_eq!(starts, [&json!(true), &json!(false)]);
+        assert_eq!(starts, [&json!("plane"), &json!("off")]);
     }
+    let record = metadata(&row(&state, &image))["refined"].clone();
     assert_eq!(
-        metadata(&row(&state, &image))["refined"]["gradient_removal"],
-        false
+        (&record["gradient"], &record["gradient_removal"]),
+        (&json!("off"), &json!(false))
     );
 
     // failing both ways is a failure, with the service's words, and the
@@ -519,6 +535,76 @@ async fn the_refine_route_queues_and_says_when_it_cannot() {
     );
     finished(&state).await;
     assert!(super::is_shown(&row(&state, &image)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_step_in_hand_is_told_while_the_pass_runs() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, fake) = service().await;
+    let state = turned_on(state, config(&base));
+    let router = crate::daemon::router(state.clone());
+    let uri = format!("/api/images/{}", image.id);
+    assert_eq!(state.refine.progress(&image.id), None);
+
+    // The first job stays at its second step, 40 percent through
+    fake.lock().unwrap().hold = Some(("2/2 sharpen", 40));
+    let (status, _, _) = request(&router, "POST", &alice, &format!("{uri}/refine"), None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let mut told = None;
+    for _ in 0..400 {
+        told = state.refine.progress(&image.id);
+        if told.as_ref().is_some_and(|p| p.step == "sharpen") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let told = told.expect("a pass that says where it is");
+    assert_eq!(
+        (told.step, told.percent, told.waiting),
+        ("sharpen", Some(40), false)
+    );
+
+    // The image's answer carries it, with the steps in order
+    let (_, _, body) = request(&router, "GET", &alice, &uri, None).await;
+    let body = body_json(&body);
+    assert_eq!(body["refine_progress"]["step"], "sharpen");
+    assert_eq!(body["refine_progress"]["percent"], 40);
+    assert_eq!(
+        body["refine_progress"]["steps"],
+        json!(["send", "calibrate", "sharpen", "stretch", "denoise", "save"])
+    );
+
+    // Over: nothing is said any more
+    fake.lock().unwrap().hold = None;
+    finished(&state).await;
+    assert_eq!(state.refine.progress(&image.id), None);
+    let (_, _, body) = request(&router, "GET", &alice, &uri, None).await;
+    assert!(body_json(&body).get("refine_progress").is_none());
+    assert!(super::is_shown(&row(&state, &image)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_is_busy_is_said_to_be_waited_for() {
+    let (state, _tmp, _alice, _bob, image) = seeded().await;
+    let (base, fake) = service().await;
+    let state = turned_on(state, config(&base));
+    fake.lock().unwrap().busy = 3;
+    let watcher = {
+        let (state, id) = (state.clone(), image.id.clone());
+        tokio::spawn(async move {
+            for _ in 0..2000 {
+                if state.refine.progress(&id).is_some_and(|p| p.waiting) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            false
+        })
+    };
+    let outcome = pass::run(&state, &config(&base), "alice", &image.id).await;
+    assert_eq!(outcome, Outcome::Shown);
+    assert!(watcher.await.unwrap(), "the wait was never told");
+    assert_eq!(state.refine.progress(&image.id), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

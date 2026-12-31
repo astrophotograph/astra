@@ -148,6 +148,15 @@ export interface Image {
    *  this image's owner and takes this image (`@/lib/refine`). Absent on
    *  desktop. */
   refinable?: boolean;
+  /** Where the image's refined pass is, while one is running: the step in
+   *  hand of `steps`, how far it is when the service says, and whether it
+   *  waits for the service to finish someone else's job. Absent otherwise. */
+  refine_progress?: {
+    step: string;
+    percent?: number | null;
+    waiting?: boolean;
+    steps: string[];
+  } | null;
   /** Owner's "keep out of my library listing" flag. Listing only: the
    *  image stays in its collections and publishes normally. */
   hidden: boolean;

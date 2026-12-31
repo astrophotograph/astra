@@ -32,6 +32,19 @@ impl std::fmt::Display for Error {
     }
 }
 
+/// What a job is doing, each time it is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen<'a> {
+    /// The service has another job; this one has not started.
+    Busy,
+    /// `stage` is the service's name for the step in hand of a job of
+    /// several ("2/2 sharpen"); `percent` is how far that step is.
+    Running {
+        stage: Option<&'a str>,
+        percent: Option<u8>,
+    },
+}
+
 /// A job that ran to its end.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Finished {
@@ -50,6 +63,9 @@ pub struct Client {
     /// How long to keep asking a busy service to take a job.
     busy_limit: Duration,
     busy_pause: Duration,
+    /// How long the service holds one question about a running job. Short,
+    /// so the step and percent it reports are seen as they change.
+    job_poll: Duration,
 }
 
 impl Client {
@@ -68,6 +84,7 @@ impl Client {
             job_limit: Duration::from_secs(45 * 60),
             busy_limit: Duration::from_secs(20 * 60),
             busy_pause: Duration::from_secs(5),
+            job_poll: Duration::from_secs(3),
         })
     }
 
@@ -153,11 +170,18 @@ impl Client {
 
     /// Start a job with `tool` and wait for its end. A busy service is
     /// asked again until it takes the job or [`Self::busy_limit`] is over.
-    pub async fn run_job(&self, tool: &str, arguments: Value) -> Result<Finished, Error> {
+    /// `seen` is told what the job is doing each time it is asked.
+    pub async fn run_job(
+        &self,
+        tool: &str,
+        arguments: Value,
+        seen: &(dyn Fn(Seen<'_>) + Send + Sync),
+    ) -> Result<Finished, Error> {
         let started = tokio::time::Instant::now();
         let job = loop {
             match self.tool(tool, arguments.clone()).await {
                 Err(Error::Busy) if started.elapsed() < self.busy_limit => {
+                    seen(Seen::Busy);
                     tokio::time::sleep(self.busy_pause).await;
                 }
                 other => break other?,
@@ -169,12 +193,24 @@ impl Client {
             .ok_or_else(|| Error::Failed(format!("{tool} gave no job id")))?
             .to_string();
         let started = tokio::time::Instant::now();
+        seen(Seen::Running {
+            stage: job.get("stage").and_then(|v| v.as_str()),
+            percent: None,
+        });
         loop {
+            let wait = self.job_poll.as_secs_f64();
             let job = self
-                .tool("get_job", json!({ "job_id": id, "wait_seconds": 50 }))
+                .tool("get_job", json!({ "job_id": id, "wait_seconds": wait }))
                 .await?;
             match job.get("state").and_then(|v| v.as_str()) {
                 Some("running") | Some("queued") => {
+                    seen(Seen::Running {
+                        stage: job.get("stage").and_then(|v| v.as_str()),
+                        percent: job
+                            .get("progress")
+                            .and_then(|v| v.as_u64())
+                            .map(|p| p.min(100) as u8),
+                    });
                     if started.elapsed() > self.job_limit {
                         let _ = self.tool("cancel_job", json!({ "job_id": id })).await;
                         return Err(Error::Failed(format!(

@@ -6,9 +6,10 @@
 //! The Suite runs elsewhere, on a machine with a GPU, behind a small HTTP
 //! service ([`client`]). The pass ([`pass`]) is:
 //!
-//! 1. Suite, on the linear data: gradient removal, colour calibration,
-//!    neutral sky, sharpen. Which recipe and which curves comes from the
-//!    stack's header ([`plan`]).
+//! 1. Suite, on the linear data: gradient removal (a tilted plane only:
+//!    its full model takes faint nebulosity with the sky), colour
+//!    calibration, neutral sky, sharpen. Which recipe and which curves
+//!    comes from the stack's header ([`plan`]).
 //! 2. Astra: its stretch, with one range for all channels so the
 //!    calibration survives it.
 //! 3. Suite: denoise of the stretched picture.
@@ -37,7 +38,8 @@ pub mod client;
 pub mod pass;
 pub mod plan;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hoardfs_core::Quality;
@@ -60,6 +62,24 @@ pub const USERS_ENV: &str = "ASTRA_REFINE_USERS";
 /// The owner's filter names and the Suite's curve for each, as
 /// `name=curve,name=curve`: e.g. `220=NB_OIII_3NM+HA_3NM`.
 pub const FILTERS_ENV: &str = "ASTRA_REFINE_FILTERS";
+
+/// The steps of a pass in the order they happen, as [`Progress`] names
+/// them: the stack is sent, calibrated and sharpened there, stretched
+/// here, denoised there, and the picture is stored.
+pub const STEPS: [&str; 6] = ["send", "calibrate", "sharpen", "stretch", "denoise", "save"];
+
+/// Where a running pass is, for the viewer. Kept in memory and not on the
+/// image: it changes every few seconds and means nothing after a restart.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Progress {
+    /// One of [`STEPS`].
+    pub step: &'static str,
+    /// Percent done of the step in hand, when the service says.
+    pub percent: Option<u8>,
+    /// The service has someone else's job; this step waits for it.
+    pub waiting: bool,
+    pub steps: [&'static str; 6],
+}
 
 /// The variant the master is stored as.
 pub fn quality() -> Quality {
@@ -94,16 +114,35 @@ struct Inner {
     turn: tokio::sync::Mutex<()>,
 }
 
-/// The daemon's handle on the feature; `default()` is off.
+/// The daemon's handle on the feature; `default()` is off. The second
+/// field is where each running pass is, by image id.
 #[derive(Clone, Default)]
-pub struct Refine(Option<Arc<Inner>>);
+pub struct Refine(Option<Arc<Inner>>, Arc<Mutex<HashMap<String, Progress>>>);
 
 impl Refine {
     pub fn with(config: Config) -> Self {
-        Self(Some(Arc::new(Inner {
-            config,
-            turn: tokio::sync::Mutex::new(()),
-        })))
+        Self(
+            Some(Arc::new(Inner {
+                config,
+                turn: tokio::sync::Mutex::new(()),
+            })),
+            Arc::default(),
+        )
+    }
+
+    /// Where the image's pass is, while one is running.
+    pub fn progress(&self, image_id: &str) -> Option<Progress> {
+        self.1.lock().ok()?.get(image_id).cloned()
+    }
+
+    /// Say where the image's pass is; `None` when it is over.
+    pub(crate) fn set_progress(&self, image_id: &str, progress: Option<Progress>) {
+        if let Ok(mut all) = self.1.lock() {
+            match progress {
+                Some(progress) => all.insert(image_id.to_string(), progress),
+                None => all.remove(image_id),
+            };
+        }
     }
 
     /// From the environment. Off when [`URL_ENV`] is unset; an address
