@@ -114,6 +114,9 @@ pub async fn refine_image(
     }
     // Written here, not only in the task, so the answer already says so
     refine::pass::forget_chosen_look(&state, &id).await;
+    if state.versions.for_user(&user.user_id) {
+        crate::versions::unpin(&state, &id);
+    }
     refine::pass::mark_queued(&state, &id, gradient).await;
     refine::spawn(
         &state,
@@ -193,11 +196,16 @@ pub async fn choose_look(
     let user_id = user.user_id.clone();
     let done = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if refined {
+        // Where versions are kept: the picture being left is kept first,
+        // and the default follows the one chosen, pinned (the owner
+        // chose it over whatever a later pass makes)
+        let image = crate::versions::before_run(&task_state, &rt, &image);
+        let shown = if refined {
             refine::pass::show(&task_state, &rt, &user_id, &image)
         } else {
             refine::pass::show_fast(&task_state, &rt, &user_id, &image)
-        }
+        }?;
+        Ok::<_, String>(crate::versions::follow(&task_state, &rt, &shown, true))
     })
     .await;
     match done {

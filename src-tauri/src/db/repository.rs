@@ -253,6 +253,10 @@ pub fn delete_image(conn: &mut SqliteConnection, image_id: &str) -> QueryResult<
         ),
     )
     .execute(conn)?;
+    // ... and the list of its picture's versions (their bytes are variants
+    // of its file and go with the file)
+    diesel::delete(image_versions::table.filter(image_versions::image_id.eq(image_id)))
+        .execute(conn)?;
     diesel::delete(images::table.filter(images::id.eq(image_id))).execute(conn)
 }
 
@@ -339,7 +343,10 @@ pub fn image_components_touching(
 /// of a visible composite that is in the same collection. The collection
 /// shows the composite in their place. A component whose composite is not
 /// in this collection is not tucked here.
-pub fn tucked_image_ids(conn: &mut SqliteConnection, collection_id: &str) -> QueryResult<Vec<String>> {
+pub fn tucked_image_ids(
+    conn: &mut SqliteConnection,
+    collection_id: &str,
+) -> QueryResult<Vec<String>> {
     let composites: Vec<String> = collection_images::table
         .inner_join(images::table)
         .filter(collection_images::collection_id.eq(collection_id))
@@ -358,7 +365,10 @@ pub fn tucked_image_ids(conn: &mut SqliteConnection, collection_id: &str) -> Que
 }
 
 /// Remove every component link of a composite (before rebuilding them).
-pub fn clear_image_components(conn: &mut SqliteConnection, composite_id: &str) -> QueryResult<usize> {
+pub fn clear_image_components(
+    conn: &mut SqliteConnection,
+    composite_id: &str,
+) -> QueryResult<usize> {
     diesel::delete(image_components::table.filter(image_components::composite_id.eq(composite_id)))
         .execute(conn)
 }
@@ -1605,7 +1615,9 @@ mod tests {
 
         // Where its composite is not, a component is an image like any.
         assert_eq!(shown(&mut conn, "favourites"), ["h"]);
-        assert!(tucked_image_ids(&mut conn, "favourites").unwrap().is_empty());
+        assert!(tucked_image_ids(&mut conn, "favourites")
+            .unwrap()
+            .is_empty());
 
         // A hidden composite tucks nothing: its stacks show again.
         diesel::update(images::table.find("comp"))

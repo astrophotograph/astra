@@ -894,6 +894,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         Fixture {
             state,
@@ -926,6 +927,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: crate::daemon::magic_link::MagicLinkState::new(public_url),
             refine: Default::default(),
+            versions: Default::default(),
         })
     }
 
@@ -1138,6 +1140,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         })
     }
 
@@ -1818,6 +1821,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: crate::daemon::magic_link::MagicLinkState::new("https://astra.test/"),
             refine: Default::default(),
+            versions: Default::default(),
         });
         let router = crate::daemon::router(state);
 

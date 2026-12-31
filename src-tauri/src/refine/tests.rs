@@ -881,3 +881,113 @@ async fn live() {
     )
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_is_a_version_and_a_default_chosen_by_hand_is_left_alone() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, _fake) = service().await;
+    let state = turned_on(state, config(&base));
+    state.versions.set_users(&["alice"]);
+    let router = crate::daemon::router(state.clone());
+    let kinds = |state: &Arc<DaemonState>| -> Vec<(i32, String)> {
+        crate::versions::list(state, &image.id)
+            .unwrap()
+            .into_iter()
+            .map(|v| (v.seq, v.kind))
+            .collect()
+    };
+
+    // The pass on upload: the look the upload got is kept, the refined
+    // picture is the default
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Shown
+    );
+    let versions = crate::versions::list(&state, &image.id).unwrap();
+    assert_eq!(
+        kinds(&state),
+        vec![(2, "refined".to_string()), (1, "fast".to_string())]
+    );
+    let (refined, fast) = (&versions[0], &versions[1]);
+    assert!(refined.has_full && refined.master_key.is_some());
+    assert!(!fast.has_full);
+    let after = row(&state, &image);
+    assert_eq!(
+        after.default_version_id.as_deref(),
+        Some(refined.id.as_str())
+    );
+    assert!(!after.default_pinned);
+
+    // The owner goes back to the fast picture: that version, pinned
+    let look = format!("/api/images/{}/look", image.id);
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &look,
+        Some(json!({ "look": "fast" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let after = row(&state, &image);
+    assert_eq!(after.default_version_id.as_deref(), Some(fast.id.as_str()));
+    assert!(after.default_pinned);
+    assert_eq!(kinds(&state).len(), 2, "no copy of the fast version");
+
+    // A pass nobody asked for leaves it: one more version, not the default
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Stored
+    );
+    let after = row(&state, &image);
+    assert_eq!(after.default_version_id.as_deref(), Some(fast.id.as_str()));
+    assert_eq!(kinds(&state).len(), 3);
+    let newest = crate::versions::list(&state, &image.id).unwrap().remove(0);
+    assert_eq!((newest.seq, newest.kind.as_str()), (3, "refined"));
+
+    // Choosing the refined look shows the newest pass's version
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &look,
+        Some(json!({ "look": "refined" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let after = row(&state, &image);
+    assert_eq!(
+        after.default_version_id.as_deref(),
+        Some(newest.id.as_str())
+    );
+    assert_eq!(kinds(&state).len(), 3);
+
+    // A pass asked for by hand takes the default, whatever was pinned
+    let (status, _, body) = request(
+        &router,
+        "POST",
+        &alice,
+        &format!("/api/images/{}/refine", image.id),
+        Some(json!({ "gradient": "full" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    finished(&state).await;
+    let after = row(&state, &image);
+    let newest = crate::versions::list(&state, &image.id).unwrap().remove(0);
+    assert_eq!((newest.seq, newest.kind.as_str()), (4, "refined"));
+    assert_eq!(
+        after.default_version_id.as_deref(),
+        Some(newest.id.as_str())
+    );
+    assert!(!after.default_pinned);
+    assert_eq!(
+        serde_json::from_str::<Value>(newest.recipe.as_deref().unwrap()).unwrap()["gradient"],
+        "full"
+    );
+}

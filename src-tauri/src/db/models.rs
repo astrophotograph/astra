@@ -244,6 +244,47 @@ pub struct Image {
     /// `{"x","y","w","h"}` in frame pixels (`crate::crop::CropRect`), or
     /// NULL for all of it.
     pub crop_rect: Option<String>,
+    /// The version of its picture the image shows (`crate::versions`);
+    /// NULL while it has none.
+    pub default_version_id: Option<String>,
+    /// The owner made that version the default by hand: a refined pass
+    /// nobody asked for leaves it alone.
+    pub default_pinned: bool,
+}
+
+// ============================================================================
+// ImageVersion (one kept picture of an image, crate::versions)
+// ============================================================================
+
+#[derive(Debug, Clone, Queryable, Selectable, Insertable, Serialize, Deserialize)]
+#[diesel(table_name = image_versions)]
+#[diesel(check_for_backend(diesel::sqlite::Sqlite))]
+pub struct ImageVersion {
+    pub id: String,
+    pub image_id: String,
+    pub user_id: String,
+    /// 1, 2, 3… within the image.
+    pub seq: i32,
+    /// `fast`, `processed`, `refined` or `external`.
+    pub kind: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    /// JSON: the recipe that ran (or the refined pass's record).
+    pub recipe: Option<String>,
+    /// JSON: provenance that is not a recipe.
+    pub params: Option<String>,
+    /// The crop the version was made with, as `Image::crop_rect`.
+    pub crop_rect: Option<String>,
+    /// The version this one was tweaked from.
+    pub parent_id: Option<String>,
+    /// The blob of the original the version was made from.
+    pub source_blob: String,
+    pub width: i32,
+    pub height: i32,
+    pub has_full: bool,
+    /// Refined only: the variant of the pass's whole-frame result.
+    pub master_key: Option<String>,
+    pub created_at: NaiveDateTime,
 }
 
 #[derive(Debug, Clone, Insertable, Serialize, Deserialize)]

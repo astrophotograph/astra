@@ -51,6 +51,28 @@ diesel::table! {
 }
 
 diesel::table! {
+    image_versions (id) {
+        id -> Text,
+        image_id -> Text,
+        user_id -> Text,
+        seq -> Integer,
+        kind -> Text,
+        name -> Nullable<Text>,
+        description -> Nullable<Text>,
+        recipe -> Nullable<Text>,
+        params -> Nullable<Text>,
+        crop_rect -> Nullable<Text>,
+        parent_id -> Nullable<Text>,
+        source_blob -> Text,
+        width -> Integer,
+        height -> Integer,
+        has_full -> Bool,
+        master_key -> Nullable<Text>,
+        created_at -> Timestamp,
+    }
+}
+
+diesel::table! {
     image_components (id) {
         id -> Text,
         composite_id -> Text,
@@ -133,6 +155,8 @@ diesel::table! {
         rkey -> Nullable<Text>,
         hidden -> Bool,
         crop_rect -> Nullable<Text>,
+        default_version_id -> Nullable<Text>,
+        default_pinned -> Bool,
     }
 }
 
@@ -352,6 +376,7 @@ diesel::joinable!(collection_images -> images (image_id));
 diesel::joinable!(collections -> users (user_id));
 diesel::joinable!(equipment_sets -> users (user_id));
 diesel::joinable!(identity_bindings -> users (user_id));
+diesel::joinable!(image_versions -> images (image_id));
 diesel::joinable!(images -> collections (collection_id));
 diesel::joinable!(images -> users (user_id));
 diesel::joinable!(magic_tokens -> users (user_id));
@@ -373,6 +398,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     equipment_sets,
     identity_bindings,
     image_components,
+    image_versions,
     images,
     kith_edges,
     kith_notifications,

@@ -130,14 +130,17 @@ pub(crate) fn store_default_renditions(
 
 /// Draw `image`'s picture again, cut to `crop`, and store it. The storage
 /// lock is held to read the file and to write the pictures, not while
-/// they are drawn.
+/// they are drawn. Answers with the pictures, for the version kept of
+/// them (`crate::versions`).
 fn redraw(
     state: &DaemonState,
     rt: &tokio::runtime::Handle,
     user_id: &str,
     image: &Image,
     crop: Option<CropRect>,
-) -> Result<(), Refusal> {
+) -> Result<crate::versions::NewVersion, Refusal> {
+    use crate::versions::{Kind, NewVersion, Pictures};
+    let keep = state.versions.for_user(user_id);
     let path = resolve_hfs_path(image).ok_or(Refusal::NotCroppable)?;
     let volume = tenancy::volume_name(user_id);
     let lock = || {
@@ -154,24 +157,62 @@ fn redraw(
     if !bytes.starts_with(b"SIMPLE") {
         return Err(Refusal::SourceUnavailable);
     }
-    let (preview, thumbnail) = match stored_recipe(image) {
+    let new = match stored_recipe(image) {
         // The refined picture is cut from its master: it has no recipe
         // to run again, and the chain that made it is minutes long
         _ if crate::refine::is_shown(image) => {
-            crate::refine::pass::draw_master(state, rt, user_id, image, crop)?
+            let drawn =
+                crate::refine::pass::draw_master_whole(state, rt, user_id, image, crop, keep)?;
+            let mut new = NewVersion::new(
+                Kind::Refined,
+                Pictures {
+                    full: keep.then(|| (drawn.full, "image/jpeg".to_string())),
+                    preview: drawn.preview,
+                    thumbnail: drawn.thumbnail,
+                    size: drawn.size,
+                },
+            );
+            new.master = keep.then_some(drawn.master);
+            new
         }
         Some(recipe) => {
             let drawn = crate::processing::recipe_fits_bytes(bytes, recipe, crop)?;
-            (drawn.preview_jpeg, drawn.thumbnail_jpeg)
+            NewVersion::new(
+                Kind::Processed,
+                Pictures {
+                    full: match keep {
+                        true => Some(crate::versions::full_jpeg(&drawn.full)?),
+                        false => None,
+                    },
+                    preview: drawn.preview_jpeg,
+                    thumbnail: drawn.thumbnail_jpeg,
+                    size: (drawn.full.width(), drawn.full.height()),
+                },
+            )
         }
         None => {
             let (preview, thumbnail) = crate::fits_variant::render_default(&bytes, crop)?;
-            (preview.data, thumbnail.data)
+            NewVersion::new(
+                Kind::Fast,
+                Pictures {
+                    full: None,
+                    preview: preview.data,
+                    thumbnail: thumbnail.data,
+                    size: (0, 0),
+                },
+            )
         }
     };
     let hfs = lock()?;
-    store_renditions(rt, &hfs, &volume, &path, &preview, &thumbnail)?;
-    Ok(())
+    store_renditions(
+        rt,
+        &hfs,
+        &volume,
+        &path,
+        &new.pictures.preview,
+        &new.pictures.thumbnail,
+    )?;
+    Ok(new)
 }
 
 /// Check `wanted` against the image, draw the picture with it, store it.
@@ -217,9 +258,17 @@ fn apply(
 
     // An attached rendition is the owner's own picture: not redrawn.
     let redrawn = !super::rendition::is_externally_processed(&image);
-    if redrawn {
-        redraw(state, rt, user_id, &image, crop)?;
-    }
+    // The picture about to be replaced is kept first, where versions are
+    // kept and the image has none yet
+    let image = match redrawn {
+        true => crate::versions::before_run(state, rt, &image),
+        false => image,
+    };
+    let parent = image.default_version_id.clone();
+    let version = match redrawn {
+        true => Some(redraw(state, rt, user_id, &image, crop)?),
+        false => None,
+    };
 
     let mut conn = state.db.get().map_err(|e| e.to_string())?;
     // The row as it is now: the picture took a while, and other routes
@@ -278,6 +327,18 @@ fn apply(
         )),
         if redrawn { ", picture redrawn" } else { "" }
     );
+    // The picture with this crop is a version of its own, made from the
+    // one that was showing
+    let image = match version {
+        Some(mut new) => {
+            new.parent = parent;
+            match crate::versions::after_run(state, rt, &image, new) {
+                Some(_) => crate::versions::current(state, &image),
+                None => image,
+            }
+        }
+        None => image,
+    };
     Ok(image)
 }
 
@@ -499,6 +560,49 @@ mod tests {
         let cleared = row(&state, &id);
         assert_eq!(cleared.crop_rect, None);
         assert!(cleared.updated_at > cropped.updated_at);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_crop_is_a_version_of_its_own_and_the_uncropped_one_comes_back_whole() {
+        let (state, _tmp, alice, _bob) = seeded().await;
+        state.versions.set_users(&["*"]);
+        let router = crate::daemon::router(state.clone());
+        let id = upload_filter(&router, &alice, "IC 1848", "H", 96).await;
+
+        let wanted = serde_json::json!({ "x": 8, "y": 0, "w": 80, "h": 90 });
+        let (status, image) = crop(&router, &alice, &id, wanted).await;
+        assert_eq!(status, StatusCode::OK, "{image}");
+
+        let versions = crate::versions::list(&state, &id).unwrap();
+        assert_eq!(versions.len(), 2, "the whole picture, then the cropped one");
+        let (cropped, whole) = (&versions[0], &versions[1]);
+        assert_eq!(
+            (cropped.kind.as_str(), whole.kind.as_str()),
+            ("fast", "fast")
+        );
+        assert_eq!(
+            cropped.crop_rect.as_deref(),
+            Some(r#"{"x":8,"y":0,"w":80,"h":90}"#)
+        );
+        assert_eq!(whole.crop_rect, None);
+        assert_eq!(cropped.parent_id.as_deref(), Some(whole.id.as_str()));
+        assert_eq!(image["default_version_id"], cropped.id.as_str());
+        assert_eq!(picture(&router, &alice, &id, "preview").await.0, (80, 90));
+
+        // The whole one again: its picture, and no crop on the image
+        let (status, body) = send(
+            &router,
+            "POST",
+            &format!("/api/images/{id}/versions/{}/default", whole.id),
+            &alice,
+            Vec::new(),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(row(&state, &id).crop_rect, None);
+        assert_eq!(picture(&router, &alice, &id, "preview").await.0, (96, 96));
+        assert_eq!(crate::versions::list(&state, &id).unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]

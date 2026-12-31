@@ -588,6 +588,91 @@ colour stack → `osc_quick` (no catalogue calibration).
 To try the chain against the real service from a checkout, see the
 `live` test in `src-tauri/src/refine/tests.rs`.
 
+### Versions of a picture
+
+Everything made from an image's original used to be kept one deep: one
+shown picture, one recipe, one refined master, one attached file, each
+overwritten by the next run. Where versions are on, every finished
+picture is kept as a **version** (`src-tauri/src/versions/`): the
+picture, how it was made, the crop it was made with, and when. A version
+never changes after it is written, except for its name and description.
+The newest is the image's default (what every reader of the image sees);
+the owner can make any version the default.
+
+**What makes a version.**
+
+| Kind | Made by | Full-size picture |
+|---|---|---|
+| `fast` | The look an upload gets. Recorded the first time the image is touched (below), and by a crop of it. | No: only the preview and thumbnail |
+| `processed` | Every Apply in Process or Stretch, and a crop of one. | JPEG, quality 95 |
+| `refined` | Every refined pass, and a crop of one (cut from the pass's whole-frame master, which the version keeps). | JPEG, quality 95 |
+| `external` | A file attached from outside Astra. | The file as it was sent |
+
+**First touch.** An image from before versions gets its versions the
+first time a run is about to replace its picture, or its list is asked
+for: the shown picture as stored, plus a refined master and an attached
+file that are stored but not shown. Nothing is processed again, so a
+`processed` version made this way has no full-size picture.
+
+**What is stored.** One row per version in `image_versions` (kind,
+`seq` numbering them per image, recipe, crop, parent, the original's
+blob, size, name, description, created time). The pictures are HoardFS
+variants of the image's own file, named by the version's id and written
+once: `custom:v/<id>/full`, `custom:v/<id>/preview`, `custom:v/<id>/thumb`,
+and for a refined version `custom:r/<id>/master`. The plain `Preview` and
+`Thumbnail` variants are still what every reader uses; they hold the
+default version's bytes (the same bytes are one blob in HoardFS).
+`images.default_version_id` names the default.
+
+**The default and the keys from before versions.** `metadata.processing`,
+`metadata.refined`, `metadata.rendition`, `images.crop_rect` and the
+`custom:refined` and `Full` variants go on saying what the shown picture
+is: they describe the default version. Each version keeps those keys as
+they were when it was the shown one, and making it the default puts them
+back, so the editors open on that version's recipe and crop.
+
+**Pinned.** A default the owner chose by hand (the default route, or
+`look`, or going back to the attached file) is pinned
+(`images.default_pinned`): a refined pass nobody asked for is kept as one
+more version and leaves the picture alone. Any run the owner asks for
+(Apply, crop, attach, Refine) clears the pin and takes the default.
+
+**Routes.** All for the image's owner only.
+
+| Route | Does | Answers |
+|---|---|---|
+| `GET /api/images/{id}/versions` | The versions, newest first. | 200 `{ default_version_id, pinned, versions: [...] }` |
+| `GET /api/images/{id}/versions/{vid}` | One version. | 200, the version |
+| `GET /api/images/{id}/versions/{vid}/{preview\|thumbnail\|full}` | Its picture at that size. Changes nothing. | 200, the bytes, cacheable for good |
+| `POST /api/images/{id}/versions/{vid}/default` | Make it the image's picture, pinned. | 200 `{ image }` |
+| `PATCH /api/images/{id}/versions/{vid}` `{"name", "description"}` | Name it. An absent key is left alone, an empty string clears. | 200, the version |
+| `DELETE /api/images/{id}/versions/{vid}` | Take it off the list. | 204 |
+
+A version in the list: `id`, `seq`, `kind`, `name`, `description`,
+`recipe`, `crop`, `parent_id`, `width`, `height`, `created_at`,
+`is_default`, `stale`, `preview_url`, `thumbnail_url`, `full_url` (null
+when it has no full-size picture). `POST /api/images/{id}/process` takes
+`parent` (the version the run was tweaked from; the default when absent)
+and answers with `version: { id, seq, kind }`. Every image the API gives
+says `versioned` (whether versions are kept for it) and carries
+`default_version_id` and `default_pinned`.
+
+Refusals: 404 (not the caller's image, no such version, or no picture of
+that size); 409 `versions_unavailable` (not on for this user, or a
+composite); 409 `stale_version` (made from an original the image no
+longer has: listed, cannot be shown); 409 `default_version` (the default
+cannot be deleted); 422 `invalid_version` (a name over 80 characters or a
+description over 2000); 429 (another run of the caller's is in flight).
+
+**Not yet.** Composites have no versions. Deleting a version removes its
+row; its pictures stay in storage until HoardFS can remove one variant
+(HoardFS task "Renditions: named write-once sets of variants under one
+source", slice 0). There is no cap on how many versions an image has.
+
+| Variable | Meaning |
+|---|---|
+| `ASTRA_VERSIONS_USERS` | User ids versions are kept for, comma separated; `*` for everyone. Unset: nobody, and the routes answer 409. |
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

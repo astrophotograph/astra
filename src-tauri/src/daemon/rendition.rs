@@ -263,7 +263,10 @@ fn record_processing(
 
 /// The `processing` block for an externally attached rendition: the
 /// rendition's identity plus the engine marker the process route gates on.
-fn external_processing(rendition: &serde_json::Value, reverted: bool) -> serde_json::Value {
+pub(crate) fn external_processing(
+    rendition: &serde_json::Value,
+    reverted: bool,
+) -> serde_json::Value {
     let mut processing = serde_json::json!({
         "processed_at": chrono::Utc::now().to_rfc3339(),
         "engine": ENGINE_EXTERNAL,
@@ -331,6 +334,9 @@ pub async fn attach_rendition(
         Ok(image) => image,
         Err(response) => return response,
     };
+    // The picture about to be replaced is kept first, where versions are
+    // kept and the image has none yet
+    let image = crate::versions::before_run_in(&state, image).await;
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         return unprocessable("image has no stored original to attach a rendition to");
     };
@@ -422,6 +428,8 @@ pub async fn attach_rendition(
         Ok(Err(e)) => return internal("rendition record update", e),
         Err(e) => return internal("rendition record update task", e.to_string()),
     };
+    // The attached file is a version of the picture, now the default
+    let image = crate::versions::follow_in(&state, image, false).await;
 
     log::info!(
         "attached external rendition to image {id} for {} ({content_type}, {} bytes, {}x{} preview) in {:?}",
@@ -457,6 +465,9 @@ pub async fn revert_rendition(
         Ok(image) => image,
         Err(response) => return response,
     };
+    // The picture about to be replaced is kept first, where versions are
+    // kept and the image has none yet
+    let image = crate::versions::before_run_in(&state, image).await;
     let Some(hfs_path) = resolve_hfs_path(&image) else {
         return unprocessable("image has no stored original");
     };
@@ -535,6 +546,8 @@ pub async fn revert_rendition(
         Ok(Err(e)) => return internal("rendition revert record update", e),
         Err(e) => return internal("rendition revert record update task", e.to_string()),
     };
+    // The default version follows: the attached file's, chosen by hand
+    let image = crate::versions::follow_in(&state, image, true).await;
 
     log::info!(
         "reverted image {id} for {} to its attached rendition ({}x{} preview) in {:?}",

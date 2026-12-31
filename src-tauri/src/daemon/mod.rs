@@ -61,6 +61,7 @@ pub mod solve;
 pub mod tokens;
 pub mod upload;
 pub mod user_settings;
+pub mod versions;
 pub mod webapp;
 
 use std::future::Future;
@@ -161,6 +162,9 @@ pub struct DaemonState {
     /// The refined second pass over uploads (`crate::refine`). Off unless
     /// `ASTRA_REFINE_URL` is set.
     pub refine: crate::refine::Refine,
+    /// Kept versions of each image's picture (`crate::versions`). Off
+    /// unless `ASTRA_VERSIONS_USERS` names the user.
+    pub versions: crate::versions::Versions,
 }
 
 impl DaemonState {
@@ -338,6 +342,21 @@ pub fn router_with_web(state: Arc<DaemonState>, web_dist: Option<PathBuf>) -> Ro
         .route(
             "/images/{id}/look",
             axum::routing::post(refine::choose_look),
+        )
+        .route("/images/{id}/versions", get(versions::list_versions))
+        .route(
+            "/images/{id}/versions/{vid}",
+            get(versions::get_version)
+                .patch(versions::rename_version)
+                .delete(versions::delete_version),
+        )
+        .route(
+            "/images/{id}/versions/{vid}/default",
+            axum::routing::post(versions::make_default),
+        )
+        .route(
+            "/images/{id}/versions/{vid}/{size}",
+            get(versions::version_picture),
         )
         .route("/solvers", get(solve::solver_capabilities))
         .route("/images/{id}/stretch-data", get(process::stretch_data))
@@ -772,6 +791,7 @@ async fn init_backend(data_dir: &Path) -> Result<DaemonState, String> {
         mailer,
         magic: magic_link::MagicLinkState::from_env(),
         refine: crate::refine::Refine::from_env()?,
+        versions: crate::versions::Versions::from_env(),
     })
 }
 

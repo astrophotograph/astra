@@ -19,6 +19,7 @@ pub mod relink;
 mod share;
 mod state;
 pub mod stretch;
+pub mod versions;
 
 use state::AppState;
 

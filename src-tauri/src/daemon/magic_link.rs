@@ -628,6 +628,7 @@ mod tests {
             mailer: mail.clone(),
             magic: MagicLinkState::new("https://astra.test/"),
             refine: Default::default(),
+            versions: Default::default(),
         });
         let router = crate::daemon::router(state.clone());
         Harness {

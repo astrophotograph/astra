@@ -238,6 +238,7 @@ mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         let router = crate::daemon::router(state);
 

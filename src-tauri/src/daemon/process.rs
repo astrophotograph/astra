@@ -278,6 +278,9 @@ pub struct ProcessBody {
     /// The run is then [`processing::view_recipe`]: the usual steps before
     /// the stretch, then the view. Checked in the handler like `recipe`.
     view: Option<serde_json::Value>,
+    /// The version of this image's picture the run was tweaked from
+    /// (`crate::versions`); the image's default when absent.
+    parent: Option<String>,
 }
 
 /// The live-stretch Apply parameters carved out of a `ProcessBody` when
@@ -386,6 +389,7 @@ pub async fn process_image(
 ) -> Response {
     let started = std::time::Instant::now();
     let mut body = body.map(|Json(b)| b).unwrap_or_default();
+    let parent = body.parent.take();
     // The MTF path bypasses ProcessingParams: it is the desktop
     // regenerate_preview pipeline, not the target-classified one
     let mtf = (body.stretch_method.as_deref() == Some("mtf")).then(|| MtfApply {
@@ -517,10 +521,19 @@ pub async fn process_image(
         })
         .or_else(|| image.summary.clone());
 
+    // The picture about to be replaced is kept first, where versions are
+    // kept and the image has none yet
+    let rt = tokio::runtime::Handle::current();
+    let (versions_state, versions_rt, before) = (state.clone(), rt.clone(), image.clone());
+    let image = tokio::task::spawn_blocking(move || {
+        crate::versions::before_run(&versions_state, &versions_rt, &before)
+    })
+    .await
+    .unwrap_or(image);
+
     // Fetch FITS bytes, run the pipeline, and store the processed variants
     // in one blocking task (pipeline is seconds of CPU)
     let hfs_arc = state.hoardfs.clone();
-    let rt = tokio::runtime::Handle::current();
     let volume = tenancy::volume_name(&user.user_id);
     let path_for_task = hfs_path.clone();
     let params_for_task = params.clone();
@@ -672,20 +685,64 @@ pub async fn process_image(
         Err(e) => return internal("process record update task", e.to_string()),
     };
 
+    // The run as a version of the image's picture, now its default. The
+    // full-size picture is encoded only when it is kept
+    let (versions_state, versions_rt, after) = (
+        state.clone(),
+        tokio::runtime::Handle::current(),
+        image.clone(),
+    );
+    let (preview_dims, target_type) = (
+        processed.preview_dims,
+        processed.applied.target_type.clone(),
+    );
+    let (version, image) = tokio::task::spawn_blocking(move || {
+        use crate::versions::{Kind, NewVersion, Pictures};
+        if !crate::versions::kept(&versions_state, &after) {
+            return (None, after);
+        }
+        let full = match crate::versions::full_jpeg(&processed.full) {
+            Ok(full) => full,
+            Err(e) => {
+                log::warn!("versions: {e}");
+                return (None, after);
+            }
+        };
+        let mut new = NewVersion::new(
+            Kind::Processed,
+            Pictures {
+                full: Some(full),
+                preview: processed.preview_jpeg,
+                thumbnail: processed.thumbnail_jpeg,
+                size: (processed.full.width(), processed.full.height()),
+            },
+        );
+        new.parent = parent;
+        let version = crate::versions::after_run(&versions_state, &versions_rt, &after, new);
+        let image = match &version {
+            Some(_) => crate::versions::current(&versions_state, &after),
+            None => after,
+        };
+        (version, image)
+    })
+    .await
+    .unwrap_or((None, image));
+
     log::info!(
         "processed image {id} for {} ({}x{} preview) in {:?}",
         user.user_id,
-        processed.preview_dims.0,
-        processed.preview_dims.1,
+        preview_dims.0,
+        preview_dims.1,
         started.elapsed()
     );
 
     Json(serde_json::json!({
         "success": true,
-        "targetType": processed.applied.target_type,
+        "targetType": target_type,
         "processingTime": started.elapsed().as_secs_f64(),
         "processingParams": applied,
         "recipe": recipe_json,
+        "version": version.map(|v| crate::versions::brief(&v)),
         "image": super::api::image_out_linked(&state, image).await,
     }))
     .into_response()
@@ -1119,6 +1176,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         (state, tmp, alice, bob, image)
     }
@@ -1489,6 +1547,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         let router = crate::daemon::router(full.clone());
         let others = [
@@ -2454,6 +2513,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
             signer: Some(Arc::new(crate::daemon::gallery::tests::test_signer())),
         });
 
@@ -2758,6 +2818,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         let router = crate::daemon::router(with_db);
         let (_, _, body) = request(

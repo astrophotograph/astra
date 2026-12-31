@@ -214,6 +214,10 @@ pub(crate) struct ImageOut {
     /// in hand and how far it is. Behind the viewer's list of steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     refine_progress: Option<crate::refine::Progress>,
+    /// Whether versions of this image's picture are kept
+    /// (`crate::versions`). Behind the viewer's list of versions; the
+    /// row's `default_version_id` says which one is showing.
+    versioned: bool,
     /// Composites this image is a component of. Not empty means "tucked":
     /// the library shows the composite in its place.
     component_of: Vec<String>,
@@ -227,6 +231,13 @@ impl ImageOut {
         self.refinable =
             refine.for_user(&self.image.user_id) && crate::refine::eligible(&self.image).is_ok();
         self.refine_progress = refine.progress(&self.image.id);
+        self
+    }
+
+    /// Say whether versions of this image's picture are kept.
+    pub(crate) fn versioned(mut self, versions: &crate::versions::Versions) -> Self {
+        self.versioned =
+            versions.for_user(&self.image.user_id) && !crate::composite::is_composite(&self.image);
         self
     }
 
@@ -264,6 +275,7 @@ pub(crate) fn image_out(image: Image, solver_available: bool) -> ImageOut {
         processable,
         refinable: false,
         refine_progress: None,
+        versioned: false,
         component_of: Vec::new(),
         components: Vec::new(),
     }
@@ -274,6 +286,7 @@ pub(crate) async fn image_out_linked(state: &Arc<DaemonState>, image: Image) -> 
     let links = load_links(state, LinkScope::Image(image.id.clone())).await;
     image_out(image, super::solve::solver_available_for(state))
         .refinable(&state.refine)
+        .versioned(&state.versions)
         .linked(&links)
 }
 
@@ -290,6 +303,7 @@ pub(crate) async fn images_out_linked(
         .map(|image| {
             image_out(image, solver)
                 .refinable(&state.refine)
+                .versioned(&state.versions)
                 .linked(&links)
         })
         .collect()
@@ -1065,6 +1079,7 @@ mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
         });
         (state, tmp, alice_token, bob_token, image)
     }

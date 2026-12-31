@@ -308,6 +308,18 @@ fn lock(state: &DaemonState) -> Result<std::sync::MutexGuard<'_, hoardfs_volume:
         .map_err(|_| "HoardFS lock poisoned".to_string())
 }
 
+/// An image's refined master cut to a crop, at every size a version of
+/// it keeps (`crate::versions`).
+pub struct Drawn {
+    pub preview: Vec<u8>,
+    pub thumbnail: Vec<u8>,
+    /// The cut picture at full size, as JPEG.
+    pub full: Vec<u8>,
+    pub size: (u32, u32),
+    /// The whole-frame master it was cut from, as stored.
+    pub master: Vec<u8>,
+}
+
 /// The preview and thumbnail of an image's refined master, cut to `crop`.
 /// Blocking. For the crop route, which stores them with the crop.
 pub fn draw_master(
@@ -317,6 +329,19 @@ pub fn draw_master(
     image: &Image,
     crop: Option<CropRect>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
+    draw_master_whole(state, rt, user_id, image, crop, false).map(|d| (d.preview, d.thumbnail))
+}
+
+/// [`draw_master`] with the full-size picture too when `full` (it is one
+/// more JPEG of the whole picture, so only when a version will keep it).
+pub fn draw_master_whole(
+    state: &DaemonState,
+    rt: &tokio::runtime::Handle,
+    user_id: &str,
+    image: &Image,
+    crop: Option<CropRect>,
+    full: bool,
+) -> Result<Drawn, String> {
     let path = resolve_hfs_path(image).ok_or("the image has no file")?;
     let volume = tenancy::volume_name(user_id);
     let (bytes, found, _) = rt
@@ -328,7 +353,20 @@ pub fn draw_master(
     let picture = image::load_from_memory(&bytes)
         .map_err(|e| format!("refined master of {path}: {e}"))?
         .to_rgb8();
-    renditions(&picture, crop)
+    let (preview, thumbnail) = renditions(&picture, crop)?;
+    let shown = cut(&picture, crop)?;
+    Ok(Drawn {
+        preview,
+        thumbnail,
+        size: (shown.width(), shown.height()),
+        full: match (full, crop) {
+            (false, _) => Vec::new(),
+            // The whole frame is the master itself
+            (true, None) => bytes.clone(),
+            (true, Some(_)) => crate::versions::full_jpeg(&shown)?.0,
+        },
+        master: bytes,
+    })
 }
 
 fn store_shown(
@@ -351,7 +389,7 @@ fn store_shown(
 
 /// The shown picture's bytes changed: the signed records and the cached
 /// digests follow. Best effort, as everywhere this is called.
-fn pictures_changed(state: &DaemonState, image: &Image) {
+pub(crate) fn pictures_changed(state: &DaemonState, image: &Image) {
     if let Some(blob_id) = image.blob_id.as_deref() {
         if let Err(e) = crate::share::records::on_variant_written(
             &state.db,
@@ -607,6 +645,10 @@ fn keep(
     }
     let path = resolve_hfs_path(&image).ok_or("the image has no file")?;
     let volume = tenancy::volume_name(user_id);
+    // Where versions are kept: what the image has now is kept first, the
+    // master about to be replaced included
+    let image = crate::versions::before_run(state, rt, &image);
+    let versions = state.versions.for_user(user_id);
 
     let mut master = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut master, MASTER_QUALITY)
@@ -634,10 +676,15 @@ fn keep(
         .unwrap_or(false);
     let untouched = (crate::daemon::rendition::processing_info(&image).is_none() && !chose_fast)
         || super::is_shown(&image);
+    // A version the owner made the default by hand stays the default
+    let untouched = untouched && !(versions && image.default_pinned);
     let crop = CropRect::of(&image);
-    if untouched {
-        let (preview, thumbnail) = renditions(picture, crop)?;
-        store_shown(state, rt, user_id, &image, &preview, &thumbnail)?;
+    let drawn = match untouched || versions {
+        true => Some(renditions(picture, crop)?),
+        false => None,
+    };
+    if let (true, Some((preview, thumbnail))) = (untouched, &drawn) {
+        store_shown(state, rt, user_id, &image, preview, thumbnail)?;
     }
     let record = json!({
         "state": "done",
@@ -655,12 +702,39 @@ fn keep(
         "width": picture.width(),
         "height": picture.height(),
     });
+    let shown_as = shown_record(crop);
+    let (record_kept, shown_kept) = (record.clone(), shown_as.clone());
     let updated = update_metadata(state, image_id, untouched, |root| {
         root.insert(METADATA_KEY.to_string(), record);
         if untouched {
-            root.insert("processing".to_string(), shown_record(crop));
+            root.insert("processing".to_string(), shown_as);
         }
     })?;
+    // The pass as a version of the picture: the default when it is shown,
+    // one more on the list when the owner's own picture stays
+    if let (true, Some((preview, thumbnail))) = (versions, drawn) {
+        use crate::versions::{Kind, NewVersion, Pictures};
+        let shown = cut(picture, crop)?;
+        let mut new = NewVersion::new(
+            Kind::Refined,
+            Pictures {
+                size: (shown.width(), shown.height()),
+                full: Some(match crop {
+                    // The whole frame is the master itself
+                    None => (master.get_ref().clone(), "image/jpeg".to_string()),
+                    Some(_) => crate::versions::full_jpeg(&shown)?,
+                }),
+                preview,
+                thumbnail,
+            },
+        );
+        new.master = Some(master.into_inner());
+        new.mirror = Some(json!({ "processing": shown_kept, "refined": record_kept }));
+        new.crop = Some(crop);
+        if let Err(e) = crate::versions::record(state, rt, &updated, new, untouched) {
+            log::warn!("versions: {e}");
+        }
+    }
     if untouched {
         pictures_changed(state, &updated);
         Ok(Outcome::Shown)

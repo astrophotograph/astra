@@ -241,6 +241,10 @@ pub struct AppliedParams {
 pub struct ProcessedImage {
     pub preview_jpeg: Vec<u8>,
     pub thumbnail_jpeg: Vec<u8>,
+    /// The picture at full size, not yet encoded: the version kept of
+    /// this run encodes it (`crate::versions`), and a run nothing is kept
+    /// of pays nothing for it.
+    pub full: image::RgbImage,
     pub preview_dims: (u32, u32),
     pub thumbnail_dims: (u32, u32),
     pub applied: AppliedParams,
@@ -448,8 +452,10 @@ pub fn recipe_fits_bytes(
 ) -> Result<ProcessedImage, String> {
     recipe.validate().map_err(|e| e.to_string())?;
     let applied = applied_from_recipe(&recipe, "manual");
-    let (preview, thumbnail) = with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &recipe, crop))?;
+    let (preview, thumbnail, full) =
+        with_temp_fits(fits_bytes, |tmp| render_jpegs(tmp, &recipe, crop))?;
     Ok(ProcessedImage {
+        full,
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
         preview_dims: preview.1,
@@ -550,7 +556,7 @@ fn render_jpegs(
     fits_path: &Path,
     recipe: &Recipe,
     crop: Option<CropRect>,
-) -> Result<(Jpeg, Jpeg), String> {
+) -> Result<(Jpeg, Jpeg, image::RgbImage), String> {
     let data = read_fits(fits_path).map_err(|e| format!("FITS read: {e}"))?;
     // The owner's crop comes first: everything after it, the edge
     // detection included, sees only the frame they kept
@@ -561,7 +567,7 @@ fn render_jpegs(
     drop(processed);
     let preview = encode_jpeg(&rgb, 1920, 85)?;
     let thumbnail = encode_jpeg(&rgb, 256, 70)?;
-    Ok((preview, thumbnail))
+    Ok((preview, thumbnail, rgb))
 }
 
 /// The recipe for the processing dialog's parameters, with the target type
@@ -617,8 +623,9 @@ fn process_fits_file(
     crop: Option<CropRect>,
 ) -> Result<ProcessedImage, String> {
     let (recipe, applied) = params_recipe(params, object_name);
-    let (preview, thumbnail) = render_jpegs(fits_path, &recipe, crop)?;
+    let (preview, thumbnail, full) = render_jpegs(fits_path, &recipe, crop)?;
     Ok(ProcessedImage {
+        full,
         preview_jpeg: preview.0,
         thumbnail_jpeg: thumbnail.0,
         preview_dims: preview.1,

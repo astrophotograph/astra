@@ -470,6 +470,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
             signer: Some(Arc::new(signer)),
         });
         Signed {
@@ -776,6 +777,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
             signer: None,
         });
         let router = router(state.clone());
@@ -812,6 +814,7 @@ pub(crate) mod tests {
             mailer: Arc::new(crate::mail::LogMailer::default()),
             magic: Default::default(),
             refine: Default::default(),
+            versions: Default::default(),
             signer: s.state.signer.clone(),
         });
         let router = router(state.clone());
