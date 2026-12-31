@@ -121,4 +121,14 @@ describe("refineView", () => {
       }).progress,
     ).toBeNull();
   });
+
+  it("says which gradient removal the refined picture was made with", () => {
+    expect(of({ refined: { state: "done", gradient: "plane" } }).gradient).toBe(
+      "plane",
+    );
+    // made before there was a choice
+    expect(of({ refined: { state: "done" } }).gradient).toBe("full");
+    expect(of({ refined: { state: "running" } }).gradient).toBeNull();
+    expect(of({}).gradient).toBeNull();
+  });
 });

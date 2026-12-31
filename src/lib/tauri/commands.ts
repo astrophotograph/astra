@@ -438,10 +438,12 @@ export const imageApi = {
   setCrop: (id: string, rect: { x: number; y: number; w: number; h: number } | null) =>
     invoke<Image>("set_image_crop", { id, rect }),
 
-  /** Web: run the refined pass over an image now (`@/lib/refine`). The
-   *  daemon answers at once with the image, its pass queued; the picture
-   *  follows a minute or so later. */
-  refine: (id: string) => invoke<Image>("refine_image", { id }),
+  /** Web: run the refined pass over an image now (`@/lib/refine`), with
+   *  the gradient removal named or the daemon's default. The daemon
+   *  answers at once with the image, its pass queued; the picture follows
+   *  a minute or so later. */
+  refine: (id: string, gradient?: "full" | "plane" | "off") =>
+    invoke<Image>("refine_image", { id, gradient }),
 
   /** Web: choose which picture an image shows, the one an upload gets
    *  ("fast") or the refined one. The daemon answers the image. */

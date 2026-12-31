@@ -475,13 +475,7 @@ pipeline does less well and keeps Astra's stretch
 (`src-tauri/src/refine/`):
 
 1. Suite, on the linear data: gradient removal, colour calibration
-   against a star catalogue (SPCC), neutral sky, AI sharpen. The
-   gradient removal fits a tilted plane only (`gradient: "plane"`),
-   enough for a light-pollution slope. The Suite's full model also fits
-   faint extended nebulosity and subtracts it with the sky: on three test
-   stacks it left 18 to 29 percent of the faint signal, the plane 34 to
-   56, no removal 58 to 81
-   (`~/astro-trials/2026-12-30-faint-nebulosity/measurements.txt`).
+   against a star catalogue (SPCC), neutral sky, AI sharpen.
 2. Astra: the upload stretch, with one range for all channels so the
    calibration survives it.
 3. Suite: AI denoise of the stretched picture.
@@ -499,9 +493,25 @@ state of the pass is `metadata.refined`:
     { "state": "queued" | "running" | "done" | "failed" | "skipped",
       "reason", "error",                       // failed, skipped
       "seconds", "recipe", "osc_camera", "lp_filter",
-      "gradient",                              // done: "plane" | "off"
+      "gradient_asked",                        // queued, running, done
+      "gradient",                              // done: what ran
       "gradient_removal", "warnings", "chain", // done
       "source_blob", "width", "height" }
+
+**Gradient removal: three choices, no right one.** A pass runs with one
+of `full`, `plane` or `off` (`refine::Gradient`):
+
+| | Takes out | Faint signal left (three test stacks) |
+|---|---|---|
+| `full` | The Suite's own model, a degree-2 polynomial and a local surface: the flattest sky, corner fall-off included. It also fits faint extended nebulosity and subtracts it with the sky. | 18 to 29 percent |
+| `plane` (default) | A tilted plane: a light-pollution slope and nothing finer. Corner fall-off (vignetting, a flat that does not match) stays: two of ten production images came out with dark lower corners. | 34 to 56 percent |
+| `off` | Nothing. | 58 to 81 percent |
+
+Measurements: `~/astro-trials/2026-12-30-faint-nebulosity/`. An upload's
+pass uses the default. The owner asks for another with the refine route's
+body, from the viewer's "Refine again with…" menu. The record says what
+was asked (`gradient_asked`) and what ran (`gradient`: `off` when the
+linear half went wrong with the other).
 
 **Where a running pass is.** Not on the image: the daemon keeps it in
 memory (it changes every few seconds and means nothing after a restart)
@@ -524,7 +534,11 @@ crop, `metadata.processing` becomes
 `{ "engine": "refined", "processed_at", "crop" }` and the blob digests
 follow as for any rewritten variant. A picture the owner made in Process
 or attached from outside is theirs: the master is stored beside it and
-not shown. While the refined picture is shown, the crop route cuts the
+not shown. So is the fast picture once the owner has chosen it over a
+refined one (`metadata.refined_look: "fast"`, written by `look: fast`):
+a pass nobody asked for by hand stores its master and leaves the fast
+picture showing. A pass the owner asks for through the refine route
+clears that choice, since they asked to see what it makes. While the refined picture is shown, the crop route cuts the
 new picture from the master and runs nothing again.
 
 **When it runs.** After an upload stores an image, in a task of its own:
@@ -545,14 +559,16 @@ breaks on a nebula that fills the frame); after that the pass is
 
 | Route | Does | Answers |
 |---|---|---|
-| `POST /api/images/{id}/refine` | Queue the pass now. | 202 `{ image }`, its `metadata.refined.state` `queued` |
+| `POST /api/images/{id}/refine`, optional body `{"gradient": "full" \| "plane" \| "off"}` | Queue the pass now, with that gradient removal (`plane` when not given). Also on an image that has a refined picture: it is made again. | 202 `{ image }`, its `metadata.refined.state` `queued` |
 | `POST /api/images/{id}/look` `{"look": "fast" \| "refined"}` | Choose the shown picture. `fast` draws the upload picture again; the master is kept. | 200 `{ image }` |
 
 409 `refine_unavailable`: off, or not on for this user. 409
 `no_refined_picture`: `look: refined` with no master of the file the
 image has now. 409 `processed_elsewhere`: the picture was attached from
 outside, or `look: fast` over a picture made in Process (change that
-there). 422 `not_refinable`: a composite, or not a FITS image. 429: the
+there). 422 `not_refinable`: a composite, or not a FITS image. 422
+`invalid_gradient`: the refine body is not JSON or names no such
+gradient removal. 429: the
 user has another run in flight. Images in API answers carry
 `refinable`: the pass is on for the owner and takes this image.
 

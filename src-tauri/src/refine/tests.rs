@@ -222,6 +222,17 @@ async fn served(state: &Arc<DaemonState>, token: &str, image: &Image) -> Vec<u8>
     bytes
 }
 
+/// The gradient removal of every linear job the service was given.
+fn gradients_asked(fake: &Shared) -> Vec<String> {
+    fake.lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(name, _)| name == "start_process")
+        .map(|(_, a)| a["gradient"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
 async fn finished(state: &Arc<DaemonState>) {
     for _ in 0..400 {
         if state.processing.background_passes() == 0 {
@@ -608,16 +619,83 @@ async fn a_service_that_is_busy_is_said_to_be_waited_for() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_owner_asks_again_with_another_gradient_removal_and_fast_is_remembered() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, fake) = service().await;
+    let state = turned_on(state, config(&base));
+    let router = crate::daemon::router(state.clone());
+    let uri = format!("/api/images/{}", image.id);
+    let post = |path: &'static str, body: Option<Value>| {
+        let (router, alice, uri) = (router.clone(), alice.clone(), uri.clone());
+        async move {
+            let (status, _, bytes) =
+                request(&router, "POST", &alice, &format!("{uri}/{path}"), body).await;
+            (status, body_json(&bytes))
+        }
+    };
+
+    // no body: the default, a tilted plane, and the picture is shown
+    let (status, _) = post("refine", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    finished(&state).await;
+    assert_eq!(gradients_asked(&fake), ["plane"]);
+    assert!(super::is_shown(&row(&state, &image)));
+
+    // the owner prefers the fast picture: that is remembered, and a pass
+    // nobody asked for by hand (an upload's, a restart's) leaves it showing
+    let (status, _) = post("look", Some(json!({ "look": "fast" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metadata(&row(&state, &image))["refined_look"], "fast");
+    assert_eq!(
+        pass::run(&state, &config(&base), "alice", &image.id).await,
+        Outcome::Stored
+    );
+    let after = row(&state, &image);
+    assert!(!super::is_shown(&after));
+    assert_eq!(metadata(&after)["refined"]["state"], "done");
+
+    // a name the service does not have is refused and nothing is queued
+    let (status, body) = post("refine", Some(json!({ "gradient": "cubic" }))).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_gradient"))
+    );
+    assert_eq!(metadata(&row(&state, &image))["refined"]["state"], "done");
+
+    // asked for by hand with the full model: it runs with it, the record
+    // says so, and the owner sees what they asked for
+    let (status, body) = post("refine", Some(json!({ "gradient": "full" }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued: Value = serde_json::from_str(body["image"]["metadata"].as_str().unwrap()).unwrap();
+    assert!(queued.get("refined_look").is_none());
+    finished(&state).await;
+    assert_eq!(gradients_asked(&fake).last().unwrap(), "full");
+    let after = row(&state, &image);
+    let record = metadata(&after)["refined"].clone();
+    assert_eq!(
+        (&record["gradient"], &record["gradient_asked"]),
+        (&json!("full"), &json!("full"))
+    );
+    assert!(super::is_shown(&after));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pass_cut_short_by_a_restart_is_queued_again() {
     let (state, _tmp, _alice, _bob, image) = seeded().await;
-    let (base, _fake) = service().await;
+    let (base, fake) = service().await;
     let state = turned_on(state, config(&base));
-    pass::mark_queued(&state, &image.id).await;
+    pass::mark_queued(&state, &image.id, super::Gradient::Full).await;
     assert_eq!(metadata(&row(&state, &image))["refined"]["state"], "queued");
 
     super::requeue_unfinished(&state, &tokio::runtime::Handle::current());
     finished(&state).await;
     assert!(super::is_shown(&row(&state, &image)));
+    // with the gradient removal it had been asked for
+    assert_eq!(gradients_asked(&fake), ["full"]);
+    assert_eq!(
+        metadata(&row(&state, &image))["refined"]["gradient"],
+        "full"
+    );
 
     // a finished one is left alone
     let before = row(&state, &image);

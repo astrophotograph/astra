@@ -20,6 +20,7 @@ const metadataSchema = z.looseObject({
       reason: z.string().nullish(),
       error: z.string().nullish(),
       seconds: z.number().nullish(),
+      gradient: z.string().nullish(),
     })
     .nullish(),
   processing: z.looseObject({ engine: z.string().nullish() }).nullish(),
@@ -84,6 +85,33 @@ function progressOf(raw: unknown): RefineProgress | null {
   };
 }
 
+/** How much gradient removal takes out, by the daemon's names. */
+export type Gradient = "full" | "plane" | "off";
+
+/** The choices as the viewer offers them, the default first. No one of
+ *  them suits every stack: the full model flattens corners and takes faint
+ *  nebulosity with them; the gentle one keeps both. */
+export const GRADIENTS: { value: Gradient; label: string; hint: string }[] = [
+  {
+    value: "plane",
+    label: "Gentle gradient removal",
+    hint: "Takes out a light-pollution slope and keeps faint nebulosity. Dark corners stay.",
+  },
+  {
+    value: "full",
+    label: "Full gradient removal",
+    hint: "The flattest sky, corners included. Takes faint nebulosity with it.",
+  },
+  {
+    value: "off",
+    label: "No gradient removal",
+    hint: "Keeps everything in the stack, sky gradients too.",
+  },
+];
+
+const isGradient = (name: unknown): name is Gradient =>
+  GRADIENTS.some((g) => g.value === name);
+
 /** Which picture the image shows. */
 export type Look = "fast" | "refined" | "own";
 
@@ -100,6 +128,9 @@ export interface RefineView {
   problem: string | null;
   /** The last try ended because the service did not answer or was busy. */
   unavailable: boolean;
+  /** The gradient removal the refined picture was made with; null when
+   *  there is none. Pictures made before there was a choice used "full". */
+  gradient: Gradient | null;
   /** While the pass runs: its steps and the one in hand. Null when it is
    *  not running, waits for its turn, or the daemon does not say. */
   progress: RefineProgress | null;
@@ -129,6 +160,12 @@ export function refineView(
         ? (parsed.refined?.error ?? parsed.refined?.reason ?? null)
         : null,
     unavailable: state === "failed" && parsed.refined?.reason === "unavailable",
+    gradient:
+      state !== "done"
+        ? null
+        : isGradient(parsed.refined?.gradient)
+          ? parsed.refined.gradient
+          : "full",
     progress: state === "running" ? progressOf(image.refine_progress) : null,
   };
 }

@@ -63,6 +63,55 @@ pub const USERS_ENV: &str = "ASTRA_REFINE_USERS";
 /// `name=curve,name=curve`: e.g. `220=NB_OIII_3NM+HA_3NM`.
 pub const FILTERS_ENV: &str = "ASTRA_REFINE_FILTERS";
 
+/// Where the owner's choice of the fast picture is kept on the image
+/// (`metadata.refined_look: "fast"`): a pass that was not asked for by
+/// hand stores its master and leaves that picture showing.
+pub const LOOK_KEY: &str = "refined_look";
+
+/// How much the Suite's gradient removal takes out, by the service's
+/// names. No one setting suits every stack, so the owner can ask for a
+/// pass with any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gradient {
+    /// The Suite's own model, a degree-2 polynomial and a local surface:
+    /// the flattest sky, corner fall-off included, and it takes faint
+    /// extended nebulosity with it (18 to 29 percent of the faint signal
+    /// left on three test stacks).
+    Full,
+    /// A tilted plane: takes out a light-pollution slope and nothing
+    /// finer (34 to 56 percent left). Corner fall-off stays.
+    #[default]
+    Plane,
+    /// None (58 to 81 percent left, and every gradient).
+    Off,
+}
+
+impl Gradient {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Gradient::Full => "full",
+            Gradient::Plane => "plane",
+            Gradient::Off => "off",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        [Gradient::Full, Gradient::Plane, Gradient::Off]
+            .into_iter()
+            .find(|g| g.as_str() == name)
+    }
+
+    /// What a queued or running pass on this image was asked to use.
+    pub fn asked(image: &Image) -> Self {
+        info(image)
+            .and_then(|r| {
+                r.get("gradient_asked")
+                    .and_then(|g| g.as_str().and_then(Self::parse))
+            })
+            .unwrap_or_default()
+    }
+}
+
 /// The steps of a pass in the order they happen, as [`Progress`] names
 /// them: the stack is sent, calibrated and sharpened there, stretched
 /// here, denoised there, and the picture is stored.
@@ -247,13 +296,19 @@ pub fn eligible(image: &Image) -> Result<(), &'static str> {
 /// the feature is on for its owner. Returns immediately; never fails.
 pub fn on_image_stored(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
     if state.refine.for_user(user_id) {
-        spawn(state, rt, user_id, image_id);
+        spawn(state, rt, user_id, image_id, Gradient::default());
     }
 }
 
 /// Queue the pass for one image. The caller has checked that the feature
 /// is on for the user.
-pub fn spawn(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &str) {
+pub fn spawn(
+    state: &Arc<DaemonState>,
+    rt: &Handle,
+    user_id: &str,
+    image_id: &str,
+    gradient: Gradient,
+) {
     let Some(inner) = state.refine.0.clone() else {
         return;
     };
@@ -262,7 +317,7 @@ pub fn spawn(state: &Arc<DaemonState>, rt: &Handle, user_id: &str, image_id: &st
     let counted = state.processing.background_pass();
     rt.spawn(async move {
         let _counted = counted;
-        pass::mark_queued(&state, &image_id).await;
+        pass::mark_queued(&state, &image_id, gradient).await;
         let _turn = inner.turn.lock().await;
         match pass::run(&state, &inner.config, &user_id, &image_id).await {
             pass::Outcome::Shown => log::info!("refined {image_id} for {user_id}: now shown"),
@@ -304,7 +359,13 @@ pub fn requeue_unfinished(state: &Arc<DaemonState>, rt: &Handle) {
             .and_then(|r| r.get("state").and_then(|s| s.as_str().map(str::to_string)))
             .is_some_and(|s| s == "queued" || s == "running");
         if unfinished && state.refine.for_user(&image.user_id) {
-            spawn(state, rt, &image.user_id, &image.id);
+            spawn(
+                state,
+                rt,
+                &image.user_id,
+                &image.id,
+                Gradient::asked(&image),
+            );
             queued += 1;
         }
     }

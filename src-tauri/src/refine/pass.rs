@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 
 use super::client::{Client, Error, Seen};
 use super::plan::{self, Header, Plan, Recipe};
-use super::{Config, Progress, Refine, ENGINE, METADATA_KEY, STEPS};
+use super::{Config, Gradient, Progress, Refine, ENGINE, LOOK_KEY, METADATA_KEY, STEPS};
 use crate::commands::hoardfs::resolve_hfs_path;
 use crate::commands::images::get_image_core;
 use crate::crop::CropRect;
@@ -35,15 +35,6 @@ const MASTER_QUALITY: u8 = 95;
 /// Process run, or a composite being drawn) before giving up.
 const SLOT_WAIT: Duration = Duration::from_secs(15 * 60);
 const SLOT_POLL: Duration = Duration::from_millis(250);
-
-/// How much the Suite's gradient removal takes out, by the service's
-/// names. Its full model (a degree-2 polynomial and a local surface) fits
-/// faint extended nebulosity as if it were sky and subtracts it: measured
-/// on three stacks, 18 to 29 percent of the faint signal was left. A
-/// tilted plane, enough for a light-pollution slope, left 34 to 56.
-const GRADIENT: &str = "plane";
-/// What the pass falls back to when the linear half goes wrong.
-const NO_GRADIENT: &str = "off";
 
 /// What the steps of the chain are called in the record.
 const CHAIN: [&str; 4] = [
@@ -120,8 +111,10 @@ pub enum Outcome {
 /// The record of a pass that reached the end of the chain.
 struct Report {
     plan: Plan,
-    /// [`GRADIENT`] or [`NO_GRADIENT`]: what the linear half ran with.
-    gradient: &'static str,
+    /// What the pass was asked to use, and what the linear half ran with
+    /// in the end (`Off` when it went wrong with the other).
+    asked: Gradient,
+    gradient: Gradient,
     warnings: Vec<String>,
     /// The original's blob the chain read.
     source_blob: Option<String>,
@@ -170,6 +163,15 @@ fn update_metadata(
         .map_err(|e| e.to_string())
 }
 
+fn metadata_of(image: &Image) -> Value {
+    image
+        .metadata
+        .as_deref()
+        .and_then(|m| serde_json::from_str::<Value>(m).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -192,11 +194,11 @@ async fn mark(state: &Arc<DaemonState>, image_id: &str, record: Value) {
 }
 
 /// The image is waiting for its turn.
-pub async fn mark_queued(state: &Arc<DaemonState>, image_id: &str) {
+pub async fn mark_queued(state: &Arc<DaemonState>, image_id: &str, gradient: Gradient) {
     mark(
         state,
         image_id,
-        json!({ "state": "queued", "queued_at": now() }),
+        json!({ "state": "queued", "queued_at": now(), "gradient_asked": gradient.as_str() }),
     )
     .await;
 }
@@ -383,9 +385,26 @@ pub fn show(
     store_shown(state, rt, user_id, image, &preview, &thumbnail)?;
     let updated = update_metadata(state, &image.id, true, |root| {
         root.insert("processing".to_string(), shown_record(crop));
+        root.remove(LOOK_KEY);
     })?;
     pictures_changed(state, &updated);
     Ok(updated)
+}
+
+/// The owner asked for a pass by hand: they want to see what it makes, so
+/// an earlier choice of the fast picture no longer holds.
+pub async fn forget_chosen_look(state: &Arc<DaemonState>, image_id: &str) {
+    let (state, image_id) = (state.clone(), image_id.to_string());
+    let done = tokio::task::spawn_blocking(move || {
+        update_metadata(&state, &image_id, false, |root| {
+            root.remove(LOOK_KEY);
+        })
+        .map(|_| ())
+    })
+    .await;
+    if let Ok(Err(e)) = done {
+        log::warn!("refine: could not clear the chosen look: {e}");
+    }
 }
 
 /// Go back to the picture an upload gets. The master stays. Blocking; the
@@ -406,8 +425,10 @@ pub fn show_fast(
     }
     let (preview, thumbnail) = crate::fits_variant::render_default(&source, CropRect::of(image))?;
     store_shown(state, rt, user_id, image, &preview.data, &thumbnail.data)?;
+    // Remembered: a later pass nobody asked for by hand leaves it showing
     let updated = update_metadata(state, &image.id, true, |root| {
         root.remove("processing");
+        root.insert(LOOK_KEY.to_string(), json!("fast"));
     })?;
     pictures_changed(state, &updated);
     Ok(updated)
@@ -415,6 +436,7 @@ pub fn show_fast(
 
 /// The chain on the service: the stack in, the denoised picture out.
 /// Files are named by the caller under `dir`; the caller removes them.
+#[allow(clippy::too_many_arguments)] // one caller; a struct would only rename them
 async fn chain(
     state: &Arc<DaemonState>,
     client: &Client,
@@ -422,21 +444,22 @@ async fn chain(
     dir: &str,
     plan: &Plan,
     source: Vec<u8>,
+    asked: Gradient,
     tracker: &Tracker,
-) -> Result<(image::RgbImage, &'static str, Vec<String>), Error> {
+) -> Result<(image::RgbImage, Gradient, Vec<String>), Error> {
     let name = |file: &str| format!("{dir}/{file}");
     tracker.at("send");
     client.put_file(&name("in.fit"), source).await?;
 
     // Gradient removal fails on a nebula that fills the frame: when the
     // linear half fails or its result looks wrong, once more without it
-    let mut gradient = GRADIENT;
+    let mut gradient = asked;
     loop {
         let mut arguments = json!({
             "recipe": plan.recipe.as_str(),
             "input": name("in.fit"),
             "output": name("lin.fit"),
-            "gradient": gradient,
+            "gradient": gradient.as_str(),
             "stretch": false,
             "denoise": false,
             "overwrite": true,
@@ -451,14 +474,14 @@ async fn chain(
         let seen = |seen: Seen<'_>| tracker.job("calibrate", seen);
         match client.run_job("start_process", arguments, &seen).await {
             Ok(done) if done.warnings.is_empty() => break,
-            Ok(done) if gradient == NO_GRADIENT => {
+            Ok(done) if gradient == Gradient::Off => {
                 return Err(Error::Failed(format!(
                     "the calibrated image looked wrong: {}",
                     done.warnings.join("; ")
                 )))
             }
-            Err(Error::Failed(e)) if gradient == NO_GRADIENT => return Err(Error::Failed(e)),
-            Ok(_) | Err(Error::Failed(_)) => gradient = NO_GRADIENT,
+            Err(Error::Failed(e)) if gradient == Gradient::Off => return Err(Error::Failed(e)),
+            Ok(_) | Err(Error::Failed(_)) => gradient = Gradient::Off,
             Err(e) => return Err(e),
         }
     }
@@ -505,6 +528,7 @@ async fn refine(
     config: &Config,
     user_id: &str,
     image: &Image,
+    asked: Gradient,
     tracker: &Tracker,
 ) -> Result<(image::RgbImage, Report), Error> {
     let path = resolve_hfs_path(image).ok_or_else(|| Error::Failed("no file".to_string()))?;
@@ -534,7 +558,17 @@ async fn refine(
 
     // Named by a random id: nothing of the user or the file leaves here
     let dir = format!("astra/{}", uuid::Uuid::new_v4().simple());
-    let result = chain(state, &config.client, user_id, &dir, &plan, source, tracker).await;
+    let result = chain(
+        state,
+        &config.client,
+        user_id,
+        &dir,
+        &plan,
+        source,
+        asked,
+        tracker,
+    )
+    .await;
     for file in ["in.fit", "lin.fit", "st.fit", "out.fit"] {
         if let Err(e) = config.client.delete_file(&format!("{dir}/{file}")).await {
             log::debug!("refine: {dir}/{file} left on the service: {e}");
@@ -545,6 +579,7 @@ async fn refine(
         picture,
         Report {
             plan,
+            asked,
             gradient,
             warnings,
             source_blob: image.blob_id.clone(),
@@ -591,9 +626,14 @@ fn keep(
     ))
     .map_err(|e| format!("store the refined master: {e}"))?;
 
-    // A picture someone processed here or attached is theirs
-    let untouched =
-        crate::daemon::rendition::processing_info(&image).is_none() || super::is_shown(&image);
+    // A picture someone processed here or attached is theirs, and so is
+    // the fast picture when they chose it over a refined one
+    let chose_fast = metadata_of(&image)
+        .get(LOOK_KEY)
+        .and_then(|l| l.as_str().map(|l| l == "fast"))
+        .unwrap_or(false);
+    let untouched = (crate::daemon::rendition::processing_info(&image).is_none() && !chose_fast)
+        || super::is_shown(&image);
     let crop = CropRect::of(&image);
     if untouched {
         let (preview, thumbnail) = renditions(picture, crop)?;
@@ -607,8 +647,9 @@ fn keep(
         "recipe": report.plan.recipe.as_str(),
         "osc_camera": report.plan.osc_camera,
         "lp_filter": report.plan.lp_filter,
-        "gradient": report.gradient,
-        "gradient_removal": report.gradient != NO_GRADIENT,
+        "gradient": report.gradient.as_str(),
+        "gradient_asked": report.asked.as_str(),
+        "gradient_removal": report.gradient != Gradient::Off,
         "warnings": report.warnings,
         "source_blob": report.source_blob,
         "width": picture.width(),
@@ -655,12 +696,15 @@ pub async fn run(
         .await;
         return Outcome::Skipped(why.to_string());
     }
+    // What the queued record asked for; kept on the running one so a
+    // pass cut short by a restart is queued again with it
+    let asked = Gradient::asked(&image);
     let tracker = Tracker::new(state, image_id);
     tracker.at("send");
     mark(
         state,
         image_id,
-        json!({ "state": "running", "started_at": now() }),
+        json!({ "state": "running", "started_at": now(), "gradient_asked": asked.as_str() }),
     )
     .await;
 
@@ -668,7 +712,7 @@ pub async fn run(
     // that fails is not (the chain has its own second try)
     let mut waits = config.retry_after.iter();
     let refined = loop {
-        match refine(state, config, user_id, &image, &tracker).await {
+        match refine(state, config, user_id, &image, asked, &tracker).await {
             Err(Error::Unreachable(_) | Error::Busy) if waits.len() > 0 => {
                 tracker.set("send", None, true);
                 tokio::time::sleep(*waits.next().expect("one more")).await;

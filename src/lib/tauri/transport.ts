@@ -404,7 +404,11 @@ const WEB_ROUTES = {
   // The refined picture (`@/lib/refine`): queue the pass, and choose
   // which picture is shown. Both answer `{ image }`.
   refine_image: (a: Args) =>
-    json<{ image: Image }>("POST", `/api/images/${a.id}/refine`).then((r) => webThumbnail(r.image)),
+    json<{ image: Image }>(
+      "POST",
+      `/api/images/${a.id}/refine`,
+      a.gradient ? { gradient: a.gradient } : undefined,
+    ).then((r) => webThumbnail(r.image)),
   set_image_look: (a: Args) =>
     json<{ image: Image }>("POST", `/api/images/${a.id}/look`, { look: a.look }).then((r) =>
       webThumbnail(r.image),

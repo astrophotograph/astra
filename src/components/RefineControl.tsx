@@ -1,20 +1,33 @@
 /**
  * The viewer's controls for an image's refined picture (`@/lib/refine`):
- * ask for it, see that it is being made, and switch between it and the
- * picture an upload gets.
+ * ask for it, see that it is being made, switch between it and the
+ * picture an upload gets, and have it made again with another gradient
+ * removal.
  */
 
 import { useEffect, useRef, useState } from "react";
-import { Check, Loader2, Sparkles } from "lucide-react";
+import { Check, ChevronDown, Loader2, RefreshCw, Sparkles } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { imageApi, type Image } from "@/lib/tauri/commands";
-import { problemText, refineView } from "@/lib/refine";
+import {
+  GRADIENTS,
+  problemText,
+  refineView,
+  type Gradient,
+} from "@/lib/refine";
 
 /** How often the image is asked for again while its pass is under way:
  *  often enough that the step in hand and its percent are seen to move. */
@@ -26,6 +39,66 @@ interface Props {
   onPoll: () => unknown;
   /** The picture the image shows changed on the server. */
   onPictureChanged: () => unknown;
+}
+
+/** The gradient removals to refine with. `made` marks the one the picture
+ *  on record was made with. */
+function GradientMenu({
+  title,
+  again,
+  made,
+  disabled,
+  className,
+  onPick,
+}: {
+  title: string;
+  again: boolean;
+  made: Gradient | null;
+  disabled: boolean;
+  className?: string;
+  onPick: (gradient: Gradient) => void;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="outline"
+          size="sm"
+          className={className}
+          disabled={disabled}
+          aria-label={title}
+          title={title}
+        >
+          {again ? (
+            <RefreshCw className="w-4 h-4" />
+          ) : (
+            <ChevronDown className="w-4 h-4" />
+          )}
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-80">
+        <DropdownMenuLabel>{title}</DropdownMenuLabel>
+        {GRADIENTS.map((choice) => (
+          <DropdownMenuItem
+            key={choice.value}
+            className="flex-col items-start gap-0.5"
+            onClick={() => onPick(choice.value)}
+          >
+            <span className="flex items-center gap-2 font-medium">
+              {choice.label}
+              {made === choice.value && (
+                <span className="flex items-center gap-1 text-xs font-normal text-muted-foreground">
+                  <Check className="w-3 h-3" />
+                  current
+                </span>
+              )}
+            </span>
+            <span className="text-xs text-muted-foreground">{choice.hint}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }
 
 export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
@@ -80,8 +153,12 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
       setBusy(false);
     }
   };
-  const refine = () =>
-    run(() => imageApi.refine(image.id), "Could not start refining", false);
+  const refine = (gradient?: Gradient) =>
+    run(
+      () => imageApi.refine(image.id, gradient),
+      "Could not start refining",
+      false,
+    );
   const show = (look: "fast" | "refined") =>
     run(
       () => imageApi.setLook(image.id, look),
@@ -166,19 +243,30 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
 
   if (!view.ready) {
     return (
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={refine}
-        disabled={busy}
-        title={
-          (problem ? `${problem} ` : "") +
-          "Make the refined picture: colours calibrated against a star catalogue, sharpened and denoised. About a minute."
-        }
-      >
-        <Sparkles className="w-4 h-4 mr-2" />
-        {view.state === "failed" ? "Refine again" : "Refine"}
-      </Button>
+      <div className="inline-flex rounded-md" role="group" aria-label="Refine">
+        <Button
+          variant="outline"
+          size="sm"
+          className="rounded-r-none"
+          onClick={() => refine()}
+          disabled={busy}
+          title={
+            (problem ? `${problem} ` : "") +
+            "Make the refined picture: colours calibrated against a star catalogue, sharpened and denoised. About a minute."
+          }
+        >
+          <Sparkles className="w-4 h-4 mr-2" />
+          {view.state === "failed" ? "Refine again" : "Refine"}
+        </Button>
+        <GradientMenu
+          title="Refine with…"
+          again={false}
+          made={null}
+          disabled={busy}
+          className="rounded-l-none border-l-0 px-2"
+          onPick={refine}
+        />
+      </div>
     );
   }
 
@@ -207,7 +295,7 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
         variant={view.look === "refined" ? "default" : "outline"}
         size="sm"
         className={
-          view.look !== "own" ? "rounded-l-none border-l-0" : undefined
+          view.look !== "own" ? "rounded-none border-l-0" : "rounded-r-none"
         }
         onClick={() => show("refined")}
         disabled={busy || view.look === "refined"}
@@ -221,6 +309,14 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
         <Sparkles className="w-4 h-4 mr-2" />
         Refined
       </Button>
+      <GradientMenu
+        title="Refine again with…"
+        again
+        made={view.gradient}
+        disabled={busy}
+        className="rounded-l-none border-l-0 px-2"
+        onPick={refine}
+      />
     </div>
   );
 }

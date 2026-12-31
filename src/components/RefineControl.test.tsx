@@ -7,7 +7,18 @@ import type { Image } from "@/lib/tauri/commands";
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-afterEach(cleanup);
+const refine = vi.fn(async (..._args: unknown[]) => ({}));
+vi.mock("@/lib/tauri/commands", () => ({
+  imageApi: {
+    refine: (...args: unknown[]) => refine(...args),
+    setLook: vi.fn(async () => ({})),
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  refine.mockClear();
+});
 
 const steps = ["send", "calibrate", "sharpen", "stretch", "denoise", "save"];
 
@@ -79,5 +90,47 @@ describe("RefineControl while the pass runs", () => {
     cleanup();
     control(image({ state: "queued" }));
     expect(screen.getByRole("button")).toHaveTextContent("Waiting to refine…");
+  });
+});
+
+describe("RefineControl's choice of gradient removal", () => {
+  /** Open the menu the way a keyboard does (Radix opens on key down). */
+  const open = (name: RegExp) => {
+    const trigger = screen.getByRole("button", { name });
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "Enter" });
+  };
+
+  it("refines with the default on the plain button", async () => {
+    control(image(undefined));
+    fireEvent.click(screen.getByRole("button", { name: "Refine" }));
+    await vi.waitFor(() =>
+      expect(refine).toHaveBeenCalledWith("m42", undefined),
+    );
+  });
+
+  it("offers the three removals before the first pass", async () => {
+    control(image(undefined));
+    open(/Refine with/);
+    const items = await screen.findAllByRole("menuitem");
+    expect(items.map((i) => i.textContent)).toEqual([
+      expect.stringContaining("Gentle gradient removal"),
+      expect.stringContaining("Full gradient removal"),
+      expect.stringContaining("No gradient removal"),
+    ]);
+    fireEvent.click(items[2]);
+    await vi.waitFor(() => expect(refine).toHaveBeenCalledWith("m42", "off"));
+  });
+
+  it("refines again with another one, marking what the picture was made with", async () => {
+    control(image({ state: "done", gradient: "plane" }));
+    // the look switch is still there
+    expect(screen.getByRole("button", { name: "Fast" })).toBeInTheDocument();
+    open(/Refine again with/);
+    const items = await screen.findAllByRole("menuitem");
+    expect(items[0]).toHaveTextContent("current");
+    expect(items[1]).not.toHaveTextContent("current");
+    fireEvent.click(items[1]);
+    await vi.waitFor(() => expect(refine).toHaveBeenCalledWith("m42", "full"));
   });
 });

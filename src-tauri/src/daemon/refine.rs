@@ -1,9 +1,15 @@
 //! The refined picture's two routes (`crate::refine` has the pass).
 //!
 //! `POST /api/images/{id}/refine`: queue the pass for one image now: an
-//! image that was uploaded before the feature was on, or whose pass
-//! failed. Answers 202 with the image; its `metadata.refined.state` is
-//! `queued`, and moves to `running`, then `done`, `failed` or `skipped`.
+//! image that was uploaded before the feature was on, whose pass failed,
+//! or whose refined picture should be made again another way. The body
+//! is optional: `{"gradient": "full" | "plane" | "off"}` says how much
+//! gradient removal takes out (`crate::refine::Gradient`; `plane` when
+//! not given). Answers 202 with the image; its `metadata.refined.state`
+//! is `queued`, and moves to `running`, then `done`, `failed` or
+//! `skipped`. A pass asked for here shows its picture when it ends, also
+//! over a fast picture the owner had chosen (not over one they made in
+//! Process).
 //!
 //! `POST /api/images/{id}/look` with `{"look": "fast" | "refined"}`:
 //! choose which picture the image shows. `refined` draws the Preview and
@@ -19,6 +25,8 @@
 //!   outside Astra, or (for `look: fast`) made by the owner in Process:
 //!   those have their own ways back.
 //! - 422 `not_refinable`: a composite, or not a FITS image.
+//! - 422 `invalid_gradient`: the body is not JSON or names no such
+//!   gradient removal.
 //! - 429: another run of the caller's is in flight.
 
 use std::sync::Arc;
@@ -62,15 +70,41 @@ fn unavailable() -> Response {
     )
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct RefineBody {
+    #[serde(default)]
+    pub gradient: Option<String>,
+}
+
+/// The gradient removal a refine request asks for. No body, or one that
+/// does not say, is the default.
+fn asked_gradient(body: &[u8]) -> Result<refine::Gradient, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(refine::Gradient::default());
+    }
+    let body: RefineBody = serde_json::from_slice(body)
+        .map_err(|e| format!("the body is not what was expected: {e}"))?;
+    match body.gradient.as_deref() {
+        None => Ok(refine::Gradient::default()),
+        Some(name) => refine::Gradient::parse(name)
+            .ok_or_else(|| format!("no such gradient removal: {name} (full, plane or off)")),
+    }
+}
+
 /// `POST /api/images/{id}/refine`.
 pub async fn refine_image(
     State(state): State<Arc<DaemonState>>,
     user: AuthedUser,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !state.refine.for_user(&user.user_id) {
         return unavailable();
     }
+    let gradient = match asked_gradient(&body) {
+        Ok(gradient) => gradient,
+        Err(why) => return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_gradient", &why),
+    };
     let image = match owned_image(&state, &user.user_id, &id).await {
         Ok(image) => image,
         Err(response) => return response,
@@ -79,12 +113,14 @@ pub async fn refine_image(
         return refusal(StatusCode::UNPROCESSABLE_ENTITY, "not_refinable", why);
     }
     // Written here, not only in the task, so the answer already says so
-    refine::pass::mark_queued(&state, &id).await;
+    refine::pass::forget_chosen_look(&state, &id).await;
+    refine::pass::mark_queued(&state, &id, gradient).await;
     refine::spawn(
         &state,
         &tokio::runtime::Handle::current(),
         &user.user_id,
         &id,
+        gradient,
     );
     match owned_image(&state, &user.user_id, &id).await {
         Ok(image) => (
