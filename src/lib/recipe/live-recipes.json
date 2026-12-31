@@ -862,5 +862,416 @@
       ],
       "saturation": 1.4
     }
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.0,
+    "gradient": true,
+    "greenRemoval": 0.3,
+    "name": "highlight protection: a linked view with a shoulder and no curves",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "op": "view",
+          "shadowRule": "quietest",
+          "sigma": 2.0,
+          "view": {
+            "background": 0.25,
+            "channels": [
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "R",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "G",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "B",
+                "mid": 0.2,
+                "white": 0.9
+              }
+            ],
+            "greenRemoval": 0.3,
+            "linked": true,
+            "master": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ],
+            "saturation": 1.4,
+            "shoulder": 0.85
+          }
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": {
+      "background": 0.5,
+      "channels": [
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "R",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "G",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "B",
+          "mid": 0.2,
+          "white": 0.9
+        }
+      ],
+      "greenRemoval": 0.3,
+      "linked": true,
+      "master": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "saturation": 1.4,
+      "shoulder": 0.85
+    }
+  },
+  {
+    "bgPercent": 0.25,
+    "contrast": 1.5,
+    "gradient": true,
+    "greenRemoval": 0.3,
+    "name": "highlight protection with contrast: the contrast step keeps highlights",
+    "recipe": {
+      "autocrop": true,
+      "linkedNormalization": false,
+      "name": "Live stretch",
+      "steps": [
+        {
+          "op": "gradient",
+          "order": 2,
+          "sigma": 2.5
+        },
+        {
+          "op": "view",
+          "shadowRule": "quietest",
+          "sigma": 2.0,
+          "view": {
+            "background": 0.25,
+            "channels": [
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  1.0,
+                  0.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "R",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "G",
+                "mid": 0.2,
+                "white": 0.9
+              },
+              {
+                "auto": false,
+                "black": 0.01,
+                "color": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "curve": [
+                  [
+                    0.0,
+                    0.0
+                  ],
+                  [
+                    1.0,
+                    1.0
+                  ]
+                ],
+                "enabled": true,
+                "id": "B",
+                "mid": 0.2,
+                "white": 0.9
+              }
+            ],
+            "greenRemoval": 0.3,
+            "linked": true,
+            "master": [
+              [
+                0.0,
+                0.0
+              ],
+              [
+                1.0,
+                1.0
+              ]
+            ],
+            "saturation": 1.4,
+            "shoulder": 0.85
+          }
+        },
+        {
+          "amount": 1.5,
+          "keepHighlights": true,
+          "op": "contrast"
+        }
+      ],
+      "version": 1
+    },
+    "saturation": 1.4,
+    "sigma": 2.0,
+    "view": {
+      "background": 0.5,
+      "channels": [
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "R",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "G",
+          "mid": 0.2,
+          "white": 0.9
+        },
+        {
+          "auto": false,
+          "black": 0.01,
+          "color": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "curve": [
+            [
+              0.0,
+              0.0
+            ],
+            [
+              1.0,
+              1.0
+            ]
+          ],
+          "enabled": true,
+          "id": "B",
+          "mid": 0.2,
+          "white": 0.9
+        }
+      ],
+      "greenRemoval": 0.3,
+      "linked": true,
+      "master": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ],
+      "saturation": 1.4,
+      "shoulder": 0.85
+    }
   }
 ]

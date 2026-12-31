@@ -139,6 +139,16 @@ describe("stretchStart", () => {
     });
   });
 
+  it("opens with the run's highlight protection, from a stretch step or a view", () => {
+    const steps = liveStretch.steps.map((s) =>
+      s.op === "stretch" ? { ...s, shoulder: 0.9 } : s,
+    );
+    const start = stretchStart(stored({ ...liveStretch, steps }));
+    expect(start?.values.shoulder).toBe(0.9);
+    expect(start?.complete).toBe(true);
+    expect(stretchStart(stored(liveStretch))?.values.shoulder).toBeUndefined();
+  });
+
   it("reads a missing cosmetic step as its no-op value", () => {
     // green removal 0 and saturation 1 are stored as no step at all
     const r = { ...liveStretch, steps: liveStretch.steps.slice(0, 2) };
@@ -396,10 +406,33 @@ describe("dialogStart", () => {
         colorCalibration: true,
         noiseReduction: 0.5,
         contrast: 1.3,
+        protectHighlights: false,
       },
       complete: true,
       processedAt: null,
     });
+  });
+
+  it("opens with highlight protection when that run's stretch had a shoulder", () => {
+    const steps = dialogRecipe.steps.map((s) =>
+      s.op === "stretch" ? { ...s, shoulder: 0.85 } : s,
+    );
+    const start = dialogStart(stored({ ...dialogRecipe, steps }));
+    expect(start?.values.protectHighlights).toBe(true);
+    expect(start?.complete).toBe(true);
+    // and from the flat summary of such a run
+    expect(
+      dialogStart(
+        meta({
+          engine: "processinator-native",
+          params: {
+            stretchMethod: "statistical",
+            stretchFactor: 0.15,
+            shoulder: 0.85,
+          },
+        }),
+      )?.values.protectHighlights,
+    ).toBe(true);
   });
 
   it("reads absent steps as switched off", () => {
@@ -415,6 +448,7 @@ describe("dialogStart", () => {
       colorCalibration: false,
       noiseReduction: 0,
       contrast: 1,
+      protectHighlights: false,
     });
   });
 
@@ -480,6 +514,7 @@ describe("dialogStart", () => {
       colorCalibration: true,
       noiseReduction: 0.3,
       contrast: 1.5,
+      protectHighlights: false,
     });
     // the live stretch's summary has a stretch factor of 0: not a dialog run
     expect(

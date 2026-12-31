@@ -243,6 +243,8 @@ pub async fn process_fits_image(
         color_calibration: input.color_calibration.unwrap_or(true),
         noise_reduction: input.noise_reduction.unwrap_or(0.0),
         contrast: input.contrast.unwrap_or(1.3),
+        // The desktop command's Python path has no highlight protection
+        protect_highlights: false,
     };
 
     // Create progress channel

@@ -52,7 +52,7 @@
     "react-hook-form": "^7.93.0",
     "react-router-dom": "^7.18.7",
     "sonner": "^2.0.8",
-    "stretchinator": "git+https://code.middlefork.org/astrophotograph/stretchinator#a403e95e6573e9bf372eec3eeb9455f4ca97c994",
+    "stretchinator": "git+https://code.middlefork.org/astrophotograph/stretchinator#277ee3341411173f8d1ba2f991ddecad1250c196",
     "suncalc": "^1.9.0",
     "tailwind-merge": "^3.7.3",
     "zod": "^4.6.7",

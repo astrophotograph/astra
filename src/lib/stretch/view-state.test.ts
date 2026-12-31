@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyStretch,
   computeMtfSolution,
   parseView,
   type LinkedSolverInput,
@@ -18,6 +19,8 @@ import {
   setLinked,
   setLinkedParams,
   setMaster,
+  setShoulder,
+  SHOULDER_DEFAULT,
   startState,
   stretchedHistogram32,
 } from "./view-state";
@@ -318,5 +321,83 @@ describe("the histogram behind a curve", () => {
       1,
     );
     expect(Array.from(lifted)).toEqual([0, 0, 0, 1]);
+  });
+});
+
+describe("highlight protection", () => {
+  it("is off until it is switched on, and is part of the view", () => {
+    const state = startState(colour(), START);
+    expect(state.view.shoulder).toBeUndefined();
+    expect("shoulder" in state.view).toBe(false);
+    const on = setShoulder(state, SHOULDER_DEFAULT);
+    expect(on.view.shoulder).toBe(0.85);
+    // a view stretchinator accepts, so its canvas draws the roll-off
+    expect(parseView(on.view)).toEqual(on.view);
+    const off = setShoulder(on, null);
+    expect(off.view).toEqual(state.view);
+  });
+
+  it("stays inside what a recipe accepts", () => {
+    const state = startState(colour(), START);
+    expect(setShoulder(state, 0.2).view.shoulder).toBe(0.5);
+    expect(setShoulder(state, 1).view.shoulder).toBe(0.99);
+  });
+
+  it("survives the sliders, a switch of mode and new pixels", () => {
+    const solver = colour();
+    let state = setShoulder(startState(solver, START), 0.8);
+    state = setLinkedParams(state, solver, { bgPercent: 0.3 });
+    state = setColour(state, { saturation: 1.5 });
+    state = setLinked(state, solver, false);
+    state = setLinked(state, solver, true);
+    expect(state.view.shoulder).toBe(0.8);
+    // The gradient switch fetches new pixels and starts again from the view
+    const again = startState(solver, {
+      bgPercent: state.bgPercent,
+      sigma: state.sigma,
+      greenRemoval: state.view.greenRemoval,
+      saturation: state.view.saturation,
+      view: state.view,
+    });
+    expect(again.view.shoulder).toBe(0.8);
+  });
+
+  it("opens with the last run's when that was a plain stretch", () => {
+    const state = startState(colour(), { ...START, shoulder: 0.9 });
+    expect(state.view.shoulder).toBe(0.9);
+    // a level no recipe could hold is not opened on
+    expect(
+      startState(colour(), { ...START, shoulder: 0.2 }).view.shoulder,
+    ).toBeUndefined();
+  });
+
+  it("is sent: the view goes with Apply, though there are no curves", () => {
+    const state = startState(colour(), START);
+    expect(isPlain(state.view)).toBe(true);
+    expect(applyRequest(state, true).view).toBeUndefined();
+    const on = setShoulder(state, 0.85);
+    expect(isPlain(on.view)).toBe(false);
+    expect(applyRequest(on, true).view).toEqual(on.view);
+    expect(
+      (applyRequest(on, true).view as { shoulder?: number }).shoulder,
+    ).toBe(0.85);
+  });
+
+  it("shows in the histogram behind a curve", () => {
+    // Samples a strong stretch sends to the very top
+    const plane = new Float32Array(700).fill(0.5);
+    const stretch = { black: 0, white: 1, mid: 0.01 };
+    const plain = stretchedHistogram32(plane, stretch, 20, 1);
+    expect(plain[19]).toBe(1);
+    const rolled = stretchedHistogram32(
+      plane,
+      { ...stretch, shoulder: 0.8 },
+      20,
+      1,
+    );
+    const at = applyStretch(0.5, { ...stretch, shoulder: 0.8 });
+    expect(at).toBeLessThan(0.99);
+    expect(rolled[Math.floor(at * 20)]).toBe(1);
+    expect(Array.from(rolled).filter((v) => v > 0)).toHaveLength(1);
   });
 });

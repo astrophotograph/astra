@@ -117,9 +117,18 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
 
   // The steps right after the stretch that the editor's sliders are: in the
   // order its canvas draws them, each at most once, switched on
+  // The editor's contrast keeps highlights exactly when its stretch
+  // protects them; a contrast step that does otherwise is not the slider's
+  const keeps =
+    (tone.op === "view"
+      ? tone.view.shoulder
+      : tone.op === "stretch"
+        ? tone.shoulder
+        : undefined) !== undefined;
   const fold = (op: "greenRemoval" | "saturation" | "contrast") => {
     const next = after[0];
     if (!next || next.op !== op || !next.enabled) return null;
+    if (next.op === "contrast" && !!next.keepHighlights !== keeps) return null;
     after = after.slice(1);
     return next.amount;
   };
@@ -140,6 +149,7 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
         greenRemoval: tone.view.greenRemoval,
         saturation: tone.view.saturation,
         view: tone.view,
+        shoulder: tone.view.shoulder,
         gradient,
         calibrate,
         contrast,
@@ -165,6 +175,7 @@ export function listFromRecipe(recipe: Recipe): ListStart | null {
       sigma: a.sigma,
       greenRemoval,
       saturation,
+      shoulder: tone.shoulder,
       gradient,
       calibrate,
       contrast,
@@ -203,8 +214,10 @@ export function listStart(
     : null;
 }
 
-/** Whether the four sliders say the whole stretch: linked, no curves. */
-const isPlain = (view: View) => view.linked && !hasCurves(view);
+/** Whether the four sliders say the whole stretch: linked, no curves, no
+ *  highlight protection (a view carries that, as `shoulder`). */
+const isPlain = (view: View) =>
+  view.linked && !hasCurves(view) && view.shoulder === undefined;
 
 /** A step before the stretch as the recipe has it, and where it is from. */
 interface BeforeItem {
@@ -310,7 +323,15 @@ function editorSteps(list: StepList, values: EditorValues): RecipeStep[] {
     }
   }
   if (values.contrast > 1) {
-    steps.push({ op: "contrast", amount: values.contrast, enabled: true });
+    steps.push({
+      op: "contrast",
+      amount: values.contrast,
+      // Over protected highlights, contrast compresses the bright end: the
+      // plain step would clip what the stretch kept, and the canvas draws
+      // it this way too
+      ...(view.shoulder !== undefined ? { keepHighlights: true } : {}),
+      enabled: true,
+    });
   }
   return steps;
 }
@@ -381,9 +402,13 @@ function detail(step: RecipeStep): string {
       return `order ${step.order}, ${step.sigma}σ`;
     case "stretch": {
       const a = step.algorithm;
-      return a.method === "mtf"
-        ? `linked, background ${percent(a.bgPercent)}, shadows ${a.sigma}σ`
-        : a.method;
+      const text =
+        a.method === "mtf"
+          ? `linked, background ${percent(a.bgPercent)}, shadows ${a.sigma}σ`
+          : a.method;
+      return step.shoulder === undefined
+        ? text
+        : `${text}, highlights from ${percent(step.shoulder)}`;
     }
     case "view": {
       const v = step.view;
@@ -393,6 +418,8 @@ function detail(step: RecipeStep): string {
           : "per channel",
       ];
       if (hasCurves(v as View)) parts.push("curves");
+      if (v.shoulder !== undefined)
+        parts.push(`highlights from ${percent(v.shoulder)}`);
       if (v.greenRemoval > 0) parts.push(`SCNR ${percent(v.greenRemoval)}`);
       if (v.saturation !== 1)
         parts.push(`saturation ${v.saturation.toFixed(2)}`);
@@ -401,7 +428,9 @@ function detail(step: RecipeStep): string {
     case "denoise":
       return `${step.scales} scales, threshold ${step.threshold}, ${step.mode}`;
     case "contrast":
-      return step.amount.toFixed(2);
+      return step.keepHighlights
+        ? `${step.amount.toFixed(2)}, keeps highlights`
+        : step.amount.toFixed(2);
     case "starReduction":
       return `threshold ${step.threshold}`;
     case "greenRemoval":
@@ -564,9 +593,11 @@ function resplit(
   steps: RecipeStep[],
 ): ListEdit {
   let after = steps;
+  const keeps = values.view.shoulder !== undefined;
   const fold = (op: "greenRemoval" | "saturation" | "contrast") => {
     const next = after[0];
     if (!next || next.op !== op || !next.enabled) return null;
+    if (next.op === "contrast" && !!next.keepHighlights !== keeps) return null;
     after = after.slice(1);
     return next.amount;
   };

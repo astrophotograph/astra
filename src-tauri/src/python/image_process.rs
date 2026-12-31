@@ -40,6 +40,11 @@ pub struct ProcessingParams {
     pub noise_reduction: f64,
     /// Contrast adjustment (1.0=none, 1.3=Seestar-like, 1.5=moderate, 2.0=strong)
     pub contrast: f64,
+    /// Highlight protection: roll the stretch off above
+    /// `processing::HIGHLIGHT_SHOULDER` so a bright core keeps its structure
+    /// (the native pipeline's statistical stretch only).
+    #[serde(default)]
+    pub protect_highlights: bool,
 }
 
 impl Default for ProcessingParams {
@@ -53,6 +58,7 @@ impl Default for ProcessingParams {
             color_calibration: true,
             noise_reduction: 0.0,
             contrast: 1.3,
+            protect_highlights: false,
         }
     }
 }

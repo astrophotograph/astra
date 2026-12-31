@@ -1270,6 +1270,7 @@ export default function ImageViewerPage() {
                       gradient: lastStretch.values.gradient,
                       calibrate: webStretch?.values.calibrate,
                       contrast: lastStretch.values.contrast,
+                      shoulder: lastStretch.values.shoulder,
                     }
                   : undefined
               }

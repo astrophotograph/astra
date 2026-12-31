@@ -195,6 +195,7 @@ pub fn default_view(channels: &[String], palette: Palette) -> View {
         // the green excess out, the usual first move on an SHO image.
         green_removal: if palette == Palette::Sho { 0.5 } else { 0.0 },
         background: DEFAULT_BACKGROUND,
+        shoulder: None,
     }
 }
 

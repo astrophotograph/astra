@@ -92,6 +92,10 @@ export function ProcessForm({
   const [colorCalibration, setColorCalibration] = useState(true);
   const [noiseReduction, setNoiseReduction] = useState(0);
   const [contrast, setContrast] = useState(1.3);
+  const [protectHighlights, setProtectHighlights] = useState(false);
+  // Only the statistical stretch ends in the midtone step the protection
+  // rolls off; arcsinh and log compress highlights in their own way
+  const canProtect = stretchMethod === "statistical";
 
   // UI state
   const [isProcessing, setIsProcessing] = useState(false);
@@ -170,6 +174,7 @@ export function ProcessForm({
     setColorCalibration(true);
     setNoiseReduction(0);
     setContrast(1.3);
+    setProtectHighlights(false);
     setFromLast(false);
   }, [currentTargetType]);
 
@@ -194,6 +199,7 @@ export function ProcessForm({
     setColorCalibration(v.colorCalibration);
     setNoiseReduction(v.noiseReduction);
     setContrast(v.contrast);
+    setProtectHighlights(v.protectHighlights);
     setFromLast(true);
     // lastUsed is read when the form opens; a new object for the same
     // image must not reset a form the user is editing
@@ -262,6 +268,7 @@ export function ProcessForm({
         colorCalibration,
         noiseReduction,
         contrast,
+        ...(protectHighlights && canProtect ? { protectHighlights: true } : {}),
         ...(parent ? { parent } : {}),
       };
 
@@ -427,6 +434,23 @@ export function ProcessForm({
           <p className="text-xs text-muted-foreground">
             Adjust image contrast (1.3x matches Seestar output)
           </p>
+        </div>
+
+        <div className="flex items-center justify-between">
+          <div className="space-y-0.5">
+            <Label htmlFor="protect-highlights">Protect Highlights</Label>
+            <p className="text-xs text-muted-foreground">
+              {canProtect
+                ? "Keep structure and stars in a bright core instead of letting it run to white"
+                : "For the statistical stretch; this one compresses highlights its own way"}
+            </p>
+          </div>
+          <Switch
+            id="protect-highlights"
+            checked={protectHighlights && canProtect}
+            onCheckedChange={setProtectHighlights}
+            disabled={!canProtect}
+          />
         </div>
 
         <h4 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">

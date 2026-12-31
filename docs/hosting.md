@@ -742,6 +742,45 @@ as always; the run stretches the whole frame and the crop is cut from the
 result, as a pass does. A stretch solved from the background of the
 cropped frame can differ slightly from one solved from the whole frame.
 
+### Highlight protection (keeping structure in a bright core)
+
+A strong stretch gives the bright end almost no room: on the M42 test
+stack a sample at 3% of the range already comes out near 0.99, so the
+core looks blown though only one small patch of it is saturated in the
+data. Two things, off unless asked for, keep it:
+
+- **`shoulder`** (0.5 to 0.99) on a recipe's `stretch` step (MTF and
+  statistical; arcsinh, log and linear ignore it) or in a `view`: the
+  output level above which the stretch leaves the midtones function for a
+  logarithmic roll-off that joins it with the same slope and reaches white
+  only at the white point. Below the level nothing changes. Lower protects
+  more and turns the bright nebula body flatter and greyer; 0.85 is where
+  the editor's switch starts and what the Process form uses
+  (`processing::HIGHLIGHT_SHOULDER`).
+- **`keepHighlights: true`** on a `contrast` step: above the picture's
+  mean the step compresses toward white instead of clipping. Plain
+  contrast clips everything above `mean + (1 - mean) / amount`; with a
+  dark sky that is most of a bright nebula, and it is what blows the core
+  with the Process form's default contrast of 1.3. A contrast step after
+  a protected stretch gets this from the editor, the form and the
+  builders (`processing::with_contrast`).
+
+Where it is set: the stretch editor's **Protect highlights** switch and
+slider (the view's `shoulder`; the live preview draws it, and the run is
+then a `view` step even without curves), and the Process form's
+**Protect Highlights** switch (`protectHighlights` in the body of
+`POST /api/images/{id}/process`, for the statistical stretch). The run's
+summary (`metadata.processing.params`) carries `shoulder` when one was
+used. The refined pass does not use it yet.
+
+The arithmetic lives in processinator (`view::shoulder_for`,
+`enhance::contrast_with`) and, for the preview, in stretchinator
+(`shoulderFor`, `applyContrast`); the two are pinned to the same
+fixtures. On the M42 stack, pure-white pixels in the picture (the stack
+has 2,167 saturated in every channel): live stretch 2,647 without and
+1,598 with the switch at 85%; Process form defaults 51,007 without and
+1,844 with.
+
 ## Plate solving (tetra3)
 
 The daemon solves with the native tetra3 solver when a database exists at

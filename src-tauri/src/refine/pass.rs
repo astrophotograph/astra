@@ -298,6 +298,8 @@ fn stretch_calibrated(linear: &[u8]) -> Result<Vec<u8>, String> {
             algorithm: STRETCH,
             autocrop: false,
             pre_normalized: true,
+            // Highlight protection in the pass is its own decision, not made yet
+            shoulder: None,
         },
     );
     write_fits_bytes(&stretched)

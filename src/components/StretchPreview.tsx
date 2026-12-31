@@ -53,6 +53,10 @@ import {
   resetCurves,
   setChannel,
   setColour,
+  setShoulder,
+  SHOULDER_DEFAULT,
+  SHOULDER_HIGH,
+  SHOULDER_LOW,
   setLinked,
   setLinkedParams,
   setMaster,
@@ -86,6 +90,9 @@ interface StretchPreviewProps {
     calibrate?: boolean;
     /** That run's contrast; absent or 1 means none. */
     contrast?: number;
+    /** That run's highlight protection, when its stretch was a plain one
+     *  (a view carries its own); absent means none. */
+    shoulder?: number;
   };
   /** Web: the recipe's steps the editor carries around its own (colour
    *  calibration, noise reduction, a switched-off step...). With it the
@@ -213,6 +220,7 @@ export function StretchPreview({
               greenRemoval: current.view.greenRemoval,
               saturation: current.view.saturation,
               view: current.view,
+              shoulder: current.view.shoulder,
             }),
           );
         } else {
@@ -226,6 +234,7 @@ export function StretchPreview({
               greenRemoval: colour.greenRemoval,
               saturation: colour.saturation,
               view: start.lastUsed?.view,
+              shoulder: start.lastUsed?.shoulder,
             }),
           );
         }
@@ -251,10 +260,20 @@ export function StretchPreview({
     const index = state!.view.channels.findIndex((ch) => ch.id === channel.id);
     const plane = payload.planes[index];
     if (!(plane instanceof Float32Array)) return null;
-    return stretchedHistogram32(plane, channel);
+    return stretchedHistogram32(plane, {
+      ...channel,
+      shoulder: state!.view.shoulder,
+    });
     // Only the numbers that shape the histogram, not the curve being dragged
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [payload, channel?.id, channel?.black, channel?.white, channel?.mid]);
+  }, [
+    payload,
+    channel?.id,
+    channel?.black,
+    channel?.white,
+    channel?.mid,
+    state?.view.shoulder,
+  ]);
 
   const update = (change: (s: LiveState) => LiveState) =>
     setState((s) => (s ? change(s) : s));
@@ -348,6 +367,7 @@ export function StretchPreview({
             view={state.view}
             planes={planes}
             contrast={contrast}
+            contrastKeepsHighlights={state.view.shoulder !== undefined}
             onError={(message) => onUnavailableRef.current(message)}
             className="w-full max-h-[70vh]"
             style={{ aspectRatio: `${payload.width} / ${payload.height}` }}
@@ -602,6 +622,42 @@ export function StretchPreview({
             />
           </Row>
 
+          <Row
+            label={
+              view?.shoulder === undefined
+                ? "Protect highlights"
+                : `Highlights from ${(view.shoulder * 100).toFixed(0)}%`
+            }
+          >
+            <Switch
+              checked={view?.shoulder !== undefined}
+              onCheckedChange={(on) =>
+                update((s) => setShoulder(s, on ? SHOULDER_DEFAULT : null))
+              }
+              disabled={disabled}
+              aria-label="Protect highlights"
+            />
+            {view?.shoulder === undefined ? (
+              <span className="text-xs text-muted-foreground">
+                Off: the brightest parts run to white. Switch on to keep
+                structure and stars in a bright core.
+              </span>
+            ) : (
+              // Further right protects more: the roll-off starts lower
+              <Slider
+                value={[SHOULDER_HIGH - view.shoulder]}
+                min={0}
+                max={SHOULDER_HIGH - SHOULDER_LOW}
+                step={0.01}
+                disabled={disabled}
+                aria-label="Highlight protection strength"
+                onValueChange={([v]) =>
+                  update((s) => setShoulder(s, round2(SHOULDER_HIGH - v)))
+                }
+              />
+            )}
+          </Row>
+
           <Row label="Remove gradient">
             <Switch
               checked={gradient}
@@ -725,6 +781,9 @@ export function StretchPreview({
     </div>
   );
 }
+
+/** A level to two decimals, so a recipe holds 0.85 and not 0.8499999. */
+const round2 = (v: number) => Math.round(v * 100) / 100;
 
 function Row({
   label,

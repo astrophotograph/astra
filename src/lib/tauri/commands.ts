@@ -1144,6 +1144,9 @@ export interface ProcessImageInput {
   noiseReduction?: number;
   /** Contrast adjustment (optional, defaults to 1.3 for Seestar-like output) */
   contrast?: number;
+  /** Web only: roll the stretch off in the highlights so a bright core
+   *  keeps its structure (the statistical stretch); off when not given. */
+  protectHighlights?: boolean;
   /** Web only: the version of the picture this run was tweaked from
    *  (`@/lib/versions`); the default version when not given. */
   parent?: string;

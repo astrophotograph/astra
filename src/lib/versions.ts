@@ -98,10 +98,35 @@ export function recipeSummary(recipe: Recipe): string {
     .filter((step) => !("enabled" in step) || step.enabled !== false)
     .map((step) => {
       switch (step.op) {
-        case "stretch":
-          return `${step.algorithm.method === "mtf" ? "MTF" : step.algorithm.method} stretch`;
-        case "view":
-          return "stretch with curves";
+        case "stretch": {
+          const name = `${step.algorithm.method === "mtf" ? "MTF" : step.algorithm.method} stretch`;
+          return step.shoulder === undefined
+            ? name
+            : `${name}, highlights protected`;
+        }
+        case "view": {
+          // A view with nothing but a shoulder is the plain linked stretch
+          // with its highlights protected, not "curves"
+          const bent = [
+            step.view.master,
+            ...step.view.channels.map((c) => c.curve),
+          ].some(
+            (curve) =>
+              curve.length !== 2 ||
+              curve[0][0] !== 0 ||
+              curve[0][1] !== 0 ||
+              curve[1][0] !== 1 ||
+              curve[1][1] !== 1,
+          );
+          const name = bent
+            ? "stretch with curves"
+            : step.view.linked
+              ? "MTF stretch"
+              : "stretch per channel";
+          return step.view.shoulder === undefined
+            ? name
+            : `${name}, highlights protected`;
+        }
         case "gradient":
           return "gradient removal";
         case "saturation":

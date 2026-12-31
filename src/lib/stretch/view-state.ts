@@ -25,6 +25,7 @@ import {
   parseView,
   solutionToStretches,
   solverInput,
+  stretcher,
   type ChannelSettings,
   type Curve,
   type DisplayPayload,
@@ -147,6 +148,9 @@ export interface StartOptions {
   /** A stored view to open on (from the image's last run); ignored when it
    *  is not a view for this image's channels. */
   view?: unknown;
+  /** Highlight protection to open with, when no stored view says: the
+   *  `shoulder` of the last run's plain stretch. */
+  shoulder?: number;
 }
 
 /** Whether `view` is a view of exactly these channels. */
@@ -187,10 +191,36 @@ export function startState(
         saturation: options.saturation,
         greenRemoval: options.greenRemoval,
         background: options.bgPercent,
+        ...(validShoulder(options.shoulder)
+          ? { shoulder: options.shoulder }
+          : {}),
       },
     },
     solver,
   );
+}
+
+/** The highest and lowest levels the editor's highlight slider reaches. */
+export const SHOULDER_HIGH = 0.95;
+export const SHOULDER_LOW = 0.6;
+/** Where "Protect highlights" starts when it is switched on. */
+export const SHOULDER_DEFAULT = 0.85;
+
+const validShoulder = (level: number | undefined): level is number =>
+  level !== undefined && level >= 0.5 && level <= 0.99;
+
+/**
+ * Highlight protection: above the output level `level` the stretch rolls
+ * off logarithmically (stretchinator's `shoulderFor`), so a bright core
+ * keeps its structure and stars instead of running into white. Lower
+ * protects more and flattens the bright parts more. `null` switches it off.
+ * It is part of the view, so the canvas draws it and the run applies it.
+ */
+export function setShoulder(state: LiveState, level: number | null): LiveState {
+  const view = { ...state.view };
+  if (level === null) delete view.shoulder;
+  else view.shoulder = clamp(level, 0.5, 0.99);
+  return { ...state, view };
 }
 
 /** Moves the background or sigma slider. In per-channel mode the numbers
@@ -296,7 +326,7 @@ export function hasCurves(view: View): boolean {
  * made.
  */
 export function isPlain(view: View): boolean {
-  return view.linked && !hasCurves(view);
+  return view.linked && !hasCurves(view) && view.shoulder === undefined;
 }
 
 /** What Apply sends for this state. */
@@ -331,18 +361,16 @@ export function stretchedHistogram32(
   stride = 7,
 ): Float32Array {
   const counts = new Float32Array(bins);
-  const range = Math.max(stretch.white - stretch.black, 1e-6);
-  const m = stretch.mid;
+  // The stretch as the canvas draws it, highlight roll-off included
+  const curve = stretcher({
+    ...stretch,
+    white: Math.max(stretch.white, stretch.black + 1e-6),
+  });
   for (let i = 0; i < plane.length; i += stride) {
-    const x = clamp((plane[i] - stretch.black) / range, 0, 1);
-    // The midtone transfer function, as stretchinator's `mtf`
-    let v = x;
-    if (x > 0 && x < 1 && m !== 0.5) {
-      const denom = (2 * m - 1) * x - m;
-      if (Math.abs(denom) >= 1e-10) v = ((m - 1) * x) / denom;
-    }
+    const v = curve(plane[i]);
     counts[Math.min(bins - 1, Math.floor(v * bins))]++;
   }
+  // Log scale, so the faint tail shows next to the background peak
   let max = 0;
   for (let i = 0; i < bins; i++) {
     counts[i] = Math.log1p(counts[i]);

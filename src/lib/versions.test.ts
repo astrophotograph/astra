@@ -111,6 +111,66 @@ describe("what a version is called", () => {
     );
   });
 
+  it("says when a stretch protects its highlights", () => {
+    const stretch = {
+      op: "stretch",
+      algorithm: { method: "mtf", bgPercent: 0.15, sigma: 3, linked: true },
+    };
+    const channel = (id: string, color: number[]) => ({
+      id,
+      enabled: true,
+      color,
+      auto: false,
+      black: 0,
+      white: 1,
+      mid: 0.1,
+      curve: [
+        [0, 0],
+        [1, 1],
+      ],
+    });
+    const view = {
+      channels: [
+        channel("R", [1, 0, 0]),
+        channel("G", [0, 1, 0]),
+        channel("B", [0, 0, 1]),
+      ],
+      linked: true,
+      master: [
+        [0, 0],
+        [1, 1],
+      ],
+      saturation: 1,
+      greenRemoval: 0,
+      background: 0.15,
+    };
+    const summary = (steps: unknown[]) =>
+      recipeSummary(parseRecipe({ version: 1, steps })!);
+    expect(summary([{ ...stretch, shoulder: 0.85 }])).toBe(
+      "MTF stretch, highlights protected",
+    );
+    // What the editor stores: a view with a shoulder and no curves
+    expect(summary([{ op: "view", view: { ...view, shoulder: 0.85 } }])).toBe(
+      "MTF stretch, highlights protected",
+    );
+    expect(summary([{ op: "view", view }])).toBe("MTF stretch");
+    expect(
+      summary([
+        {
+          op: "view",
+          view: {
+            ...view,
+            master: [
+              [0, 0],
+              [0.5, 0.6],
+              [1, 1],
+            ],
+          },
+        },
+      ]),
+    ).toBe("Stretch with curves");
+  });
+
   it("says how each kind was made", () => {
     expect(versionSummary(parseVersion(version())!)).toBe(
       "Gradient removal, MTF stretch, green removal 0.5, saturation 1.25",

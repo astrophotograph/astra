@@ -235,7 +235,15 @@ pub struct AppliedParams {
     pub green_removal: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saturation: Option<f64>,
+    /// Highlight protection: the output level above which the stretch
+    /// rolled off (a stretch step's or a view's `shoulder`). Absent: none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shoulder: Option<f64>,
 }
+
+/// Where the Process form's "Protect highlights" starts the roll-off: the
+/// level the live stretch editor's switch starts at (`SHOULDER_DEFAULT`).
+pub const HIGHLIGHT_SHOULDER: f64 = 0.85;
 
 /// Output of a native processing run.
 pub struct ProcessedImage {
@@ -363,11 +371,36 @@ pub fn stretch_recipe(
 /// removal and saturation, which is the batch pipeline's order and not what
 /// the editor showed. At or below 1, or absent, there is no step, as the
 /// library skips contrast there.
+///
+/// Over a stretch that protects its highlights (a `shoulder`) the step
+/// keeps them too: plain contrast clips everything above
+/// `mean + (1 - mean) / amount`, which is most of what the shoulder kept.
+/// The editor's canvas draws it the same way.
 fn with_contrast(mut recipe: Recipe, contrast: Option<f64>) -> Recipe {
     if let Some(amount) = contrast.filter(|c| *c > 1.0) {
-        recipe.steps.push(StepOp::Contrast { amount }.into());
+        let keep_highlights = protects_highlights(&recipe);
+        recipe.steps.push(
+            StepOp::Contrast {
+                amount,
+                keep_highlights,
+            }
+            .into(),
+        );
     }
     recipe
+}
+
+/// Whether the recipe's stretch rolls its highlights off.
+fn protects_highlights(recipe: &Recipe) -> bool {
+    recipe
+        .steps
+        .iter()
+        .filter(|s| s.enabled)
+        .any(|s| match &s.op {
+            StepOp::Stretch { shoulder, .. } => shoulder.is_some(),
+            StepOp::View { view, .. } => view.shoulder.is_some(),
+            _ => false,
+        })
 }
 
 /// The recipe for the live stretch editor when it has done more than its
@@ -484,15 +517,21 @@ pub fn applied_from_recipe(recipe: &Recipe, target_type: &str) -> AppliedParams 
         sigma: None,
         green_removal: None,
         saturation: None,
+        shoulder: None,
     };
     for step in recipe.steps.iter().filter(|s| s.enabled) {
         match &step.op {
             StepOp::Gradient { .. } => applied.background_removal = true,
             StepOp::ColorCalibrate {} => applied.color_calibration = true,
-            StepOp::Stretch { algorithm, .. } => match *algorithm {
+            StepOp::Stretch {
+                algorithm,
+                shoulder,
+                ..
+            } => match *algorithm {
                 StretchAlgorithm::Mtf {
                     bg_percent, sigma, ..
                 } => {
+                    applied.shoulder = *shoulder;
                     applied.stretch_method = "mtf".to_string();
                     applied.bg_percent = Some(bg_percent);
                     applied.sigma = Some(sigma);
@@ -506,6 +545,7 @@ pub fn applied_from_recipe(recipe: &Recipe, target_type: &str) -> AppliedParams 
                     applied.stretch_factor = factor;
                 }
                 StretchAlgorithm::Statistical { target_median, .. } => {
+                    applied.shoulder = *shoulder;
                     applied.stretch_method = "statistical".to_string();
                     applied.stretch_factor = target_median;
                 }
@@ -520,12 +560,13 @@ pub fn applied_from_recipe(recipe: &Recipe, target_type: &str) -> AppliedParams 
                 }
                 applied.green_removal = Some(view.green_removal);
                 applied.saturation = Some(view.saturation);
+                applied.shoulder = view.shoulder;
             }
             // The inverse of `pipeline_config`'s strength-to-threshold map
             StepOp::Denoise { threshold, .. } => {
                 applied.noise_reduction = ((threshold - 2.0) / 3.0).clamp(0.0, 1.0)
             }
-            StepOp::Contrast { amount } => applied.contrast = *amount,
+            StepOp::Contrast { amount, .. } => applied.contrast = *amount,
             StepOp::StarReduction { .. } => applied.star_reduction = true,
             StepOp::GreenRemoval { amount } => applied.green_removal = Some(*amount),
             StepOp::Saturation { amount } => applied.saturation = Some(*amount),
@@ -595,10 +636,27 @@ pub fn params_recipe(
     let star_reduction = params.star_reduction || default_star_reduction;
 
     let config = pipeline_config(params, stretch_factor, star_reduction);
-    let recipe = Recipe {
+    let mut recipe = Recipe {
         name: Some(format!("Processing ({})", target.as_str())),
         ..Recipe::from_config(&config)
     };
+    // Highlight protection is a property of the stretch step. Only the
+    // statistical stretch ends in the midtone function it rolls off; on the
+    // others the switch is not offered and would do nothing
+    let shoulder = (params.protect_highlights
+        && matches!(config.stretch, StretchAlgorithm::Statistical { .. }))
+    .then_some(HIGHLIGHT_SHOULDER);
+    for step in &mut recipe.steps {
+        match &mut step.op {
+            StepOp::Stretch { shoulder: at, .. } => *at = shoulder,
+            // The form's contrast (1.3 by default) would clip the bright
+            // end again: on M42 it is what blows the whole nebula
+            StepOp::Contrast {
+                keep_highlights, ..
+            } => *keep_highlights = shoulder.is_some(),
+            _ => {}
+        }
+    }
     let applied = AppliedParams {
         target_type: target.as_str().to_string(),
         stretch_method: params.stretch_method.clone(),
@@ -612,6 +670,7 @@ pub fn params_recipe(
         sigma: None,
         green_removal: None,
         saturation: None,
+        shoulder,
     };
     (recipe, applied)
 }
@@ -704,6 +763,9 @@ mod tests {
         };
         let straight = serde_json::json!([[0.0, 0.0], [1.0, 1.0]]);
         let lifted = serde_json::json!([[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]);
+        // Highlight protection alone makes a view: the four sliders cannot say it
+        let mut protected = view(true, straight.clone());
+        protected["shoulder"] = serde_json::json!(0.85);
         // name, bgPercent, sigma, greenRemoval, saturation, gradient, contrast, view
         #[allow(clippy::type_complexity)]
         let table: Vec<(
@@ -769,6 +831,26 @@ mod tests {
                 false,
                 1.35,
                 Some(view(true, lifted)),
+            ),
+            (
+                "highlight protection: a linked view with a shoulder and no curves",
+                0.25,
+                2.0,
+                0.3,
+                1.4,
+                true,
+                1.0,
+                Some(protected.clone()),
+            ),
+            (
+                "highlight protection with contrast: the contrast step keeps highlights",
+                0.25,
+                2.0,
+                0.3,
+                1.4,
+                true,
+                1.5,
+                Some(protected),
             ),
         ];
         let cases: Vec<serde_json::Value> = table
@@ -914,6 +996,142 @@ mod tests {
         let path = dir.path().join("test.fits");
         processinator::write_fits(&field.data, &path).unwrap();
         std::fs::read(&path).unwrap()
+    }
+
+    /// A frame with a bright core far above the sky: a smooth ramp, the
+    /// kind a strong stretch runs into white.
+    fn core_fits() -> Vec<u8> {
+        let (w, h) = (240, 200);
+        let mut rng: u64 = 7;
+        let mut noise = move || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 33) as f64) / (1u64 << 31) as f64 - 0.5
+        };
+        let mut plane = |gain: f64| -> Vec<f64> {
+            let mut data: Vec<f64> = (0..w * h).map(|_| 100.0 + 20.0 * noise()).collect();
+            for y in 70..130 {
+                for x in 90..150 {
+                    data[y * w + x] = gain * (2000.0 + 58000.0 * (x - 90) as f64 / 59.0);
+                }
+            }
+            data
+        };
+        let image = processinator::Image::new_rgb(w, h, [plane(1.0), plane(0.8), plane(0.6)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.fits");
+        processinator::write_fits(&image, &path).unwrap();
+        std::fs::read(&path).unwrap()
+    }
+
+    /// How many different levels the core has across its width in a
+    /// picture: what "structure in the core" comes to.
+    fn core_levels(picture: &image::RgbImage) -> usize {
+        let (w, h) = picture.dimensions();
+        let y = h / 2;
+        let levels: std::collections::BTreeSet<u8> = (w * 94 / 240..w * 148 / 240)
+            .map(|x| picture.get_pixel(x, y).0[0])
+            .collect();
+        levels.len()
+    }
+
+    #[test]
+    fn the_forms_highlight_switch_is_a_shoulder_on_the_stretch_step() {
+        use serde_json::json;
+        // The form's defaults but for the gradient: contrast 1.3 included
+        let plain = ProcessingParams {
+            background_removal: false,
+            ..ProcessingParams::default()
+        };
+        let protected = ProcessingParams {
+            protect_highlights: true,
+            ..plain.clone()
+        };
+        let off = process_fits_bytes(core_fits(), &plain, None, None).unwrap();
+        let on = process_fits_bytes(core_fits(), &protected, None, None).unwrap();
+
+        let shoulder = |recipe: &Recipe| {
+            recipe.steps.iter().find_map(|s| match &s.op {
+                StepOp::Stretch { shoulder, .. } => Some(*shoulder),
+                _ => None,
+            })
+        };
+        assert_eq!(shoulder(&off.recipe), Some(None));
+        assert_eq!(shoulder(&on.recipe), Some(Some(HIGHLIGHT_SHOULDER)));
+        assert_eq!(off.applied.shoulder, None);
+        assert_eq!(on.applied.shoulder, Some(HIGHLIGHT_SHOULDER));
+        // and the form's contrast step keeps what the stretch kept
+        let keeps = |recipe: &Recipe| {
+            recipe.steps.iter().find_map(|s| match &s.op {
+                StepOp::Contrast {
+                    keep_highlights, ..
+                } => Some(*keep_highlights),
+                _ => None,
+            })
+        };
+        assert_eq!(keeps(&off.recipe), Some(false));
+        assert_eq!(keeps(&on.recipe), Some(true));
+        // a run without it is stored as it always was
+        let stored = serde_json::to_value(&off.recipe).unwrap().to_string();
+        assert!(!stored.contains("shoulder") && !stored.contains("keepHighlights"));
+        let summary = serde_json::to_value(&off.applied).unwrap();
+        assert!(summary.get("shoulder").is_none());
+        assert_eq!(
+            serde_json::to_value(&on.applied).unwrap()["shoulder"],
+            json!(HIGHLIGHT_SHOULDER)
+        );
+
+        // The core: nearly one level without (the contrast step alone
+        // sends it to white), a ramp with
+        let (flat, ramp) = (core_levels(&off.full), core_levels(&on.full));
+        assert!(flat <= 2, "the plain run left {flat} levels in the core");
+        assert!(ramp >= flat + 5, "protected: {ramp} levels against {flat}");
+
+        // and the stored recipe gives the same picture again
+        let again = recipe_fits_bytes(core_fits(), on.recipe.clone(), None).unwrap();
+        assert_eq!(on.preview_jpeg, again.preview_jpeg);
+
+        // A stretch with no midtone step has nothing to roll off: the
+        // switch is not written into its recipe
+        let arcsinh = ProcessingParams {
+            stretch_method: "arcsinh".to_string(),
+            ..protected.clone()
+        };
+        let out = process_fits_bytes(core_fits(), &arcsinh, None, None).unwrap();
+        assert_eq!(shoulder(&out.recipe), Some(None));
+        assert_eq!(out.applied.shoulder, None);
+    }
+
+    #[test]
+    fn a_views_shoulder_runs_and_is_summarised() {
+        use serde_json::json;
+        let view = |shoulder: Option<f64>| -> View {
+            let ch = |id: &str, color: [f64; 3]| {
+                json!({ "id": id, "enabled": true, "color": color, "auto": false,
+                        "black": 0.0, "white": 1.0, "mid": 0.5, "curve": [[0, 0], [1, 1]] })
+            };
+            let mut v = json!({
+                "channels": [ch("R", [1.0, 0.0, 0.0]), ch("G", [0.0, 1.0, 0.0]), ch("B", [0.0, 0.0, 1.0])],
+                "linked": true, "master": [[0, 0], [1, 1]],
+                "saturation": 1.0, "greenRemoval": 0.0, "background": 0.15
+            });
+            if let Some(level) = shoulder {
+                v["shoulder"] = json!(level);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let run = |shoulder| {
+            let recipe = view_recipe(0.15, 3.0, view(shoulder), false, None).unwrap();
+            recipe_fits_bytes(core_fits(), recipe, None).unwrap()
+        };
+        let (off, on) = (run(None), run(Some(0.8)));
+        assert_eq!(off.applied.shoulder, None);
+        assert_eq!(on.applied.shoulder, Some(0.8));
+        assert!(core_levels(&on.full) >= core_levels(&off.full) + 4);
+        // a level the stretch cannot take is refused, with the step named
+        let err = view_recipe(0.15, 3.0, view(Some(0.3)), false, None).unwrap_err();
+        assert!(err.to_string().contains("view.shoulder"), "{err}");
     }
 
     /// The point of storing the recipe: running the stored one again gives

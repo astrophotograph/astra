@@ -180,6 +180,7 @@ impl FitsVariantGenerator {
                     sigma: self.params.sigma,
                     linked: true,
                 },
+                shoulder: None,
                 autocrop: false,
                 pre_normalized: false,
             },

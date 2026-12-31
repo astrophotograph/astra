@@ -121,9 +121,22 @@
           { "op": "saturation", "amount": 1.00 }
         ]
       }
+    },
+    {
+      "name": "highlight protection: a stretch with a shoulder",
+      "recipe": {
+        "version": 1,
+        "steps": [
+          { "op": "gradient" },
+          { "op": "stretch", "algorithm": { "method": "mtf", "bgPercent": 0.15, "sigma": 3.0, "linked": true }, "shoulder": 0.85 },
+          { "op": "contrast", "amount": 1.3, "keepHighlights": true }
+        ]
+      }
     }
   ],
   "invalid": [
+    { "name": "keepHighlights is a switch", "error": "invalid type", "recipe": { "version": 1, "steps": [{ "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } }, { "op": "contrast", "amount": 1.3, "keepHighlights": 0.5 }] } },
+    { "name": "a shoulder in the lower half", "error": "step 0 (stretch): shoulder must be between 0.5 and 0.99, not 0.3", "recipe": { "version": 1, "steps": [{ "op": "stretch", "algorithm": { "method": "mtf", "bgPercent": 0.15, "sigma": 3.0, "linked": true }, "shoulder": 0.3 }] } },
     { "name": "no version", "error": "version", "recipe": { "steps": [{ "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } }] } },
     { "name": "a later version", "error": "version 2 is not supported", "recipe": { "version": 2, "steps": [{ "op": "stretch", "algorithm": { "method": "arcsinh", "factor": 0.1 } }] } },
     { "name": "no stretch at all", "error": "no enabled stretch or view step", "recipe": { "version": 1, "steps": [{ "op": "gradient" }] } },

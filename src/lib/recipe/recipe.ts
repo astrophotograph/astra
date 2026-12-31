@@ -53,6 +53,13 @@ export const algorithmSchema = z.discriminatedUnion("method", [
     .refine(ordered),
 ]);
 
+/**
+ * Highlight protection: the output level above which a stretch rolls off
+ * logarithmically, so a bright core keeps its structure instead of running
+ * into white. Absent: none.
+ */
+const shoulder = z.number().min(0.5).max(0.99);
+
 const channelView = z.strictObject({
   id: z.string(),
   enabled: z.boolean(),
@@ -72,6 +79,7 @@ export const viewSchema = z.strictObject({
   saturation: z.number().min(0).max(4),
   greenRemoval: z.number().min(0).max(1),
   background: fraction,
+  shoulder: shoulder.optional(),
 });
 
 const enabled = { enabled: z.boolean().default(true) };
@@ -99,6 +107,7 @@ export const stepSchema = z.discriminatedUnion("op", [
     op: z.literal("stretch"),
     algorithm: algorithmSchema,
     shadowRule: shadowRule.default("quietest"),
+    shoulder: shoulder.optional(),
     ...enabled,
   }),
   z.strictObject({
@@ -118,6 +127,10 @@ export const stepSchema = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("contrast"),
     amount: z.number().min(1).max(5),
+    /** Compress the bright end instead of clipping it: what a contrast
+     *  step after a stretch with a `shoulder` has to do, or it clips the
+     *  highlights the stretch kept. */
+    keepHighlights: z.boolean().optional(),
     ...enabled,
   }),
   z.strictObject({
@@ -201,6 +214,9 @@ export interface StretchStart {
   saturation: number;
   /** The stretchinator view of a `view` step, as stored. */
   view?: z.infer<typeof viewSchema>;
+  /** That run's highlight protection (the stretch step's or the view's
+   *  `shoulder`); absent means none. */
+  shoulder?: number;
   /** Whether that run removed the background gradient: the editor's
    *  gradient switch. A gradient step that is there but switched off is how
    *  the editor stores "off"; a recipe without the step is off too. */
@@ -219,6 +235,8 @@ export interface DialogStart {
   colorCalibration: boolean;
   noiseReduction: number;
   contrast: number;
+  /** Whether that run's stretch rolled its highlights off (`shoulder`). */
+  protectHighlights: boolean;
 }
 
 /**
@@ -310,6 +328,7 @@ export function stretchStart(
           greenRemoval: v.greenRemoval,
           saturation: v.saturation,
           view: v,
+          shoulder: v.shoulder,
           gradient,
           contrast,
         },
@@ -335,6 +354,7 @@ export function stretchStart(
         // No step means the step's no-op value, which is what the slider shows
         greenRemoval: green?.op === "greenRemoval" ? green.amount : 0,
         saturation: sat?.op === "saturation" ? sat.amount : 1,
+        shoulder: tone.shoulder,
         gradient,
         contrast,
       },
@@ -411,6 +431,7 @@ export function dialogStart(
             ? Math.min(1, Math.max(0, (denoise.threshold - 2) / 3))
             : 0,
         contrast: contrast?.op === "contrast" ? contrast.amount : 1,
+        protectHighlights: tone.shoulder !== undefined,
       },
       // The dialog always adds the pipeline's default green removal and
       // saturation; a recipe with other amounts there has something it
@@ -451,6 +472,7 @@ export function dialogStart(
       colorCalibration: p.colorCalibration === true,
       noiseReduction: num(p.noiseReduction) ?? 0,
       contrast: num(p.contrast) ?? 1,
+      protectHighlights: num(p.shoulder) !== null,
     },
     complete: true,
     processedAt,

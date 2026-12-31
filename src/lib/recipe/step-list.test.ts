@@ -93,6 +93,91 @@ describe("recipeFromList makes the daemon's recipes", () => {
     );
   });
 
+  it("carries highlight protection in a view, though nothing else needs one", () => {
+    const protectedView = { ...plainView(0.5, 1.25), shoulder: 0.85 };
+    const made = recipeFromList(defaultList(), {
+      bgPercent: 0.15,
+      sigma: 3,
+      view: protectedView,
+      gradient: true,
+      calibrate: false,
+      contrast: 1,
+    });
+    const tone = made.steps.find((s) => s.op === "view");
+    expect(tone?.op === "view" && tone.view.shoulder).toBe(0.85);
+    expect(made.steps.some((s) => s.op === "stretch")).toBe(false);
+    // and the list says so
+    const row = rows(defaultList(), {
+      bgPercent: 0.15,
+      sigma: 3,
+      view: protectedView,
+      gradient: true,
+      calibrate: false,
+      contrast: 1,
+    }).find((r) => r.step.op === "view");
+    expect(row?.detail).toContain("highlights from 85%");
+    // The fixture the daemon's builders make has the case too
+    expect(
+      live.some((c) => (c.view as { shoulder?: number } | null)?.shoulder),
+    ).toBe(true);
+  });
+
+  it("makes contrast keep highlights over a protected stretch, and only there", () => {
+    const values = (shoulder?: number): EditorValues => ({
+      bgPercent: 0.15,
+      sigma: 3,
+      view: { ...plainView(0.5, 1.25), ...(shoulder ? { shoulder } : {}) },
+      gradient: true,
+      calibrate: false,
+      contrast: 1.4,
+    });
+    const contrastOf = (r: Recipe) => r.steps.find((s) => s.op === "contrast");
+    expect(contrastOf(recipeFromList(defaultList(), values()))).toEqual({
+      op: "contrast",
+      amount: 1.4,
+      enabled: true,
+    });
+    const kept = recipeFromList(defaultList(), values(0.85));
+    expect(contrastOf(kept)).toEqual({
+      op: "contrast",
+      amount: 1.4,
+      keepHighlights: true,
+      enabled: true,
+    });
+    // Opened again, that step is the slider's: nothing is carried
+    const again = listFromRecipe(kept);
+    expect(again?.values.contrast).toBe(1.4);
+    expect(again?.list.after).toEqual([]);
+    expect(
+      rows(defaultList(), values(0.85)).find((r) => r.step.op === "contrast")
+        ?.detail,
+    ).toBe("1.40, keeps highlights");
+  });
+
+  it("carries a contrast step that does not do what the editor's would", () => {
+    // A plain (clipping) contrast after a protected stretch: not the slider's
+    const start = listFromRecipe(
+      recipe([
+        { op: "gradient" },
+        { ...stretch(), shoulder: 0.85 },
+        { op: "contrast", amount: 1.4 },
+      ]),
+    );
+    expect(start?.values.contrast).toBe(1);
+    expect(start?.list.after).toHaveLength(1);
+    expect(start?.list.after[0].op).toBe("contrast");
+  });
+
+  it("opens on a plain stretch step's shoulder", () => {
+    const start = listFromRecipe(
+      recipe([{ op: "gradient" }, { ...stretch(), shoulder: 0.9 }]),
+    );
+    expect(start?.values.shoulder).toBe(0.9);
+    expect(
+      listFromRecipe(recipe([{ op: "gradient" }, stretch()]))?.values.shoulder,
+    ).toBeUndefined();
+  });
+
   it("has plain, view, gradient-off and contrast cases", () => {
     expect(live.some((c) => c.view === null)).toBe(true);
     expect(live.some((c) => c.view !== null)).toBe(true);

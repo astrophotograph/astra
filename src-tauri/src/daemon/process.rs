@@ -264,6 +264,10 @@ pub struct ProcessBody {
     color_calibration: Option<bool>,
     noise_reduction: Option<f64>,
     contrast: Option<f64>,
+    /// The form's "Protect highlights" switch: the stretch rolls off above
+    /// `processing::HIGHLIGHT_SHOULDER`. Off when absent. (A recipe or a
+    /// view says it itself, as `shoulder`.)
+    protect_highlights: Option<bool>,
     bg_percent: Option<f64>,
     sigma: Option<f64>,
     green_removal: Option<f64>,
@@ -318,6 +322,7 @@ impl ProcessBody {
             color_calibration: self.color_calibration.unwrap_or(d.color_calibration),
             noise_reduction: self.noise_reduction.unwrap_or(d.noise_reduction),
             contrast: self.contrast.unwrap_or(d.contrast),
+            protect_highlights: self.protect_highlights.unwrap_or(d.protect_highlights),
         }
     }
 }

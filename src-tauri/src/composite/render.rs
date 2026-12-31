@@ -140,6 +140,8 @@ pub fn render(planes: Vec<ChannelPlane>, view: &View) -> Result<Image, String> {
                 black,
                 white: black + 1.0 / solution.scale,
                 mid: solution.midtone,
+                // The view's own, when it has one
+                shoulder: None,
             });
         }
         return Ok(apply_view(&view_planes, width, height, view));

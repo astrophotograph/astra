@@ -61,6 +61,7 @@ const last = {
     colorCalibration: true,
     noiseReduction: 0.5,
     contrast: 1.1,
+    protectHighlights: false,
   },
   complete: true,
   processedAt: null,
@@ -119,6 +120,65 @@ describe("ProcessForm", () => {
       noiseReduction: 0.5,
       contrast: 1.1,
     });
+  });
+
+  it("sends highlight protection when it is switched on, and only then", async () => {
+    process.mockResolvedValue({ success: true, processingTime: 2 });
+    render(<ProcessForm open onClose={() => {}} imageId="m42" />);
+    const toggle = screen.getByRole("switch", { name: "Protect Highlights" });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /Process Image/ }));
+    await vi.waitFor(() => expect(process).toHaveBeenCalled());
+    expect(process.mock.calls[0][0]).toMatchObject({
+      stretchMethod: "statistical",
+      protectHighlights: true,
+    });
+  });
+
+  it("opens with highlight protection when the last run had it", async () => {
+    process.mockResolvedValue({ success: true, processingTime: 2 });
+    render(
+      <ProcessForm
+        open
+        onClose={() => {}}
+        imageId="m42"
+        lastUsed={{
+          ...last,
+          values: {
+            ...last.values,
+            stretchMethod: "statistical",
+            protectHighlights: true,
+          },
+        }}
+      />,
+    );
+    expect(
+      screen.getByRole("switch", { name: "Protect Highlights" }),
+    ).toBeChecked();
+  });
+
+  it("does not offer highlight protection to a stretch it means nothing to", async () => {
+    process.mockResolvedValue({ success: true, processingTime: 2 });
+    // The last run was arcsinh; even with the flag set nothing is sent
+    render(
+      <ProcessForm
+        open
+        onClose={() => {}}
+        imageId="m42"
+        lastUsed={{
+          ...last,
+          values: { ...last.values, protectHighlights: true },
+        }}
+      />,
+    );
+    const toggle = screen.getByRole("switch", { name: "Protect Highlights" });
+    expect(toggle).toBeDisabled();
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: /Process Image/ }));
+    await vi.waitFor(() => expect(process).toHaveBeenCalled());
+    expect(process.mock.calls[0][0]).not.toHaveProperty("protectHighlights");
   });
 
   it("asks before replacing a picture attached from outside, then forces", async () => {
