@@ -40,6 +40,10 @@ import { compositePrep, compositeView, isComposite } from "@/lib/composites";
 import { CropBar, CropOverlay } from "@/components/CropTool";
 import { RefineControl } from "@/components/RefineControl";
 import { AdjustPanel, AdjustRow } from "@/components/AdjustPanel";
+import { VersionsList } from "@/components/VersionsList";
+import { VersionCompare } from "@/components/VersionCompare";
+import { useVersions, versionKeys } from "@/hooks/use-versions";
+import { metadataForTweak, versionTitle, type Version } from "@/lib/versions";
 import { refineView } from "@/lib/refine";
 import { croppedPixel, shownSolve } from "@/lib/cropped-solve";
 import {
@@ -202,6 +206,35 @@ export default function ImageViewerPage() {
   // The image's frame and the part of it the picture shows: its crop when
   // it has one (the daemon's pictures are already cut to it), else all
   const cropFrame = useMemo(() => frameSize(image?.metadata), [image?.metadata]);
+  // Versions of the picture (`@/lib/versions`): one the owner is looking
+  // at in place of the default, and two being compared
+  const versions = useVersions(image);
+  const [viewedId, setViewedId] = useState<string | null>(null);
+  const [comparing, setComparing] = useState<{ a: string; b: string } | null>(null);
+  const versionById = (versionId: string | null | undefined): Version | null =>
+    versions.data?.versions.find((v) => v.id === versionId && !v.stale) ?? null;
+  // Gone from the list, or the default now: there is nothing else to view
+  const viewedCandidate = versionById(viewedId);
+  const viewed = viewedCandidate && !viewedCandidate.is_default ? viewedCandidate : null;
+  const compared = comparing
+    ? { a: versionById(comparing.a), b: versionById(comparing.b) }
+    : null;
+  // A version whose recipe an editor was opened on ("Tweak"): the editors
+  // then start from it in place of the last run, for as long as one is open
+  const [tweakFromId, setTweakFromId] = useState<string | null>(null);
+  const tweakFrom = versionById(tweakFromId);
+  const editorMetadata = useMemo(
+    () => (tweakFrom ? metadataForTweak(image?.metadata, tweakFrom) : image?.metadata),
+    [image?.metadata, tweakFrom],
+  );
+  useEffect(() => {
+    if (!liveStretch && !processOpen) setTweakFromId(null);
+  }, [liveStretch, processOpen]);
+  useEffect(() => {
+    setViewedId(null);
+    setComparing(null);
+    setTweakFromId(null);
+  }, [id]);
   const cropRegion = useMemo(
     () => cropFrame && shownRegion(cropFrame, parseCropRect(image?.crop_rect)),
     [cropFrame, image?.crop_rect],
@@ -760,21 +793,21 @@ export default function ImageViewerPage() {
   // steps and the ones it has no control for) and sends a recipe back; the
   // desktop commands take no recipe, so there it is the sliders alone
   const webStretch = useMemo(
-    () => (isTauri() ? null : listStart(image?.metadata)),
-    [image?.metadata],
+    () => (isTauri() ? null : listStart(editorMetadata)),
+    [editorMetadata],
   );
   const lastStretch = useMemo(
     () =>
       isTauri()
-        ? stretchStart(image?.metadata)
+        ? stretchStart(editorMetadata)
         : webStretch && { ...webStretch, complete: true },
-    [image?.metadata, webStretch],
+    [editorMetadata, webStretch],
   );
   const stretchSteps = useMemo(
     () => (isTauri() ? undefined : (webStretch?.list ?? defaultList())),
     [webStretch],
   );
-  const lastDialog = useMemo(() => dialogStart(image?.metadata), [image?.metadata]);
+  const lastDialog = useMemo(() => dialogStart(editorMetadata), [editorMetadata]);
 
   // Read default stretch from auto-import config in localStorage
   const defaultStretch = useMemo(() => {
@@ -817,6 +850,38 @@ export default function ImageViewerPage() {
     queryClient.invalidateQueries({ queryKey: imageKeys.lists() });
   };
 
+  // Open the editor a version's recipe belongs to, set to that recipe:
+  // the live stretch when it can show the recipe, the Process form
+  // otherwise. Apply makes a new version; nothing changes until then.
+  const startTweak = (version: Version) => {
+    if (!image) return;
+    setViewedId(null);
+    setCropSelection(null);
+    setTweakFromId(version.id);
+    if (canStretch && !isTauri() && listStart(metadataForTweak(image.metadata, version))) {
+      setProcessOpen(false);
+      setLiveStretch(true);
+    } else {
+      setLiveStretch(false);
+      setAdjustOpen(true);
+      setProcessOpen(true);
+    }
+  };
+
+  // Make a version the picture everyone sees
+  const makeVersionDefault = async (version: Version) => {
+    if (!image) return;
+    try {
+      await imageApi.setDefaultVersion(image.id, version.id);
+      setViewedId(null);
+      await reloadServedPreview();
+      await queryClient.invalidateQueries({ queryKey: versionKeys.image(image.id) });
+      toast.success(`${versionTitle(version)} is the default now`);
+    } catch (e) {
+      toast.error(`Could not make it the default: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
   const handleRegeneratePreview = async (
     bgPercent?: number,
     sigma?: number,
@@ -833,7 +898,7 @@ export default function ImageViewerPage() {
     setStretchFault(null);
     toast.info("Regenerating preview...");
     try {
-      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe);
+      await imageApi.regeneratePreview(image.id, bgPercent, sigma, greenRemoval, saturation, force, view, gradient, contrast, recipe, tweakFrom?.id);
       toast.success("Preview regenerated");
       await reloadServedPreview();
       return true;
@@ -1158,6 +1223,15 @@ export default function ImageViewerPage() {
               onCancel={() => setCropSelection(null)}
             />
           )}
+          {tweakFrom && (liveStretch || processOpen) && (
+            <div
+              className="mb-2 rounded-md border border-indigo-400/40 bg-indigo-950/40 py-2 pl-3 pr-10 text-sm text-slate-100"
+              role="status"
+            >
+              Tweaking {versionTitle(tweakFrom)}: the editor starts from its settings, and Apply
+              makes a new version.
+            </div>
+          )}
           {liveStretch && isComposite(image) ? (
             <CompositeEditor
               imageId={image.id}
@@ -1209,6 +1283,23 @@ export default function ImageViewerPage() {
               }}
             />
           ) : (
+          <>
+          {viewed && (
+            <div
+              className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-indigo-400/40 bg-indigo-950/40 py-2 pl-3 pr-10 text-sm"
+              role="status"
+            >
+              <span className="flex-1 text-slate-100">
+                Viewing {versionTitle(viewed)}, not the default. Nobody else sees it.
+              </span>
+              <Button size="sm" className="h-7" onClick={() => makeVersionDefault(viewed)}>
+                Make default
+              </Button>
+              <Button size="sm" variant="outline" className="h-7" onClick={() => setViewedId(null)}>
+                Back to default
+              </Button>
+            </div>
+          )}
           <div
             ref={imageContainerRef}
             className="rounded-lg overflow-hidden bg-muted relative"
@@ -1265,8 +1356,8 @@ export default function ImageViewerPage() {
                   }}
                 >
                   <img
-                    src={imageDataUrl}
-                    alt={image.filename}
+                    src={viewed?.preview_url ?? imageDataUrl}
+                    alt={viewed ? `${image.filename}, ${versionTitle(viewed)}` : image.filename}
                     className="block max-w-full w-auto h-auto max-h-[calc(100vh-12rem)]"
                     draggable={false}
                     onLoad={(e) => {
@@ -1274,7 +1365,7 @@ export default function ImageViewerPage() {
                       setImageDisplaySize({ width: img.clientWidth, height: img.clientHeight });
                     }}
                   />
-                  {cropSelection && cropRegion && (
+                  {cropSelection && cropRegion && !viewed && (
                     <CropOverlay
                       selection={cropSelection}
                       onChange={setCropSelection}
@@ -1283,7 +1374,7 @@ export default function ImageViewerPage() {
                     />
                   )}
                   {/* Object overlay — positioned directly over the img, scales with it */}
-                  {showObjectOverlay && !cropSelection && plateSolveInfo && imageDisplaySize.width > 0 && (
+                  {showObjectOverlay && !cropSelection && !viewed && plateSolveInfo && imageDisplaySize.width > 0 && (
                     <svg
                       className="absolute inset-0 w-full h-full pointer-events-none"
                       viewBox={`0 0 1000 ${1000 * imageDisplaySize.height / imageDisplaySize.width}`}
@@ -1392,6 +1483,7 @@ export default function ImageViewerPage() {
               </div>
             )}
           </div>
+          </>
           )}
           {/* A composite's stacks, and a stack's composites */}
           <ChannelStrip
@@ -1418,6 +1510,17 @@ export default function ImageViewerPage() {
         {/* Adjust: every way of changing the picture, one row each. Kept
             mounted while closed, so the refine row goes on polling a pass
             that is running and says when it ends. */}
+        {compared?.a && compared.b && versions.data && (
+          <VersionCompare
+            versions={versions.data.versions}
+            a={compared.a}
+            b={compared.b}
+            frame={cropFrame}
+            onChange={(a, b) => setComparing({ a: a.id, b: b.id })}
+            onMakeDefault={makeVersionDefault}
+            onClose={() => setComparing(null)}
+          />
+        )}
         {canAdjust && (
           <AdjustPanel
             className={`${adjustOpen && detailsPanelOpen ? "" : "hidden"} order-first lg:order-none lg:col-start-3 lg:row-start-1`}
@@ -1425,10 +1528,19 @@ export default function ImageViewerPage() {
           >
             {(canRefine || canAttach) && (
               <AdjustRow
-                title="Picture"
-                hint="Which picture this image shows: the quick one from the upload, the refined one, or a version you processed elsewhere."
+                title={image.versioned ? "Versions" : "Picture"}
+                hint={
+                  image.versioned
+                    ? "Every picture made of this image is kept. Press one to look at it; any of them can be the default."
+                    : "Which picture this image shows: the quick one from the upload, the refined one, or a version you processed elsewhere."
+                }
               >
-                <RefineControl image={image} onPoll={refetch} onPictureChanged={reloadServedPreview} />
+                <RefineControl
+                  image={image}
+                  onPoll={refetch}
+                  onPictureChanged={reloadServedPreview}
+                  versioned={!!image.versioned}
+                />
                 {canAttach && (
                   <>
                     <input
@@ -1456,7 +1568,7 @@ export default function ImageViewerPage() {
                       )}
                       From a file…
                     </Button>
-                    {renditionState.attached && !renditionState.external && (
+                    {!image.versioned && renditionState.attached && !renditionState.external && (
                       <Button
                         variant="outline"
                         size="sm"
@@ -1469,6 +1581,16 @@ export default function ImageViewerPage() {
                       </Button>
                     )}
                   </>
+                )}
+                {image.versioned && (
+                  <VersionsList
+                    image={image}
+                    viewingId={viewed?.id ?? null}
+                    onView={(version) => setViewedId(version?.id ?? null)}
+                    onCompare={(a, b) => setComparing({ a: a.id, b: b.id })}
+                    onTweak={startTweak}
+                    onPictureChanged={reloadServedPreview}
+                  />
                 )}
               </AdjustRow>
             )}
@@ -1539,6 +1661,7 @@ export default function ImageViewerPage() {
                   imageId={image.id}
                   objectName={image.summary || undefined}
                   lastUsed={lastDialog}
+                  parent={tweakFrom?.id}
                   onProcess={(_result: ProcessImageResponse) => {
                     // Refresh the image data to get updated metadata
                     refetch();

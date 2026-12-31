@@ -39,6 +39,9 @@ interface Props {
   onPoll: () => unknown;
   /** The picture the image shows changed on the server. */
   onPictureChanged: () => unknown;
+  /** Versions of the picture are kept (`@/lib/versions`): which one is
+   *  shown is chosen in their list, so no Fast / Refined switch here. */
+  versioned?: boolean;
 }
 
 /** The gradient removals to refine with. `made` marks the one the picture
@@ -101,7 +104,12 @@ function GradientMenu({
   );
 }
 
-export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
+export function RefineControl({
+  image,
+  onPoll,
+  onPictureChanged,
+  versioned = false,
+}: Props) {
   const view = refineView(image);
   const [busy, setBusy] = useState(false);
 
@@ -129,12 +137,22 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
       toast.success(
         view.look === "refined"
           ? "The refined picture is ready"
-          : "The refined picture is ready: choose Refined to show it",
+          : versioned
+            ? "The refined picture is ready: it is in the list of versions"
+            : "The refined picture is ready: choose Refined to show it",
       );
     } else if (view.state === "failed") {
       toast.error(problem || "The refined picture could not be made");
     }
-  }, [image.id, view.pending, view.ready, view.look, view.state, problem]);
+  }, [
+    image.id,
+    view.pending,
+    view.ready,
+    view.look,
+    view.state,
+    problem,
+    versioned,
+  ]);
 
   if (!view.available) return null;
 
@@ -262,6 +280,34 @@ export function RefineControl({ image, onPoll, onPictureChanged }: Props) {
           title="Refine with…"
           again={false}
           made={null}
+          disabled={busy}
+          className="rounded-l-none border-l-0 px-2"
+          onPick={refine}
+        />
+      </div>
+    );
+  }
+
+  // Where versions are kept, every pass is in their list: all there is
+  // to do here is make another
+  if (versioned) {
+    return (
+      <div className="inline-flex rounded-md" role="group" aria-label="Refine">
+        <Button
+          variant="outline"
+          size="sm"
+          className="rounded-r-none"
+          onClick={() => refine()}
+          disabled={busy}
+          title="Make the refined picture again; it is kept as a new version"
+        >
+          <Sparkles className="w-4 h-4 mr-2" />
+          Refine again
+        </Button>
+        <GradientMenu
+          title="Refine again with…"
+          again
+          made={view.gradient}
           disabled={busy}
           className="rounded-l-none border-l-0 px-2"
           onPick={refine}

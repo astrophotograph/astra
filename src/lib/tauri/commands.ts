@@ -157,6 +157,13 @@ export interface Image {
     waiting?: boolean;
     steps: string[];
   } | null;
+  /** Server-truth flag from the daemon API: versions of this image's
+   *  picture are kept (`@/lib/versions`). Absent on desktop. */
+  versioned?: boolean;
+  /** The version the image shows, where versions are kept. */
+  default_version_id?: string | null;
+  /** The owner chose the default by hand: an automatic pass leaves it. */
+  default_pinned?: boolean;
   /** Owner's "keep out of my library listing" flag. Listing only: the
    *  image stays in its collections and publishes normally. */
   hidden: boolean;
@@ -374,8 +381,12 @@ export const imageApi = {
     /** Web only: the whole run as a recipe. When given it is what the
      *  daemon runs, and the numbers above are not sent. */
     recipe?: unknown,
+    /** Web only: the version of the picture this run was tweaked from
+     *  (`@/lib/versions`); the default version when not given. */
+    parent?: string,
   ) =>
     invoke<{ previewPath: string; thumbnail: string }>("regenerate_preview", {
+      parent,
       id,
       bgPercent,
       sigma,
@@ -449,6 +460,26 @@ export const imageApi = {
    *  ("fast") or the refined one. The daemon answers the image. */
   setLook: (id: string, look: "fast" | "refined") =>
     invoke<Image>("set_image_look", { id, look }),
+
+  /** Web: the versions of an image's picture, newest first
+   *  (`@/lib/versions`; read with `parseVersionList`). */
+  versions: (id: string) => invoke<unknown>("list_image_versions", { id }),
+
+  /** Web: make a version the image's picture. Answers the image. */
+  setDefaultVersion: (id: string, versionId: string) =>
+    invoke<Image>("set_default_version", { id, versionId }),
+
+  /** Web: name or describe a version; a key left out is not changed, an
+   *  empty string clears. Answers the version. */
+  renameVersion: (
+    id: string,
+    versionId: string,
+    change: { name?: string; description?: string },
+  ) => invoke<unknown>("rename_image_version", { id, versionId, ...change }),
+
+  /** Web: take a version off the list (not the default). */
+  deleteVersion: (id: string, versionId: string) =>
+    invoke<void>("delete_image_version", { id, versionId }),
 
   bulkRegeneratePreviews: (imageIds: string[], bgPercent?: number, sigma?: number) =>
     invoke<{ total: number; succeeded: number; failed: number }>("bulk_regenerate_previews", { imageIds, bgPercent, sigma }),
@@ -1104,6 +1135,9 @@ export interface ProcessImageInput {
   noiseReduction?: number;
   /** Contrast adjustment (optional, defaults to 1.3 for Seestar-like output) */
   contrast?: number;
+  /** Web only: the version of the picture this run was tweaked from
+   *  (`@/lib/versions`); the default version when not given. */
+  parent?: string;
 }
 
 export interface ProcessingResult {

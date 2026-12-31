@@ -67,6 +67,9 @@ export interface ProcessFormProps {
   /** The image's last run of this form, when it has one (`dialogStart`):
    *  the form opens on it instead of on the defaults. */
   lastUsed?: Start<DialogStart> | null;
+  /** The version of the picture the run is tweaked from, when it is not
+   *  the one showing (`@/lib/versions`). */
+  parent?: string;
   onProcess?: (result: ProcessImageResponse) => void;
 }
 
@@ -77,6 +80,7 @@ export function ProcessForm({
   objectName,
   currentTargetType,
   lastUsed,
+  parent,
   onProcess,
 }: ProcessFormProps) {
   // Form state
@@ -258,6 +262,7 @@ export function ProcessForm({
         colorCalibration,
         noiseReduction,
         contrast,
+        ...(parent ? { parent } : {}),
       };
 
       const result = await imageProcessApi.process(input, force);

@@ -413,6 +413,22 @@ const WEB_ROUTES = {
     json<{ image: Image }>("POST", `/api/images/${a.id}/look`, { look: a.look }).then((r) =>
       webThumbnail(r.image),
     ),
+  // Versions of an image's picture (`@/lib/versions`). Their picture URLs
+  // are in the list and never change, so they are used as they come.
+  list_image_versions: (a: Args) => json<unknown>("GET", `/api/images/${a.id}/versions`),
+  set_default_version: (a: Args) =>
+    json<{ image: Image }>("POST", `/api/images/${a.id}/versions/${a.versionId}/default`).then(
+      (r) => webThumbnail(r.image),
+    ),
+  rename_image_version: (a: Args) =>
+    json<unknown>("PATCH", `/api/images/${a.id}/versions/${a.versionId}`, {
+      ...(a.name !== undefined ? { name: a.name } : {}),
+      ...(a.description !== undefined ? { description: a.description } : {}),
+    }),
+  delete_image_version: async (a: Args) => {
+    const resp = await send("DELETE", `/api/images/${a.id}/versions/${a.versionId}`);
+    if (!resp.ok) return fail(resp);
+  },
   regenerate_preview: async (a: Args) => {
     // Desktop Apply runs the MTF pipeline locally; on web the daemon runs
     // the same pipeline via the process endpoint's "mtf" method and
@@ -421,13 +437,14 @@ const WEB_ROUTES = {
     if (a.recipe) {
       // The editor built the whole run: gradient switch, stretch or view,
       // contrast, and the steps it carries from the stored recipe
-      await json("POST", url, { recipe: a.recipe });
+      await json("POST", url, { recipe: a.recipe, parent: a.parent });
       return {
         previewPath: `/api/images/${a.id}/preview`,
         thumbnail: `/api/images/${a.id}/thumbnail`,
       };
     }
     await json("POST", url, {
+      parent: a.parent,
       stretchMethod: "mtf",
       bgPercent: a.bgPercent,
       sigma: a.sigma,
@@ -591,6 +608,10 @@ type InScopeCommand =
   | "set_image_crop"
   | "refine_image"
   | "set_image_look"
+  | "list_image_versions"
+  | "set_default_version"
+  | "rename_image_version"
+  | "delete_image_version"
   | "regenerate_preview"
   | "attach_rendition"
   | "revert_rendition"
