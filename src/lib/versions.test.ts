@@ -196,6 +196,13 @@ describe("what a version is called", () => {
         crop: null,
       }),
     ).toBe("Full gradient removal");
+    expect(
+      versionSummary({
+        kind: "refined",
+        recipe: { gradient: "off", shoulder: 0.85 },
+        crop: { x: 0, y: 0, w: 80, h: 90 },
+      }),
+    ).toBe("No gradient removal, highlights protected, cropped");
     expect(versionSummary({ kind: "refined", recipe: null, crop: null })).toBe(
       "Refined pass",
     );
@@ -362,6 +369,23 @@ describe("tweaking a version", () => {
         linearBase(pass({ recipe: { gradient: "off" } }))?.gradientRemoved,
       ).toBe(false);
       expect(linearBase(pass({ has_linear: false }))).toBeNull();
+      // A pass whose own stretch protected highlights: the editor is told
+      // the level, so it opens with the same protection ...
+      expect(
+        linearBase(pass({ recipe: { gradient: "off", shoulder: 0.85 } })),
+      ).toMatchObject({ gradientRemoved: false, shoulder: 0.85 });
+      // ... and a new stretch says it in its own recipe, not here
+      expect(
+        linearBase(
+          pass({
+            recipe: {
+              gradient: "off",
+              shoulder: 0.85,
+              tweak: { parent_seq: 2, recipe: stretch, denoise: "suite" },
+            },
+          }),
+        )?.shoulder,
+      ).toBeUndefined();
       // A processed version is tweaked from the original, as before
       expect(linearBase(parseVersion(version())!)).toBeNull();
     });

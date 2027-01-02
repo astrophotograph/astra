@@ -131,4 +131,17 @@ describe("refineView", () => {
     expect(of({ refined: { state: "running" } }).gradient).toBeNull();
     expect(of({}).gradient).toBeNull();
   });
+
+  it("says whether the refined picture's stretch protected its highlights", () => {
+    expect(
+      of({ refined: { state: "done", gradient: "off", shoulder: 0.85 } })
+        .highlightsProtected,
+    ).toBe(true);
+    expect(of({ refined: { state: "done" } }).highlightsProtected).toBe(false);
+    // asked for, not made yet
+    expect(
+      of({ refined: { state: "running", shoulder_asked: 0.85 } })
+        .highlightsProtected,
+    ).toBe(false);
+  });
 });

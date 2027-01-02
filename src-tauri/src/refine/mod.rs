@@ -122,6 +122,15 @@ pub fn asked_by_hand(image: &Image) -> bool {
         .unwrap_or(false)
 }
 
+/// The highlight protection the queued or running pass on this image was
+/// asked to stretch with ([`Job::shoulder`]). A level no stretch takes is
+/// none.
+pub fn asked_shoulder(image: &Image) -> Option<f64> {
+    info(image)
+        .and_then(|r| r.get("shoulder_asked").and_then(|s| s.as_f64()))
+        .filter(|s| (0.5..=0.99).contains(s))
+}
+
 /// The noise reduction a new stretch of a refined version's linear data
 /// ends with ([`Tweak`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -210,6 +219,10 @@ impl Tweak {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Job {
     pub gradient: Gradient,
+    /// Highlight protection in the pass's stretch: the output level its
+    /// roll-off starts at (a stretch's `shoulder`). `None`: the stretch
+    /// as it always was. Not what an upload gets.
+    pub shoulder: Option<f64>,
     /// Asked for by the owner, as against made on upload.
     pub by_hand: bool,
     /// A new stretch of a refined version, in place of the whole pass.
@@ -226,14 +239,22 @@ impl Job {
     pub fn by_hand(gradient: Gradient) -> Self {
         Self {
             gradient,
+            shoulder: None,
             by_hand: true,
             tweak: None,
         }
     }
 
+    /// The same pass with highlight protection from `shoulder` up.
+    pub fn protecting(mut self, shoulder: Option<f64>) -> Self {
+        self.shoulder = shoulder;
+        self
+    }
+
     pub fn tweak(tweak: Tweak) -> Self {
         Self {
             gradient: Gradient::default(),
+            shoulder: None,
             by_hand: true,
             tweak: Some(tweak),
         }
@@ -243,6 +264,7 @@ impl Job {
     pub fn asked(image: &Image) -> Self {
         Self {
             gradient: Gradient::asked(image),
+            shoulder: asked_shoulder(image),
             by_hand: asked_by_hand(image),
             tweak: Tweak::asked(image),
         }

@@ -144,6 +144,8 @@ export function recipeSummary(recipe: Recipe): string {
 
 const refinedRecord = z.looseObject({
   gradient: z.string().nullish(),
+  /** The level the pass's own stretch protected highlights from. */
+  shoulder: z.number().nullish(),
   /** A new stretch of another refined version's linear data. */
   tweak: z
     .looseObject({
@@ -189,6 +191,10 @@ export interface LinearBase {
   title: string;
   /** Whether the pass that made the data removed the gradient. */
   gradientRemoved: boolean;
+  /** The level the version's own stretch protected highlights from, when
+   *  it did and the version has no recipe to say so (a pass, not a new
+   *  stretch): the editor opens with the same protection. */
+  shoulder?: number;
 }
 
 /** The linear data a version can be stretched again from, when its pass
@@ -197,10 +203,13 @@ export function linearBase(version: Version): LinearBase | null {
   if (!version.has_linear || version.stale) return null;
   const record = refinedRecord.safeParse(version.recipe);
   const gradient = record.success ? record.data.gradient : null;
+  const shoulder =
+    record.success && !record.data.tweak ? record.data.shoulder : null;
   return {
     versionId: version.id,
     title: versionTitle(version),
     gradientRemoved: !!gradient && gradient !== "off",
+    ...(typeof shoulder === "number" ? { shoulder } : {}),
   };
 }
 
@@ -228,7 +237,11 @@ export function versionSummary(
       }
       const gradient = record.success ? record.data.gradient : null;
       const label = GRADIENTS.find((g) => g.value === gradient)?.label;
-      return `${label ?? "Refined pass"}${cropped}`;
+      const protectedHighlights =
+        record.success && typeof record.data.shoulder === "number"
+          ? ", highlights protected"
+          : "";
+      return `${label ?? "Refined pass"}${protectedHighlights}${cropped}`;
     }
     case "processed": {
       const recipe = parseRecipe(version.recipe);

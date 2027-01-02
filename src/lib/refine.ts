@@ -21,6 +21,8 @@ const metadataSchema = z.looseObject({
       error: z.string().nullish(),
       seconds: z.number().nullish(),
       gradient: z.string().nullish(),
+      /** The level the pass's stretch protected highlights from. */
+      shoulder: z.number().nullish(),
     })
     .nullish(),
   processing: z.looseObject({ engine: z.string().nullish() }).nullish(),
@@ -131,6 +133,9 @@ export interface RefineView {
   /** The gradient removal the refined picture was made with; null when
    *  there is none. Pictures made before there was a choice used "full". */
   gradient: Gradient | null;
+  /** The refined picture's stretch protected its highlights (kept
+   *  structure in a bright core). */
+  highlightsProtected: boolean;
   /** While the pass runs: its steps and the one in hand. Null when it is
    *  not running, waits for its turn, or the daemon does not say. */
   progress: RefineProgress | null;
@@ -166,6 +171,8 @@ export function refineView(
         : isGradient(parsed.refined?.gradient)
           ? parsed.refined.gradient
           : "full",
+    highlightsProtected:
+      state === "done" && typeof parsed.refined?.shoulder === "number",
     progress: state === "running" ? progressOf(image.refine_progress) : null,
   };
 }

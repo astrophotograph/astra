@@ -228,6 +228,9 @@ fn asked_record(state: &str, since: &str, job: &Job) -> Value {
         "gradient_asked": job.gradient.as_str(),
         "by_hand": job.by_hand,
     }));
+    if let Some(shoulder) = job.shoulder {
+        record.insert("shoulder_asked".to_string(), json!(shoulder));
+    }
     record.insert(since.to_string(), json!(now()));
     if let Some(tweak) = &job.tweak {
         record.insert("tweak".to_string(), json!(tweak));
@@ -263,7 +266,7 @@ async fn blocking<T: Send + 'static>(
 
 /// A FITS file's bytes as a processinator image. The reader works from a
 /// path, so the bytes pass through a temporary file.
-fn read_fits_bytes(bytes: &[u8]) -> Result<processinator::Image, String> {
+pub(super) fn read_fits_bytes(bytes: &[u8]) -> Result<processinator::Image, String> {
     let tmp = std::env::temp_dir().join(format!("astra_refine_{}.fits", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("temp write: {e}"))?;
     let result = processinator::read_fits(&tmp);
@@ -271,7 +274,7 @@ fn read_fits_bytes(bytes: &[u8]) -> Result<processinator::Image, String> {
     result.map_err(|e| format!("FITS decode: {e}"))
 }
 
-fn write_fits_bytes(image: &processinator::Image) -> Result<Vec<u8>, String> {
+pub(super) fn write_fits_bytes(image: &processinator::Image) -> Result<Vec<u8>, String> {
     let tmp = std::env::temp_dir().join(format!("astra_refine_{}.fits", uuid::Uuid::new_v4()));
     let written = processinator::write_fits(image, &tmp).map_err(|e| format!("FITS encode: {e}"));
     let bytes = written.and_then(|_| std::fs::read(&tmp).map_err(|e| format!("temp read: {e}")));
@@ -287,7 +290,11 @@ fn write_fits_bytes(image: &processinator::Image) -> Result<Vec<u8>, String> {
 /// uncalibrated stack; here it would rescale the channels against each
 /// other and undo the calibration (measured: a neutral sky came back
 /// 46/36/50).
-fn stretch_calibrated(linear: &[u8]) -> Result<Vec<u8>, String> {
+///
+/// `shoulder` is highlight protection: the output level above which the
+/// stretch rolls off in place of running to white (`None`: it does not).
+/// There is no contrast step after this stretch to undo it.
+pub(super) fn stretch_calibrated(linear: &[u8], shoulder: Option<f64>) -> Result<Vec<u8>, String> {
     let mut image = read_fits_bytes(linear)?;
     // Dark stacking edges stay out of the statistics, as in `stretch`
     let bounds = processinator::detect_edges(&image, &processinator::AutocropParams::default());
@@ -298,8 +305,7 @@ fn stretch_calibrated(linear: &[u8]) -> Result<Vec<u8>, String> {
             algorithm: STRETCH,
             autocrop: false,
             pre_normalized: true,
-            // Highlight protection in the pass is its own decision, not made yet
-            shoulder: None,
+            shoulder,
         },
     );
     write_fits_bytes(&stretched)
@@ -517,6 +523,7 @@ async fn chain(
     plan: &Plan,
     source: Vec<u8>,
     asked: Gradient,
+    shoulder: Option<f64>,
     tracker: &Tracker,
 ) -> Result<(image::RgbImage, Gradient, Vec<String>, Option<Vec<u8>>), Error> {
     let name = |file: &str| format!("{dir}/{file}");
@@ -572,7 +579,7 @@ async fn chain(
     // that is no reason to lose the pass
     let keep_linear = state.versions.for_user(user_id);
     let (stretched, packed) = blocking("stretch", move || {
-        let stretched = stretch_calibrated(&linear)?;
+        let stretched = stretch_calibrated(&linear, shoulder)?;
         let packed = match keep_linear {
             true => crate::versions::linear::pack(&linear)
                 .map_err(|e| log::warn!("refine: the linear file is not kept: {e}"))
@@ -741,6 +748,7 @@ async fn refine(
     user_id: &str,
     image: &Image,
     asked: Gradient,
+    shoulder: Option<f64>,
     tracker: &Tracker,
 ) -> Result<(image::RgbImage, Report), Error> {
     let path = resolve_hfs_path(image).ok_or_else(|| Error::Failed("no file".to_string()))?;
@@ -778,6 +786,7 @@ async fn refine(
         &plan,
         source,
         asked,
+        shoulder,
         tracker,
     )
     .await;
@@ -788,21 +797,26 @@ async fn refine(
     )
     .await;
     let (picture, gradient, warnings, linear) = result?;
+    let mut made = made(json!({
+        "chain": CHAIN,
+        "recipe": plan.recipe.as_str(),
+        "osc_camera": plan.osc_camera,
+        "lp_filter": plan.lp_filter,
+        // What the linear half ran with in the end (`off` when it
+        // went wrong with what was asked)
+        "gradient": gradient.as_str(),
+        "gradient_asked": asked.as_str(),
+        "gradient_removal": gradient != Gradient::Off,
+        "warnings": warnings,
+    }));
+    if let Some(shoulder) = shoulder {
+        // The stretch protected highlights from this level up
+        made.insert("shoulder".to_string(), json!(shoulder));
+    }
     Ok((
         picture,
         Report {
-            made: made(json!({
-                "chain": CHAIN,
-                "recipe": plan.recipe.as_str(),
-                "osc_camera": plan.osc_camera,
-                "lp_filter": plan.lp_filter,
-                // What the linear half ran with in the end (`off` when it
-                // went wrong with what was asked)
-                "gradient": gradient.as_str(),
-                "gradient_asked": asked.as_str(),
-                "gradient_removal": gradient != Gradient::Off,
-                "warnings": warnings,
-            })),
+            made,
             source_blob: image.blob_id.clone(),
             linear: linear.map(crate::versions::Linear::Kept),
             parent: None,
@@ -974,7 +988,18 @@ pub async fn run(
     let refined = loop {
         let attempt = match &job.tweak {
             Some(tweak) => tweaked(state, config, user_id, &image, tweak, &tracker).await,
-            None => refine(state, config, user_id, &image, job.gradient, &tracker).await,
+            None => {
+                refine(
+                    state,
+                    config,
+                    user_id,
+                    &image,
+                    job.gradient,
+                    job.shoulder,
+                    &tracker,
+                )
+                .await
+            }
         };
         match attempt {
             Err(Error::Unreachable(_) | Error::Busy) if waits.len() > 0 => {

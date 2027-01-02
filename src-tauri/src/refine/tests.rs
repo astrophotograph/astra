@@ -199,6 +199,147 @@ fn metadata(image: &Image) -> Value {
     serde_json::from_str(image.metadata.as_deref().unwrap()).unwrap()
 }
 
+/// A linear colour stack as the Suite hands it back: a dim, slightly
+/// uneven sky and a core that climbs smoothly to just under saturation.
+fn linear_with_a_core() -> Vec<u8> {
+    let (w, h) = (96usize, 96usize);
+    let plane = |gain: f64| -> Vec<f64> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f64, (i / w) as f64);
+                let sky = 0.0010 + 0.0002 * (((i * 31) % 17) as f64 / 16.0);
+                let d = ((x - 48.0).powi(2) + (y - 48.0).powi(2)).sqrt();
+                let core = if d < 20.0 {
+                    0.02 + 0.93 * (1.0 - d / 20.0)
+                } else {
+                    0.0
+                };
+                (sky + gain * core).min(1.0)
+            })
+            .collect()
+    };
+    let image = processinator::Image::new_rgb(w, h, [plane(1.0), plane(0.9), plane(0.8)]);
+    pass::write_fits_bytes(&image).unwrap()
+}
+
+/// The levels (of 256) the green channel takes across the core of a
+/// stretched picture, and how many of its pixels are pure white.
+fn core_of(stretched: &[u8]) -> (usize, usize) {
+    let image = pass::read_fits_bytes(stretched).unwrap();
+    let w = image.width();
+    let mut levels = std::collections::BTreeSet::new();
+    let mut white = 0;
+    for y in 34..62 {
+        for x in 34..62 {
+            let v = image.channel(1)[y * w + x];
+            levels.insert((v * 255.0).round() as u8);
+            white += usize::from(v >= 1.0);
+        }
+    }
+    (levels.len(), white)
+}
+
+#[test]
+fn the_pass_stretch_keeps_structure_in_a_core_when_highlights_are_protected() {
+    let linear = linear_with_a_core();
+    let plain = pass::stretch_calibrated(&linear, None).unwrap();
+    let protected =
+        pass::stretch_calibrated(&linear, Some(crate::processing::HIGHLIGHT_SHOULDER)).unwrap();
+    let ((plain_levels, plain_white), (levels, white)) = (core_of(&plain), core_of(&protected));
+    // Unprotected, the whole core is within a few levels of white
+    // (measured: 5 levels plain, 15 protected)
+    assert!(plain_levels <= 6, "plain core over {plain_levels} levels");
+    assert!(
+        levels >= plain_levels + 8,
+        "protected core over {levels} levels, plain over {plain_levels}"
+    );
+    assert!(white <= plain_white);
+
+    // The sky is below the shoulder: the same to the bit
+    let (a, b) = (
+        pass::read_fits_bytes(&plain).unwrap(),
+        pass::read_fits_bytes(&protected).unwrap(),
+    );
+    for i in 0..96 * 10 {
+        assert_eq!(a.channel(0)[i], b.channel(0)[i], "sky pixel {i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_asks_for_highlight_protection_and_the_record_says_so() {
+    let (state, _tmp, alice, _bob, image) = seeded().await;
+    let (base, _fake) = service().await;
+    let state = turned_on(state, config(&base));
+    let router = crate::daemon::router(state.clone());
+    let uri = format!("/api/images/{}/refine", image.id);
+    let post = |body: Option<Value>| {
+        let (router, alice, uri) = (router.clone(), alice.clone(), uri.clone());
+        async move {
+            let (status, _, bytes) = request(&router, "POST", &alice, &uri, body).await;
+            (status, body_json(&bytes))
+        }
+    };
+
+    // Asked for: the queued record carries it (so a restart asks again
+    // with it), and the finished one says what the stretch used
+    let (status, body) = post(Some(
+        json!({ "gradient": "off", "protectHighlights": true }),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let queued: Value = serde_json::from_str(body["image"]["metadata"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        queued["refined"]["shoulder_asked"],
+        json!(crate::processing::HIGHLIGHT_SHOULDER)
+    );
+    finished(&state).await;
+    let record = metadata(&row(&state, &image))["refined"].clone();
+    assert_eq!(record["state"], "done");
+    assert_eq!(
+        record["shoulder"],
+        json!(crate::processing::HIGHLIGHT_SHOULDER)
+    );
+    assert_eq!(record["gradient"], "off");
+
+    // Not asked for (the button, an upload): the stretch as it always
+    // was, and the record has no word of it
+    let (status, _) = post(None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    finished(&state).await;
+    let record = metadata(&row(&state, &image))["refined"].clone();
+    assert_eq!(record["state"], "done");
+    assert!(record.get("shoulder").is_none(), "{record}");
+    assert!(record.get("shoulder_asked").is_none(), "{record}");
+
+    // A switch that is not one is refused
+    let (status, body) = post(Some(json!({ "protectHighlights": "yes" }))).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_gradient"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_asks_again_with_the_highlight_protection_that_was_asked() {
+    let (state, _tmp, _alice, _bob, image) = seeded().await;
+    let (base, _fake) = service().await;
+    let state = turned_on(state, config(&base));
+    let job = super::Job::by_hand(super::Gradient::Full).protecting(Some(0.8));
+    pass::mark_queued(&state, &image.id, &job).await;
+    assert_eq!(super::Job::asked(&row(&state, &image)), job);
+
+    super::requeue_unfinished(&state, &tokio::runtime::Handle::current());
+    finished(&state).await;
+    let record = metadata(&row(&state, &image))["refined"].clone();
+    assert_eq!(
+        (&record["state"], &record["shoulder"]),
+        (&json!("done"), &json!(0.8))
+    );
+
+    // A level no stretch takes, written by who knows what, is none
+    assert_eq!(super::asked_shoulder(&row(&state, &image)), None);
+}
+
 async fn variant(state: &Arc<DaemonState>, quality: Quality) -> Option<Vec<u8>> {
     let state = state.clone();
     let rt = tokio::runtime::Handle::current();

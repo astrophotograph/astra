@@ -416,7 +416,12 @@ const WEB_ROUTES = {
     json<{ image: Image }>(
       "POST",
       `/api/images/${a.id}/refine`,
-      a.gradient ? { gradient: a.gradient } : undefined,
+      a.gradient || a.protectHighlights
+        ? {
+            ...(a.gradient ? { gradient: a.gradient } : {}),
+            ...(a.protectHighlights ? { protectHighlights: true } : {}),
+          }
+        : undefined,
     ).then((r) => webThumbnail(r.image)),
   set_image_look: (a: Args) =>
     json<{ image: Image }>("POST", `/api/images/${a.id}/look`, { look: a.look }).then((r) =>

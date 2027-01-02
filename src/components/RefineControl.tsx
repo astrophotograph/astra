@@ -11,9 +11,11 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -45,11 +47,14 @@ interface Props {
 }
 
 /** The gradient removals to refine with. `made` marks the one the picture
- *  on record was made with. */
+ *  on record was made with. Below them, a switch for highlight protection
+ *  in the pass's stretch: it starts as the picture on record was made
+ *  (`madeProtected`), and the pass picked here runs with it. */
 function GradientMenu({
   title,
   again,
   made,
+  madeProtected,
   disabled,
   className,
   onPick,
@@ -57,10 +62,12 @@ function GradientMenu({
   title: string;
   again: boolean;
   made: Gradient | null;
+  madeProtected: boolean;
   disabled: boolean;
   className?: string;
-  onPick: (gradient: Gradient) => void;
+  onPick: (gradient: Gradient, protectHighlights: boolean) => void;
 }) {
+  const [protect, setProtect] = useState(madeProtected);
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -85,7 +92,7 @@ function GradientMenu({
           <DropdownMenuItem
             key={choice.value}
             className="flex-col items-start gap-0.5"
-            onClick={() => onPick(choice.value)}
+            onClick={() => onPick(choice.value, protect)}
           >
             <span className="flex items-center gap-2 font-medium">
               {choice.label}
@@ -99,6 +106,22 @@ function GradientMenu({
             <span className="text-xs text-muted-foreground">{choice.hint}</span>
           </DropdownMenuItem>
         ))}
+        <DropdownMenuSeparator />
+        <DropdownMenuCheckboxItem
+          checked={protect}
+          onCheckedChange={(on) => setProtect(on === true)}
+          // Ticking it is not a choice of pass: the menu stays open
+          onSelect={(event) => event.preventDefault()}
+          className="items-start"
+        >
+          <span className="flex flex-col gap-0.5">
+            <span className="font-medium">Protect highlights</span>
+            <span className="text-xs text-muted-foreground">
+              Keeps structure and stars in a bright core instead of letting it
+              run to white. Applies to the pass you pick above.
+            </span>
+          </span>
+        </DropdownMenuCheckboxItem>
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -171,9 +194,12 @@ export function RefineControl({
       setBusy(false);
     }
   };
-  const refine = (gradient?: Gradient) =>
+  const refine = (gradient?: Gradient, protectHighlights = false) =>
     run(
-      () => imageApi.refine(image.id, gradient),
+      () =>
+        protectHighlights
+          ? imageApi.refine(image.id, gradient, true)
+          : imageApi.refine(image.id, gradient),
       "Could not start refining",
       false,
     );
@@ -280,6 +306,7 @@ export function RefineControl({
           title="Refine with…"
           again={false}
           made={null}
+          madeProtected={false}
           disabled={busy}
           className="rounded-l-none border-l-0 px-2"
           onPick={refine}
@@ -308,6 +335,7 @@ export function RefineControl({
           title="Refine again with…"
           again
           made={view.gradient}
+          madeProtected={view.highlightsProtected}
           disabled={busy}
           className="rounded-l-none border-l-0 px-2"
           onPick={refine}
@@ -359,6 +387,7 @@ export function RefineControl({
         title="Refine again with…"
         again
         made={view.gradient}
+        madeProtected={view.highlightsProtected}
         disabled={busy}
         className="rounded-l-none border-l-0 px-2"
         onPick={refine}

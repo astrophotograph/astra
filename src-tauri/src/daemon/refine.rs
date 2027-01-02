@@ -5,7 +5,10 @@
 //! or whose refined picture should be made again another way. The body
 //! is optional: `{"gradient": "full" | "plane" | "off"}` says how much
 //! gradient removal takes out (`crate::refine::Gradient`; `plane` when
-//! not given). Answers 202 with the image; its `metadata.refined.state`
+//! not given), and `"protectHighlights": true` has the pass's stretch
+//! keep structure in a bright core (a shoulder at
+//! `crate::processing::HIGHLIGHT_SHOULDER`; the record of the pass then
+//! has `shoulder`). Answers 202 with the image; its `metadata.refined.state`
 //! is `queued`, and moves to `running`, then `done`, `failed` or
 //! `skipped`. A pass asked for here shows its picture when it ends, also
 //! over a fast picture the owner had chosen (not over one they made in
@@ -71,24 +74,34 @@ fn unavailable() -> Response {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RefineBody {
     #[serde(default)]
     pub gradient: Option<String>,
+    /// Stretch with highlight protection (`crate::refine::Job::shoulder`).
+    #[serde(default)]
+    pub protect_highlights: bool,
 }
 
-/// The gradient removal a refine request asks for. No body, or one that
-/// does not say, is the default.
-fn asked_gradient(body: &[u8]) -> Result<refine::Gradient, String> {
+/// What a refine request asks for: the gradient removal, and the level
+/// highlight protection starts at when it is wanted. No body, or one that
+/// does not say, is the default: the gentle gradient removal and no
+/// protection.
+fn asked(body: &[u8]) -> Result<(refine::Gradient, Option<f64>), String> {
     if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(refine::Gradient::default());
+        return Ok((refine::Gradient::default(), None));
     }
     let body: RefineBody = serde_json::from_slice(body)
         .map_err(|e| format!("the body is not what was expected: {e}"))?;
-    match body.gradient.as_deref() {
-        None => Ok(refine::Gradient::default()),
+    let gradient = match body.gradient.as_deref() {
+        None => refine::Gradient::default(),
         Some(name) => refine::Gradient::parse(name)
-            .ok_or_else(|| format!("no such gradient removal: {name} (full, plane or off)")),
-    }
+            .ok_or_else(|| format!("no such gradient removal: {name} (full, plane or off)"))?,
+    };
+    let shoulder = body
+        .protect_highlights
+        .then_some(crate::processing::HIGHLIGHT_SHOULDER);
+    Ok((gradient, shoulder))
 }
 
 /// `POST /api/images/{id}/refine`.
@@ -101,8 +114,8 @@ pub async fn refine_image(
     if !state.refine.for_user(&user.user_id) {
         return unavailable();
     }
-    let gradient = match asked_gradient(&body) {
-        Ok(gradient) => gradient,
+    let (gradient, shoulder) = match asked(&body) {
+        Ok(asked) => asked,
         Err(why) => return refusal(StatusCode::UNPROCESSABLE_ENTITY, "invalid_gradient", &why),
     };
     let image = match owned_image(&state, &user.user_id, &id).await {
@@ -117,7 +130,7 @@ pub async fn refine_image(
     if state.versions.for_user(&user.user_id) {
         crate::versions::unpin(&state, &id);
     }
-    let job = refine::Job::by_hand(gradient);
+    let job = refine::Job::by_hand(gradient).protecting(shoulder);
     refine::pass::mark_queued(&state, &id, &job).await;
     refine::spawn(
         &state,

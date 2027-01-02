@@ -175,7 +175,7 @@ export function StretchPreview({
 
   // Read once, when the payload arrives; later changes of these props must
   // not refetch or reset the editor
-  const startRef = useRef({ initialBgPercent, initialSigma, lastUsed });
+  const startRef = useRef({ initialBgPercent, initialSigma, lastUsed, linear });
   const onUnavailableRef = useRef(onUnavailable);
   onUnavailableRef.current = onUnavailable;
 
@@ -234,7 +234,11 @@ export function StretchPreview({
               greenRemoval: colour.greenRemoval,
               saturation: colour.saturation,
               view: start.lastUsed?.view,
-              shoulder: start.lastUsed?.shoulder,
+              // A refined pass has no recipe to open on; when its own
+              // stretch protected highlights, the editor starts there too
+              shoulder: start.lastUsed
+                ? start.lastUsed.shoulder
+                : start.linear?.shoulder,
             }),
           );
         }

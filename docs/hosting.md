@@ -771,7 +771,18 @@ then a `view` step even without curves), and the Process form's
 **Protect Highlights** switch (`protectHighlights` in the body of
 `POST /api/images/{id}/process`, for the statistical stretch). The run's
 summary (`metadata.processing.params`) carries `shoulder` when one was
-used. The refined pass does not use it yet.
+used.
+
+The refined pass takes it as an option of the request, not by default:
+`"protectHighlights": true` in the body of `POST /api/images/{id}/refine`
+(the **Protect highlights** box in the "Refine again with…" menu) has
+the pass's own stretch use a shoulder at the same 0.85. The queued and
+running records carry `shoulder_asked`, so a pass cut short by a restart
+is asked again with it; the finished record and the version it makes
+carry `shoulder`, the versions list says "highlights protected", and
+Tweak on that version opens the editor with the switch on at that level.
+The pass an upload gets is not protected. There is no contrast step after
+the pass's stretch, so nothing there needs `keepHighlights`.
 
 The arithmetic lives in processinator (`view::shoulder_for`,
 `enhance::contrast_with`) and, for the preview, in stretchinator

@@ -133,4 +133,39 @@ describe("RefineControl's choice of gradient removal", () => {
     fireEvent.click(items[1]);
     await vi.waitFor(() => expect(refine).toHaveBeenCalledWith("m42", "full"));
   });
+
+  it("refines with highlight protection when that is ticked first", async () => {
+    control(image({ state: "done", gradient: "plane" }));
+    open(/Refine again with/);
+    const box = await screen.findByRole("menuitemcheckbox", {
+      name: /Protect highlights/,
+    });
+    expect(box).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(box);
+    // ticking it chose no pass: the menu is still open, nothing was asked
+    expect(refine).not.toHaveBeenCalled();
+    expect(
+      await screen.findByRole("menuitemcheckbox", {
+        name: /Protect highlights/,
+      }),
+    ).toHaveAttribute("aria-checked", "true");
+    fireEvent.click((await screen.findAllByRole("menuitem"))[2]);
+    await vi.waitFor(() =>
+      expect(refine).toHaveBeenCalledWith("m42", "off", true),
+    );
+  });
+
+  it("starts the switch as the refined picture was made", async () => {
+    control(image({ state: "done", gradient: "off", shoulder: 0.85 }));
+    open(/Refine again with/);
+    expect(
+      await screen.findByRole("menuitemcheckbox", {
+        name: /Protect highlights/,
+      }),
+    ).toHaveAttribute("aria-checked", "true");
+    fireEvent.click((await screen.findAllByRole("menuitem"))[0]);
+    await vi.waitFor(() =>
+      expect(refine).toHaveBeenCalledWith("m42", "plane", true),
+    );
+  });
 });
